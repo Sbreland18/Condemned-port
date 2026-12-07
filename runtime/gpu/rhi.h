@@ -1,0 +1,55 @@
+#pragma once
+// Thin render hardware interface. Every graphics-API call of runtime/gpu goes through it, so
+// the D3D12 backend (primary) and a later Vulkan backend are interchangeable (CLAUDE.md §1,
+// runtime/gpu/README.md). Phase 2 milestone 1 needs only a swap chain: clear the back buffer
+// and present; the interface grows with the command processor.
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace Rhi
+{
+    struct NativeWindow
+    {
+        void* hwnd = nullptr; // Win32 HWND
+    };
+
+    class Device
+    {
+    public:
+        virtual ~Device() = default;
+
+        virtual std::string AdapterName() const = 0;
+
+        // One frame: BeginFrame waits for the next back buffer to be free and opens command
+        // recording into it; EndFrame submits the commands and presents. Calls between them
+        // record into the frame. All frame calls come from one thread at a time.
+        virtual bool BeginFrame() = 0;
+        virtual void ClearBackBuffer(const float rgba[4]) = 0;
+        virtual bool EndFrame(uint32_t sync_interval) = 0;
+
+        // Debug markers around passes (PIX / RenderDoc / Nsight, CLAUDE.md §8).
+        virtual void PushMarker(const char* name) = 0;
+        virtual void PopMarker() = 0;
+
+        // Resize the back buffers (outside BeginFrame/EndFrame). False on failure (logged).
+        virtual bool Resize(uint32_t width, uint32_t height) = 0;
+    };
+
+    // RAII debug marker: the RHI-level PIXScopedEvent.
+    class ScopedMarker
+    {
+    public:
+        ScopedMarker(Device& device, const char* name) : m_device(device) { m_device.PushMarker(name); }
+        ~ScopedMarker() { m_device.PopMarker(); }
+        ScopedMarker(const ScopedMarker&) = delete;
+        ScopedMarker& operator=(const ScopedMarker&) = delete;
+
+    private:
+        Device& m_device;
+    };
+
+    // Returns nullptr on failure (logged). debug_layer enables the D3D12 debug layer.
+    std::unique_ptr<Device> CreateD3D12Device(const NativeWindow& window, uint32_t width, uint32_t height, bool debug_layer);
+}

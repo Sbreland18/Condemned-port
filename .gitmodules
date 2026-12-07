@@ -2,3 +2,6 @@
 	path = tools/XenonRecomp
 	url = https://github.com/Sbreland18/XenonRecomp.git
 	branch = condemned
+[submodule "runtime/thirdparty/SDL"]
+	path = runtime/thirdparty/SDL
+	url = https://github.com/libsdl-org/SDL.git

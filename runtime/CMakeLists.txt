@@ -1,4 +1,5 @@
-# Runtime (hand-written). Phase 1: kernel shim library + headless boot runner.
+# Runtime (hand-written): kernel shim library, headless boot runner (Phase 1) and the
+# windowed runner with the SDL3 window and D3D12 renderer (Phase 2).
 
 if(NOT TARGET CondemnedRecomp)
     message(WARNING "CondemnedRecomp is not available: skipping runtime targets.")
@@ -28,6 +29,27 @@ endif()
 add_executable(CondemnedHeadless kernel/headless_main.cpp)
 target_link_libraries(CondemnedHeadless PRIVATE CondemnedKernel)
 
+# Windowed runner: SDL3 (submodule runtime/thirdparty/SDL, static) + the D3D12 RHI backend.
+if(CONDEMNED_RHI_D3D12)
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+    add_subdirectory(thirdparty/SDL EXCLUDE_FROM_ALL)
+
+    add_library(CondemnedGpu STATIC
+        gpu/d3d12/d3d12_device.cpp
+        gpu/presenter.cpp
+    )
+    target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel SDL3::SDL3-static d3d12 dxgi dxguid)
+
+    add_executable(Condemned condemned_main.cpp)
+    target_link_libraries(Condemned PRIVATE CondemnedGpu)
+endif()
+
 # Boot tests (Phase 1 definition of done). They run the real title, so they need the local
 # game data (source/default_unpacked.xex and source/extracted, never committed); without it
 # the runner exits with 77 and ctest reports the tests as skipped.
@@ -50,3 +72,16 @@ set_tests_properties(boot_reaches_main_loop boot_reaches_front_end PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 120
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+
+if(TARGET Condemned)
+    # Windowed runner: SDL3 window + D3D12 device come up and the title's swaps are presented
+    # (needs a D3D12 feature level 12.0 GPU and a desktop session).
+    add_test(NAME windowed_presents_swaps
+        COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
+                --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_windowed.log"
+                --timeout 40 --exit-after-swaps 120)
+    set_tests_properties(windowed_presents_swaps PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+endif()

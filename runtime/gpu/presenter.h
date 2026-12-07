@@ -1,0 +1,37 @@
+#pragma once
+// Window and presentation for the windowed runner: an SDL3 window and the RHI device that
+// presents into it. Phase 2 milestone 1: each guest VdSwap, reached in GPU order by the
+// command processor, presents one frame cleared to a colour that steps with the swap number.
+
+#include "kernel_video.h"
+#include "rhi.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+
+struct SDL_Window;
+
+class Presenter
+{
+public:
+    ~Presenter();
+
+    // Create the window and the device. Call on the host main thread. False on failure (logged).
+    bool Init(uint32_t width, uint32_t height, bool debug_layer);
+
+    // Process window events; call regularly on the host main thread. Returns false once the
+    // user has closed the window.
+    bool PumpEvents();
+
+    // Present the frame for one swap. Called on the GPU command-processor thread.
+    void OnSwap(const Video::SwapInfo& swap);
+
+private:
+    SDL_Window* m_window = nullptr;
+    std::unique_ptr<Rhi::Device> m_device;
+    std::atomic<uint32_t> m_pending_width{0}, m_pending_height{0}; // resize requested by the main thread
+    std::atomic<uint64_t> m_presented{0};
+    uint64_t m_title_presented = 0;     // main thread: frames at the last title update
+    uint64_t m_title_time_ns = 0;
+};
