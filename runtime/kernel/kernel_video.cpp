@@ -70,6 +70,16 @@ namespace
     constexpr uint32_t kRegCoherStatusHost = 0xA31; // name per Xenia's register table
 
     constexpr uint32_t PM4_NOP = 0x10;
+    // Predicated tiling. The title's D3D replays one command buffer per screen tile: before
+    // each pass it sets the bin select (0x51), and draws/fences/callbacks are tagged with
+    // a mask (0x50) and the predicate bit (bit 0 of the type-3 header). A predicated packet
+    // runs only if (mask & select) != 0, so per-frame side effects (e.g. the movie player's
+    // frame-release callback in its draw buffer) happen once per frame, not once per tile.
+    // Opcodes and the predicate rule as in Xenia's command processor; operands (high word
+    // first) as in the title's buffers: mask 0x3 / 0xC / 0xF / 0x80000000, select 0x8 /
+    // 0x80000002 / all ones.
+    constexpr uint32_t PM4_SET_BIN_MASK = 0x50;
+    constexpr uint32_t PM4_SET_BIN_SELECT = 0x51;
     constexpr uint32_t PM4_ME_INIT = 0x48;
     constexpr uint32_t PM4_INDIRECT_BUFFER = 0x3F;
     constexpr uint32_t PM4_WAIT_REG_MEM = 0x3C;
@@ -93,6 +103,7 @@ namespace
         uint32_t callback = 0, callback_user = 0;
         std::map<uint32_t, uint64_t> skipped; // opcode -> count (logged once per opcode)
         uint64_t indirect_buffers = 0;
+        uint64_t bin_mask = ~0ull, bin_select = ~0ull;
         // Last packets seen, logged when a WAIT_REG_MEM stalls for long (diagnosis aid).
         struct Recent { uint32_t header, d0, d1, d2; };
         std::array<Recent, 48> recent{};
@@ -249,8 +260,10 @@ namespace
             }
             const uint32_t op = (h >> 8) & 0x7F;
             const uint32_t n = ((h >> 16) & 0x3FFF) + 1;
-            LOG_GPU(TRACE, "PM4 type3 op 0x%02X n %u: %08X %08X %08X %08X", op, n, rd(at + 1), n > 1 ? rd(at + 2) : 0,
-                    n > 2 ? rd(at + 3) : 0, n > 3 ? rd(at + 4) : 0);
+            LOG_GPU(TRACE, "PM4 type3 op 0x%02X n %u%s: %08X %08X %08X %08X", op, n, (h & 1) ? " (predicated)" : "", rd(at + 1),
+                    n > 1 ? rd(at + 2) : 0, n > 2 ? rd(at + 3) : 0, n > 3 ? rd(at + 4) : 0);
+            if ((h & 1) != 0 && (bin_mask & bin_select) == 0)
+                return 1 + n; // predicated off for the current tile
             switch (op)
             {
             case PM4_INDIRECT_BUFFER:
@@ -268,6 +281,12 @@ namespace
                 }
                 break;
             }
+            case PM4_SET_BIN_MASK:
+                bin_mask = (uint64_t(rd(at + 1)) << 32) | rd(at + 2);
+                break;
+            case PM4_SET_BIN_SELECT:
+                bin_select = (uint64_t(rd(at + 1)) << 32) | rd(at + 2);
+                break;
             case PM4_MEM_WRITE:
                 for (uint32_t k = 1; k < n; k++)
                     WriteMemory(rd(at + 1) + 4 * (k - 1), rd(at + 1 + k));
@@ -479,16 +498,18 @@ PPC_FUNC(__imp__VdIsHSIOTrainingSucceeded)
 
 // VdSwap(r3 = command-buffer space, ...) -> 0. The caller (sub_826CA558) reserves 64 dwords
 // with sub_826CCD10 (which returns the cursor = last written dword), passes cursor + 4 as r3
-// and afterwards moves the cursor to cursor + 256, so the kernel owns exactly 63 dwords that
-// the GPU will execute. The real kernel writes its swap packet there; this runtime has no
-// display, so it fills the space with one PM4 NOP packet (type 3, opcode 0x10, 62 data
-// dwords). Left untouched (zeros) the space parses as 2-dword type-0 packets and the odd
-// dword count desynchronises everything after it.
+// and afterwards moves the cursor to cursor + 256. Command writes are pre-incremented
+// (stwu rX,4(cursor), e.g. 0x826CD444), so the cursor is the last written dword and the
+// kernel owns the 64 dwords cursor + 4 ... cursor + 256 that the GPU will execute. The real
+// kernel writes its swap packet there; this runtime has no display, so it fills the space
+// with one PM4 NOP packet (type 3, opcode 0x10, 63 data dwords). A packet one dword short
+// leaves the last dword stale; boot 20 executed such a dword (0x10000042) as a 4097-register
+// type-0 write that overwrote SCRATCH_UMSK/ADDR and stalled the GPU callback handshake.
 PPC_FUNC(__imp__VdSwap)
 {
     (void)base;
     IMPORT_ENTER(VdSwap);
-    constexpr uint32_t kSwapDwords = 63;
+    constexpr uint32_t kSwapDwords = 64;
     const uint32_t buffer = ctx.r3.u32;
     GuestMemory::Write32(buffer, 0xC0000000u | ((kSwapDwords - 2) << 16) | (PM4_NOP << 8));
     for (uint32_t i = 1; i < kSwapDwords; i++)
