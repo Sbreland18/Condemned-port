@@ -15529,3 +15529,69 @@ labels = [
     0x82DCEC40,
 ]
 
+
+# Added by tools/find_missed_tables.py (absolute tables XenonAnalyse did not detect;
+# each verified: word count == cmplwi bound + 1, all targets inside the function).
+# missed by XenonAnalyse: table 0x8280D294 in sub_8280CE10, bound cmplwi r19,20 (verified)
+[[switch]]
+base = 0x8280D290
+r = 19
+labels = [
+    0x8280D2E8,
+    0x8280D2E8,
+    0x8280CE58,
+    0x8280D2E8,
+    0x8280D2E8,
+    0x8280D3D0,
+    0x8280D2E8,
+    0x8280D35C,
+    0x8280D2E8,
+    0x8280D2E8,
+    0x8280CE58,
+    0x8280CE58,
+    0x8280D2E8,
+    0x8280D2E8,
+    0x8280CE58,
+    0x8280CE58,
+    0x8280CE58,
+    0x8280CE58,
+    0x8280D2E8,
+    0x8280D2E8,
+    0x8280D2E8,
+]
+
+# missed by XenonAnalyse: table 0x828D02B4 in sub_828D0130, bound cmplwi r10,28 (verified)
+[[switch]]
+base = 0x828D02B0
+r = 10
+labels = [
+    0x828D0328,
+    0x828D04B8,
+    0x828D0570,
+    0x828D0604,
+    0x828D0694,
+    0x828D0738,
+    0x828D07F8,
+    0x828D08B8,
+    0x828D0978,
+    0x828D0A1C,
+    0x828D0A84,
+    0x828D0AAC,
+    0x828D0AB8,
+    0x828D0BBC,
+    0x828D0C2C,
+    0x828D0C88,
+    0x828D0D10,
+    0x828D0E34,
+    0x828D1174,
+    0x828D1384,
+    0x828D13EC,
+    0x828D1578,
+    0x828D1604,
+    0x828D16B8,
+    0x828D16DC,
+    0x828D17C4,
+    0x828D186C,
+    0x828D1874,
+    0x828D19DC,
+]
