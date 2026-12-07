@@ -44,13 +44,23 @@ namespace
     constexpr uint8_t kTypeThread = 6;
 
     constexpr uint32_t kEventBodySize = 0x10;
-    constexpr uint32_t kThreadBodySize = 0x200;      // zeroed; only the header is modelled
+    constexpr uint32_t kThreadBodySize = 0x200;      // zeroed; header and thread id (+332) modelled
     constexpr uint32_t kPcrSize = 0x2000;            // r13 block, zeroed except the fields below
     // PCR + 268 (u8): number of the hardware thread the code runs on. The title's graphics
     // interrupt handler (sub_826CB210) does `lbz r10,268(r13)` and clears bit (1 << r10) of
     // the GPU interrupt mailbox, and the GPU raises that interrupt for the CPU mask given in
     // the PM4 INTERRUPT packet (mask 4 = hardware thread 2 in the boot log).
     constexpr uint32_t kPcrCurrentProcessor = 268;
+    // PCR + 256 (u32): the current thread object (KTHREAD*). Verified from the title's use:
+    // its SetLastError paths (sub_821747B8, sub_82179580) store and GetLastError
+    // (sub_821795D0) loads a per-thread error code at *(r13+256)+352, and sub_826BCD68
+    // returns *(r13+256)+332, which the GPU hang check (sub_826DEB98) compares with an owner
+    // value saved in the device (+10376), i.e. a per-thread id. Both offsets are the last-error
+    // and thread-id fields of Xenia's X_KTHREAD (0x160, 0x14C). The hang check also reads
+    // *(r13+256)+88 as a millisecond time base (it reports a hang when it advances by 2000);
+    // that field is not modelled and stays 0, so the check never fires.
+    constexpr uint32_t kPcrCurrentThread = 256;
+    constexpr uint32_t kThreadId = 332;
 
     // Lowest hardware thread allowed by an affinity mask (0 if none).
     uint8_t ProcessorFromAffinity(uint32_t affinity)
@@ -70,6 +80,12 @@ namespace
     constexpr SIZE_T kHostStackSize = 64ull * 1024 * 1024;
     constexpr SIZE_T kMainHostStackSize = 256ull * 1024 * 1024;
     constexpr uint32_t X_CREATE_SUSPENDED = 0x1;
+    // ExCreateThread flag 0x80: return the thread object (KTHREAD*) instead of a handle. The
+    // title's GPU setup (sub_826E01B0) creates its per-CPU interpreter threads with flags
+    // 0x80 | affinity << 24 and passes the returned value to KeSetBasePriorityThread
+    // (0x826E0320) and, at shutdown, to KeWaitForSingleObject (sub_826DEF78), both of which
+    // take an object pointer. Same flag meaning as in Xenia's ExCreateThread.
+    constexpr uint32_t X_CREATE_RETURN_OBJECT = 0x80;
 
     struct Object
     {
@@ -317,6 +333,8 @@ namespace
         t->suspend_count = suspended ? 1 : 0;
         if (t->guest_addr == 0 || t->stack == 0 || t->pcr == 0)
             return nullptr;
+        GuestMemory::Write32(t->pcr + kPcrCurrentThread, t->guest_addr);
+        GuestMemory::Write32(t->guest_addr + kThreadId, t->id);
         {
             std::lock_guard lock(g_table_mutex);
             g_threads.emplace(t->id, t);
@@ -580,13 +598,14 @@ PPC_FUNC(__imp__ExCreateThread)
     }
     t->affinity = flags >> 24;
     SetPcrProcessor(t->pcr, ProcessorFromAffinity(t->affinity));
-    const uint32_t h = AddHandle(t);
+    const uint32_t h = AddHandle(t); // also keeps the thread alive when the object is returned
     if (handle_out != 0)
-        GuestMemory::Write32(handle_out, h);
+        GuestMemory::Write32(handle_out, (flags & X_CREATE_RETURN_OBJECT) != 0 ? t->guest_addr : h);
     if (id_out != 0)
         GuestMemory::Write32(id_out, t->id);
-    LOG_KERNEL(INFO, "ExCreateThread: thread %u handle %08X routine 0x%08X ctx 0x%08X%s stack 0x%X (lr=%08X)", t->id, h,
-               routine, context, (flags & X_CREATE_SUSPENDED) ? " suspended" : "", t->stack_size, uint32_t(ctx.lr));
+    LOG_KERNEL(INFO, "ExCreateThread: thread %u handle %08X%s routine 0x%08X ctx 0x%08X%s stack 0x%X (lr=%08X)", t->id, h,
+               (flags & X_CREATE_RETURN_OBJECT) != 0 ? " (object returned)" : "", routine, context,
+               (flags & X_CREATE_SUSPENDED) ? " suspended" : "", t->stack_size, uint32_t(ctx.lr));
     ctx.r3.u64 = X_STATUS_SUCCESS;
 }
 
