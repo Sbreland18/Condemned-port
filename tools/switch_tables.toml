@@ -57,13 +57,10 @@ labels = [
     0x821FB5F8,
 ]
 
-[[switch]]
-base = 0x82204B44
-r = 3
-default = 0x82204B1C
-labels = [
-    0x0,
-]
+# REMOVED by hand (2026-12-07): 0x82204B44 is not a switch. It is a tail call
+# through a function-pointer table in .data (0x831A7D48, r11 = 0x831A0000 + 0x7D48),
+# indexed by *(r3). The table is zero in the image (filled at runtime), so XenonAnalyse
+# read a single label 0x0. Without an entry, the bctr is recompiled as an indirect call.
 
 [[switch]]
 base = 0x82211EDC

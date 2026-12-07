@@ -45,8 +45,16 @@ setjmp_address = 0x82B0D9E0
 # .text holds a 3.1 MB run of genuine zeros (0x82DCF54C-0x830E7310; the
 # XexTool -b basefile of the original xex shows the same zeros). Without
 # this entry, every zero word in that run becomes its own 4-byte "function".
+# Each function whose .pdata entry has the exception flag is preceded by 8 bytes:
+# [handler address][handler data]. These are data, not code. Without the entries
+# below, the gap analysis starts a fake function at (start - 8), runs into the real
+# function, and splits it at its switch labels. Both values were found by reading the
+# word at (start - 8) for all 492 flagged .pdata entries. 488 of them use one of
+# these two values, and each value occurs in .text exactly as often as it is used.
 invalid_instructions = [
     { data = 0x00000000, size = 4 }, # padding
+    { data = 0x82B0C008, size = 8 }, # in-image frame handler (382 functions); presumably __CxxFrameHandler
+    { data = 0x821700B0, size = 8 }, # __C_specific_handler import thunk, xboxkrnl ordinal 0x1A5 (106 functions)
 ]
 
 # functions = [ ]      # add manual boundaries here if analysis misses any

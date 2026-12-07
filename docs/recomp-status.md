@@ -55,11 +55,43 @@ Result with fork e48a7e2: **0 errors, 0 warnings**. `build/recomp/CondemnedRecom
 symbols (the kernel/xam import thunks and the `__imp__` overrides) will only show up once
 Phase 1 links a runtime against it.
 
-## Remaining recompiler errors
-- **2,514 "switch case jumps outside function" errors across 95 switch tables.** The
-  function boundaries are wrong for functions that contain jump tables (a known XenonAnalyse
-  limitation). Fix: manual `functions = [...]` entries in config.toml, or teach the analyzer
-  to use switch_tables.toml when sizing functions.
+## Switch tables jumping outside their function: burn-down
+
+`tools/switch_report.py` classifies these errors. Inputs are the xex, the run log, the mapping and
+switch_tables.toml. For each failing switch it reports the containing function, .pdata coverage,
+the label range, and the analyzed function starts that the labels cross.
+
+| Step | Where | Errors (labels / tables) | Functions |
+|---|---|---|---|
+| Before | | 2,514 / 95 | 92,901 |
+| Skip frame-handler words before exception-flagged functions | config.toml `invalid_instructions` | 2,027 / 88 | 92,204 |
+| Analyzer follows known jump tables when sizing functions | fork 00a8c1f | 1 / 1 | 91,356 |
+| Remove a false-positive table at 0x82204B44 | switch_tables.toml (commented) | **0 / 0** | 91,356 |
+
+1. **Frame-handler words (7 tables, all inside .pdata functions).** 492 .pdata entries carry
+   the exception flag, and each of those functions is preceded by 8 bytes,
+   `[handler][handler data]`. The gap analysis treated those 8 bytes as code. It started a fake
+   function at `start - 8`, ran into the real function, and split it at its case labels.
+   488 of the 492 use one of two handlers: 0x82B0C008 (in-image, 382 uses) or 0x821700B0
+   (the xboxkrnl `__C_specific_handler` thunk, ordinal 0x1A5, 106 uses). Each value occurs in
+   .text exactly as often as it is used. Both are now `invalid_instructions` with size 8,
+   the same technique UnleashedRecomp uses.
+2. **Leaf functions with switches (87 tables, not in .pdata).** `Function::Analyze` ended
+   every bctr, so the case blocks after it became separate "functions". The fork now passes a
+   bctr → labels map (built from switch_tables.toml) into the analyzer. It continues at each
+   label, and it covers inline table data between the bctr and the first label so the blocks
+   stay contiguous. This general fix is better than 87 hand-written `functions` entries,
+   because it also stays correct if switch_tables.toml is regenerated.
+3. **0x82204B44 is not a switch.** It is a tail call through a function-pointer table in
+   .data at 0x831A7D48 (`lis r11,-31974; addi r11,r11,32072`), which is all zeros in the image.
+   XenonAnalyse read one label, 0x0. Removing the entry, with a comment left in the toml,
+   makes the bctr an indirect call.
+
+After all three: XenonRecomp exits 0 with 91,356 functions, 0 unsupported instructions and
+0 switch errors. CondemnedRecomp (356 translation units) builds with **0 errors and 0 warnings**.
+The library is 229,062,556 bytes and builds in about 45 s.
+
+## Remaining recompiler messages
 - 31 "unable to decode" in .xedata (0x82172C04-0x82172C98). That section is export data
   that is flagged executable, so these are harmless.
 
