@@ -2,8 +2,15 @@
 // Thin render hardware interface. Every graphics-API call of runtime/gpu goes through it, so
 // the D3D12 backend (primary) and the Phase 6 Vulkan backend are interchangeable. API-specific
 // code lives only in the backend folders (runtime/gpu/d3d12/, later runtime/gpu/vulkan/;
-// CLAUDE.md §2 "Respect the RHI boundary"); this header and its users stay API-neutral. Phase 2 milestone 1 needs only a swap chain: clear the back buffer
-// and present; the interface grows with the command processor.
+// CLAUDE.md §2 "Respect the RHI boundary"); this header and its users stay API-neutral.
+//
+// Binding model (matches xenos_shader_common.h): three constant blocks (vertex constants,
+// pixel constants, shared constants), and bindless textures and samplers addressed by the
+// indices that the shared constants carry.
+//
+// Recording: all calls except Resize come from one thread (the GPU command-processor thread).
+// Recording calls go into the current frame, which opens on the first call after EndFrame.
+// EndFrame submits the frame and presents it.
 
 #include <cstdint>
 #include <memory>
@@ -17,6 +24,99 @@ namespace Rhi
         void* hwnd = nullptr; // Win32 HWND
     };
 
+    enum class Format : uint8_t
+    {
+        Unknown,
+        R8_UNORM,
+        R8G8_UNORM,
+        R8G8B8A8_UNORM,
+        R8G8B8A8_SNORM,
+        R8G8B8A8_UINT,
+        R16G16_FLOAT,
+        R16G16B16A16_FLOAT,
+        R32_FLOAT,
+        R32G32_FLOAT,
+        R32G32B32_FLOAT,
+        R32G32B32A32_FLOAT,
+    };
+    uint32_t FormatBytes(Format format); // bytes per texel / element (rhi.cpp)
+
+    // Texture component mapping for sampling: per output component (x, y, z, w), the source
+    // component 0-3, or 4 = constant 0, 5 = constant 1.
+    struct Swizzle
+    {
+        uint8_t c[4] = {0, 1, 2, 3};
+        bool operator==(const Swizzle&) const = default;
+    };
+
+    struct TextureDesc
+    {
+        uint32_t width = 1, height = 1;
+        Format format = Format::R8G8B8A8_UNORM;
+        bool render_target = false;
+        const char* name = "";
+    };
+
+    class Texture
+    {
+    public:
+        virtual ~Texture() = default;
+        virtual uint32_t Width() const = 0;
+        virtual uint32_t Height() const = 0;
+        virtual Format GetFormat() const = 0;
+    };
+
+    enum class Filter : uint8_t { Point, Linear };
+    enum class AddressMode : uint8_t { Wrap, Mirror, Clamp, Border };
+    struct SamplerDesc
+    {
+        Filter min = Filter::Linear, mag = Filter::Linear, mip = Filter::Point;
+        AddressMode u = AddressMode::Clamp, v = AddressMode::Clamp, w = AddressMode::Clamp;
+        bool operator==(const SamplerDesc&) const = default;
+    };
+
+    enum class Topology : uint8_t { PointList, LineList, LineStrip, TriangleList, TriangleStrip };
+    enum class CullMode : uint8_t { None, Front, Back };
+    enum class BlendFactor : uint8_t
+    {
+        Zero, One, SrcColor, InvSrcColor, SrcAlpha, InvSrcAlpha, DestColor, InvDestColor,
+        DestAlpha, InvDestAlpha, Constant, InvConstant, SrcAlphaSaturate,
+    };
+    enum class BlendOp : uint8_t { Add, Subtract, RevSubtract, Min, Max };
+
+    struct VertexElement
+    {
+        uint32_t semantic_index = 0; // TEXCOORDn
+        Format format = Format::Unknown;
+        uint32_t slot = 0;
+        uint32_t offset = 0; // bytes
+        bool operator==(const VertexElement&) const = default;
+    };
+
+    struct PipelineDesc
+    {
+        const std::vector<uint8_t>* vertex_shader = nullptr;
+        const std::vector<uint8_t>* pixel_shader = nullptr;
+        std::vector<VertexElement> elements;
+        Topology topology = Topology::TriangleList;
+        CullMode cull = CullMode::None;
+        bool front_ccw = false;
+        bool blend = false;
+        BlendFactor src = BlendFactor::One, dst = BlendFactor::Zero, src_alpha = BlendFactor::One,
+                    dst_alpha = BlendFactor::Zero;
+        BlendOp op = BlendOp::Add, op_alpha = BlendOp::Add;
+        uint8_t write_mask = 0xF; // RGBA
+        Format color_format = Format::R8G8B8A8_UNORM;
+    };
+
+    class Pipeline
+    {
+    public:
+        virtual ~Pipeline() = default;
+    };
+
+    enum class ConstantBlock : uint8_t { Vertex = 0, Pixel = 1, Shared = 2 };
+
     class Device
     {
     public:
@@ -24,24 +124,46 @@ namespace Rhi
 
         virtual std::string AdapterName() const = 0;
 
-        // One frame: BeginFrame waits for the next back buffer to be free and opens command
-        // recording into it; EndFrame submits the commands and presents. Calls between them
-        // record into the frame. All frame calls come from one thread at a time.
-        virtual bool BeginFrame() = 0;
-        virtual void ClearBackBuffer(const float rgba[4]) = 0;
-        virtual bool EndFrame(uint32_t sync_interval) = 0;
+        // Submit the current frame, with `present` (or black if null) scaled into the window
+        // with its aspect ratio kept, and present it. False on failure (logged).
+        virtual bool EndFrame(Texture* present, uint32_t sync_interval) = 0;
 
         // Debug markers around passes (PIX / RenderDoc / Nsight, CLAUDE.md §8).
         virtual void PushMarker(const char* name) = 0;
         virtual void PopMarker() = 0;
 
-        // Resize the back buffers (outside BeginFrame/EndFrame). False on failure (logged).
+        // Resize the back buffers (between frames). False on failure (logged).
         virtual bool Resize(uint32_t width, uint32_t height) = 0;
 
         // Compile HLSL (XenosRecomp output with xenos_shader_common.h) to this backend's
         // bytecode. Thread-safe. False with the compiler's messages in error.
         virtual bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode,
                                    std::string& error) = 0;
+
+        // Resources. The bindless index of a (texture, swizzle) view or of a sampler is what
+        // shaders receive in the shared constants; index 0 is a black texture and a
+        // point-clamp sampler. Textures must outlive the frames that use them.
+        virtual std::unique_ptr<Texture> CreateTexture(const TextureDesc& desc) = 0;
+        virtual void UploadTexture(Texture& texture, const void* data, uint32_t row_pitch) = 0;
+        virtual uint32_t TextureIndex(Texture& texture, const Swizzle& swizzle) = 0;
+        virtual uint32_t SamplerIndex(const SamplerDesc& desc) = 0;
+        virtual std::unique_ptr<Pipeline> CreatePipeline(const PipelineDesc& desc) = 0;
+
+        // Render target operations.
+        virtual void ClearTexture(Texture& target, const float rgba[4]) = 0;
+        virtual void CopyTexture(Texture& dst, uint32_t dst_x, uint32_t dst_y, Texture& src, uint32_t src_x,
+                                 uint32_t src_y, uint32_t width, uint32_t height) = 0;
+
+        // Draw state and draws. Data passed by pointer is copied into the frame's upload memory.
+        virtual void SetRenderTarget(Texture& target) = 0;
+        virtual void SetViewport(float x, float y, float width, float height) = 0;
+        virtual void SetScissor(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0;
+        virtual void SetPipeline(Pipeline& pipeline) = 0;
+        virtual void SetConstants(ConstantBlock block, const void* data, uint32_t size) = 0;
+        virtual void SetVertexBuffer(uint32_t slot, const void* data, uint32_t size, uint32_t stride) = 0;
+        virtual void SetIndexBuffer(const void* data, uint32_t size, bool index32) = 0;
+        virtual void Draw(uint32_t vertex_count) = 0;
+        virtual void DrawIndexed(uint32_t index_count) = 0;
     };
 
     // RAII debug marker: the RHI-level PIXScopedEvent.

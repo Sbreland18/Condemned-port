@@ -14,3 +14,22 @@ std::unique_ptr<Rhi::Device> Rhi::CreateDevice(Backend backend, const DeviceDesc
     LOG_GPU(ERROR, "RHI: unknown backend %d", int(backend));
     return nullptr;
 }
+uint32_t Rhi::FormatBytes(Format format)
+{
+    switch (format)
+    {
+    case Format::R8_UNORM: return 1;
+    case Format::R8G8_UNORM: return 2;
+    case Format::R8G8B8A8_UNORM:
+    case Format::R8G8B8A8_SNORM:
+    case Format::R8G8B8A8_UINT:
+    case Format::R16G16_FLOAT:
+    case Format::R32_FLOAT: return 4;
+    case Format::R16G16B16A16_FLOAT:
+    case Format::R32G32_FLOAT: return 8;
+    case Format::R32G32B32_FLOAT: return 12;
+    case Format::R32G32B32A32_FLOAT: return 16;
+    case Format::Unknown: break;
+    }
+    return 0;
+}

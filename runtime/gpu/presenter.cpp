@@ -3,36 +3,7 @@
 
 #include <SDL3/SDL.h>
 
-#include <cmath>
 #include <cstdio>
-
-namespace
-{
-    // Milestone-1 frame colour: a dim hue that advances 2 degrees per swap, so the window
-    // visibly follows the title's swap rate (a stalled title shows a frozen colour).
-    void SwapColour(uint64_t index, float rgba[4])
-    {
-        const float h = float(index % 180) / 30.0f; // 0..6
-        const float v = 0.35f, s = 0.6f;
-        const float c = v * s;
-        const float x = c * (1.0f - std::fabs(std::fmod(h, 2.0f) - 1.0f));
-        float r = 0, g = 0, b = 0;
-        switch (int(h))
-        {
-        case 0: r = c, g = x; break;
-        case 1: r = x, g = c; break;
-        case 2: g = c, b = x; break;
-        case 3: g = x, b = c; break;
-        case 4: r = x, b = c; break;
-        default: r = c, b = x; break;
-        }
-        const float m = v - c;
-        rgba[0] = r + m;
-        rgba[1] = g + m;
-        rgba[2] = b + m;
-        rgba[3] = 1.0f;
-    }
-}
 
 Presenter::~Presenter()
 {
@@ -104,24 +75,17 @@ bool Presenter::PumpEvents()
     return true;
 }
 
-void Presenter::OnSwap(const Video::SwapInfo& swap)
+void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
 {
-    if (const uint32_t w = m_pending_width.exchange(0), h = m_pending_height.exchange(0); w != 0 && h != 0)
-        m_device->Resize(w, h);
-    if (!m_device->BeginFrame())
-        return;
-    {
-        Rhi::ScopedMarker marker(*m_device, "VdSwap frame (milestone 1: clear only)");
-        float rgba[4];
-        SwapColour(swap.index, rgba);
-        m_device->ClearBackBuffer(rgba);
-    }
     // Sync interval 1: present on the host's vertical blank, like the console's swap.
-    if (m_device->EndFrame(1))
+    if (m_device->EndFrame(frame, 1))
     {
         const uint64_t n = m_presented.fetch_add(1) + 1;
         if (n == 1 || n % 600 == 0)
-            LOG_GPU(INFO, "Presented frame %llu (VdSwap #%llu)", static_cast<unsigned long long>(n),
-                    static_cast<unsigned long long>(swap.index));
+            LOG_GPU(INFO, "Presented frame %llu (VdSwap #%llu)%s", static_cast<unsigned long long>(n),
+                    static_cast<unsigned long long>(swap.index), frame == nullptr ? ", nothing resolved yet" : "");
     }
+    // Between frames: apply a resize the main thread saw.
+    if (const uint32_t w = m_pending_width.exchange(0), h = m_pending_height.exchange(0); w != 0 && h != 0)
+        m_device->Resize(w, h);
 }

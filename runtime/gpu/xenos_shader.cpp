@@ -22,6 +22,11 @@ namespace XenosShader
             error = "vertex fetches could not be listed";
             return false;
         }
+        if (!findMicrocodeTextureFetches(microcode, dwords, out.texture_fetches))
+        {
+            error = "texture fetches could not be listed";
+            return false;
+        }
         ShaderRecompiler recompiler;
         recompiler.pixelShaderConstantCount = 256;
         recompiler.recompile(container.data(), kXenosShaderCommon);

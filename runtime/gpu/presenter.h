@@ -1,7 +1,7 @@
 #pragma once
 // Window and presentation for the windowed runner: an SDL3 window and the RHI device that
-// presents into it. Phase 2 milestone 1: each guest VdSwap, reached in GPU order by the
-// command processor, presents one frame cleared to a colour that steps with the swap number.
+// presents into it. Each guest VdSwap, reached in GPU order by the command processor, submits
+// the frame's rendering and presents the texture the title resolved its frame to.
 
 #include "kernel_video.h"
 #include "rhi.h"
@@ -25,8 +25,9 @@ public:
     // user has closed the window.
     bool PumpEvents();
 
-    // Present the frame for one swap. Called on the GPU command-processor thread.
-    void OnSwap(const Video::SwapInfo& swap);
+    // Present the frame for one swap: rame scaled into the window (black if null). Called on
+    // the GPU command-processor thread.
+    void OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame);
 
     // The device (valid after a successful Init).
     Rhi::Device& GetDevice() { return *m_device; }
