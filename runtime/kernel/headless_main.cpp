@@ -3,9 +3,11 @@
 // host thread with a large stack. No window, GPU, audio or input.
 //
 // Usage: CondemnedHeadless [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds] [--trace]
+//                         [--game-dir source/extracted] [--watch hexaddr]
 
 #include "guest_memory.h"
 #include "imports.h"
+#include "vfs.h"
 #include "log.h"
 
 #include <ppc_recomp_shared.h>
@@ -76,6 +78,10 @@ namespace
         {
             snprintf(what, sizeof(what), "Exception 0x%08lX at host rip %p", code, r->ExceptionAddress);
         }
+        const auto rip = reinterpret_cast<uintptr_t>(r->ExceptionAddress);
+        const auto module = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        LOG_KERNEL(ERROR, "  host rip = exe+0x%llX (symbolize with llvm-symbolizer --obj=CondemnedHeadless.exe)",
+                   static_cast<unsigned long long>(rip - module));
         LogContext(what);
         ExitProcess(2);
     }
@@ -116,10 +122,16 @@ int main(int argc, char** argv)
     std::string xex = "source/default_unpacked.xex";
     std::string log_path;
     DWORD timeout_ms = 30000;
+    std::string game_dir = "source/extracted";
+    uint32_t watch = 0;
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc)
             log_path = argv[++i];
+        else if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc)
+            game_dir = argv[++i];
+        else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc)
+            watch = uint32_t(strtoul(argv[++i], nullptr, 16));
         else if (strcmp(argv[i], "--trace") == 0)
             LogSetMinSeverity(LogSeverity::TRACE);
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc)
@@ -133,6 +145,7 @@ int main(int argc, char** argv)
     LOG_KERNEL(INFO, "CondemnedHeadless (phase 1): %s", xex.c_str());
     AddVectoredExceptionHandler(1, CrashHandler);
 
+    Vfs::SetGameDirectory(game_dir);
     if (!GuestMemory::Init())
         return 1;
     uint32_t entry = GuestMemory::LoadXex(xex);
@@ -140,6 +153,8 @@ int main(int argc, char** argv)
         return 1;
     GuestMemory::InstallFunctionTable(PPCFuncMappings, UnmappedIndirectCall);
     Imports::InstallVariableImports();
+    if (watch != 0)
+        Imports::SetWatch(watch);
 
     HANDLE thread = CreateThread(nullptr, kHostStackSize, GuestMainThread, &entry, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (thread == nullptr)

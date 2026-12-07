@@ -9,6 +9,9 @@ namespace Imports
     // Record a call to an implemented import (for crash reports).
     void NoteCall(const char* name, uint32_t lr);
 
+    // Debug: log every change of the guest u32 at guest_addr, checked at each import call.
+    void SetWatch(uint32_t guest_addr);
+
     // Name and caller lr of the last import called on this thread (nullptr if none).
     const char* LastImport(uint32_t* lr);
 

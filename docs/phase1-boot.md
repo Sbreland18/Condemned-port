@@ -87,6 +87,45 @@ Result: there is no crash any more, and the process exits with code 0.
 
 The next blocker is the VFS: mapping `d:\` (root handle 0xFFFFFFFD) to `source/extracted`.
 
+## Third boot (2026-12-07): VFS and file calls
+
+What was added:
+
+- **`runtime/kernel/vfs.*`:** maps `d:\`, `game:\` and `\Device\Cdrom0\` to `source/extracted`, case-insensitively. Use `--game-dir` to change the folder. Paths containing `..` are refused, and so are unknown devices (each is logged once).
+- **`runtime/kernel/kernel_io.cpp`:** file handles backed by host files, read-only. These calls are implemented:
+  - NtCreateFile and NtOpenFile;
+  - NtReadFile, which completes synchronously (events and APCs are logged but not signalled yet);
+  - NtQueryInformationFile, for FileNetworkOpen, FileStandard and FilePosition;
+  - NtSetInformationFile, for FilePosition;
+  - NtQueryFullAttributesFile;
+  - NtQueryDirectoryFile, with wildcard patterns, one entry per call;
+  - NtClose. Handles that aren't files are logged and reported as closed.
+- **Two missed jump tables:** XenonAnalyse did not detect the tables at 0x828D02B4 (in sub_828D0130) and 0x8280D294 (in sub_8280CE10). Both are inline tables reached through `lis/addi/rlwinm/lwzx/mtctr/bctr`, and both bounds checks sit away from the table jump. `tools/find_missed_tables.py` scans the image for this pattern. It only emits a table when the number of entries equals the `cmplwi` bound + 1 and every target lies inside the function. Both entries were added to `switch_tables.toml`. The other 9 `bctr` instructions recompiled as indirect calls are dispatches through function-pointer tables, which is correct.
+- **`--watch ADDR`:** a debug option that logs every change to a guest u32, checked at each import call. I used it to find the corruption described below.
+
+Fixes found along the way:
+
+- The first VFS boot jumped to 0x831A0000. `--watch 831E2314` showed that the CRT's KeTlsGetValue pointer was overwritten after an NtQueryDirectoryFile stub returned success without filling its output buffer.
+- The game then walked uninitialised directory entries. Implementing NtQueryDirectoryFile fixed it.
+
+Result: there is no crash, and the process exits with code 0 after about 0.2 s.
+
+1. The game reads `default.archcfg` and opens `Layer0.arch00` and `Layer1.arch00` five times each. It reads archive data, then reads `autoexec.cfg`. `display.cfg` and `settings.cfg` are not on the disc.
+2. It probes `D:\Save` and tries to create it (disposition 2), which is refused because the disc is read-only.
+3. It reaches graphics init:
+   - VdInitializeEngines;
+   - VdSetGraphicsInterruptCallback;
+   - VdSetSystemCommandBufferGpuIdentifierAddress;
+   - MmAllocatePhysicalMemoryEx, which the stub answers with 0 (allocation failed).
+4. It retries graphics init 4 times, calls VdShutdownEngines, and the game's main returns 0.
+
+Next blockers, from this log:
+
+- MmAllocatePhysicalMemoryEx / MmFreePhysicalMemory. The requests are 0x8000 and 0x300000 bytes with protect 0x404 / 0x20000404.
+- The Vd* entry points needed for a headless GPU init.
+- Kernel objects: NtCreateEvent/Set/Clear/Wait and ExCreateThread. A worker thread is created at lr 826BD998 and never runs.
+- A writable save location for `D:\Save`.
+
 ## Next steps
 
 These were the next steps after the first boot, in order. Steps 1–3 are done (see above):
