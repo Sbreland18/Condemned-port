@@ -619,7 +619,9 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
     // Components before the swizzle: single- and two-component formats replicate their last
     // component into the rest (xenos.h TextureFormat notes); then the fetch constant swizzle
     // (dword 3 bits 1-12: 0-3 component, 4 zero, 5 one).
-    uint32_t log2_bpp = 0;
+    // Blocks: one texel, or 4x4 texels for the DXT formats (stored as BCn after the endian
+    // swap, as Xenia's texture_util does).
+    uint32_t log2_bpp = 0, block = 1;
     Rhi::Format host_format = Rhi::Format::Unknown;
     uint8_t components[4] = {0, 1, 2, 3};
     switch (format)
@@ -627,6 +629,9 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
     case 2: host_format = Rhi::Format::R8_UNORM, log2_bpp = 0, components[1] = components[2] = components[3] = 0; break;
     case 10: host_format = Rhi::Format::R8G8_UNORM, log2_bpp = 1, components[2] = components[3] = 1; break;
     case 6: host_format = Rhi::Format::R8G8B8A8_UNORM, log2_bpp = 2; break;
+    case 18: host_format = Rhi::Format::BC1_UNORM, log2_bpp = 3, block = 4; break; // k_DXT1
+    case 19: host_format = Rhi::Format::BC2_UNORM, log2_bpp = 4, block = 4; break; // k_DXT2_3
+    case 20: host_format = Rhi::Format::BC3_UNORM, log2_bpp = 4, block = 4; break; // k_DXT4_5
     default:
         LogOnce("Texture format %u is not supported yet (sampled as black)", format);
         return 0;
@@ -649,12 +654,16 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
     if (resolved != m_resolved.end() && format == 6)
         return m_device->TextureIndex(*resolved->second.texture, swizzle);
 
+    const uint32_t blocks_w = (width + block - 1) / block, blocks_h = (height + block - 1) / block;
+    if (block > 1 && ((width | height) & 3) != 0)
+        LogOnce("DXT texture %ux%u is not a whole number of blocks: stored padded to %ux%u", width, height, blocks_w * 4,
+                blocks_h * 4);
     GuestTexture& gt = m_guest_textures[{base, d[0], d[1], d[2]}];
     if (gt.texture == nullptr)
     {
         Rhi::TextureDesc td;
-        td.width = width;
-        td.height = height;
+        td.width = blocks_w * block;
+        td.height = blocks_h * block;
         td.format = host_format;
         td.name = "guest texture";
         gt.texture = m_device->CreateTexture(td);
@@ -663,8 +672,9 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
     }
     if (gt.uploaded_frame != m_frames)
     {
-        const uint32_t bpp = 1u << log2_bpp, pitch_aligned = (std::max(pitch, width) + 31) & ~31u;
-        const uint32_t extent = tiled ? pitch_aligned * ((height + 31) & ~31u) * bpp : (pitch * (height - 1) + width) * bpp;
+        const uint32_t bpp = 1u << log2_bpp, pitch_blocks = pitch / block;
+        const uint32_t pitch_aligned = (std::max(pitch_blocks, blocks_w) + 31) & ~31u;
+        const uint32_t extent = tiled ? pitch_aligned * ((blocks_h + 31) & ~31u) * bpp : (pitch_blocks * (blocks_h - 1) + blocks_w) * bpp;
         const uint8_t* src = PhysicalRange(base, extent);
         if (src == nullptr)
         {
@@ -672,16 +682,16 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
             return 0;
         }
         const uint32_t x_or = EndianXor(endian);
-        std::vector<uint8_t> texels(size_t(width) * height * bpp);
-        for (uint32_t y = 0; y < height; y++)
-            for (uint32_t x = 0; x < width; x++)
+        std::vector<uint8_t> texels(size_t(blocks_w) * blocks_h * bpp);
+        for (uint32_t y = 0; y < blocks_h; y++)
+            for (uint32_t x = 0; x < blocks_w; x++)
             {
                 const uint32_t offset = tiled ? uint32_t(Tiled2D(int32_t(x), int32_t(y), pitch_aligned, log2_bpp))
-                                              : (y * pitch + x) * bpp;
+                                              : (y * pitch_blocks + x) * bpp;
                 for (uint32_t b = 0; b < bpp; b++)
-                    texels[(size_t(y) * width + x) * bpp + b] = src[(offset + b) ^ x_or];
+                    texels[(size_t(y) * blocks_w + x) * bpp + b] = src[(offset + b) ^ x_or];
             }
-        m_device->UploadTexture(*gt.texture, texels.data(), width * bpp);
+        m_device->UploadTexture(*gt.texture, texels.data(), blocks_w * bpp);
         gt.uploaded_frame = m_frames;
     }
     return m_device->TextureIndex(*gt.texture, swizzle);

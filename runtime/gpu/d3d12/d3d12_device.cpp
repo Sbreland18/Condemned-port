@@ -116,6 +116,9 @@ namespace
         case Rhi::Format::R32G32_FLOAT: return DXGI_FORMAT_R32G32_FLOAT;
         case Rhi::Format::R32G32B32_FLOAT: return DXGI_FORMAT_R32G32B32_FLOAT;
         case Rhi::Format::R32G32B32A32_FLOAT: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case Rhi::Format::BC1_UNORM: return DXGI_FORMAT_BC1_UNORM;
+        case Rhi::Format::BC2_UNORM: return DXGI_FORMAT_BC2_UNORM;
+        case Rhi::Format::BC3_UNORM: return DXGI_FORMAT_BC3_UNORM;
         case Rhi::Format::Unknown: break;
         }
         return DXGI_FORMAT_UNKNOWN;

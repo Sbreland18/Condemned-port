@@ -38,8 +38,12 @@ namespace Rhi
         R32G32_FLOAT,
         R32G32B32_FLOAT,
         R32G32B32A32_FLOAT,
+        BC1_UNORM, // block-compressed: 4x4 texel blocks, sizes in texels a multiple of 4
+        BC2_UNORM,
+        BC3_UNORM,
     };
-    uint32_t FormatBytes(Format format); // bytes per texel / element (rhi.cpp)
+    uint32_t FormatBytes(Format format); // bytes per texel / element, per 4x4 block for BCn (rhi.cpp)
+    bool IsBlockCompressed(Format format);
 
     // Texture component mapping for sampling: per output component (x, y, z, w), the source
     // component 0-3, or 4 = constant 0, 5 = constant 1.
