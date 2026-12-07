@@ -18,7 +18,8 @@ if(CONDEMNED_BUILD_TOOLS)
     add_subdirectory(tools/XenonRecomp)
 endif()
 
+# Recompiled game code (recomp/generated, local only) -> CondemnedRecomp static library
+add_subdirectory(recomp)
+
 # TODO(phase 1): runtime libraries
 # add_subdirectory(runtime)   # kernel, gpu (RHI: D3D12 first), rt, audio, input
-# TODO(phase 1): recompiled game code
-# add_subdirectory(recomp)    # compiles recomp/generated/*.cpp (local only)
