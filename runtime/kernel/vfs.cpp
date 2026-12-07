@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -10,6 +11,7 @@
 namespace
 {
     std::filesystem::path g_game_dir = "source/extracted";
+    std::filesystem::path g_save_dir;
 
     std::string Lower(std::string s)
     {
@@ -17,8 +19,35 @@ namespace
         return s;
     }
 
-    // Guest devices that name the disc. Compared lower-case, without the trailing separator.
-    const char* const kDiscDevices[] = {"d:", "game:", "\\device\\cdrom0"};
+    struct Mount
+    {
+        const char* prefix; // lower-case, no trailing separator
+        bool writable;
+    };
+    // Longest prefixes first: d:\save must win over d:.
+    const Mount kMounts[] = {
+        {"d:\\save", true},
+        {"d:", false},
+        {"game:", false},
+        {"\\device\\cdrom0", false},
+    };
+
+    // Strip `n` prefix characters and leading separators; refuse '..'.
+    bool Remainder(const std::string& path, size_t n, const std::string& guest_path, std::string& rest)
+    {
+        rest = path.substr(n);
+        while (!rest.empty() && rest.front() == '\\')
+            rest.erase(rest.begin());
+        for (const auto& part : std::filesystem::path(rest))
+        {
+            if (part == "..")
+            {
+                LOG_KERNEL(WARN, "VFS: refusing path with '..': %s", guest_path.c_str());
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 namespace Vfs
@@ -26,34 +55,59 @@ namespace Vfs
     void SetGameDirectory(const std::filesystem::path& dir)
     {
         g_game_dir = dir;
-        LOG_KERNEL(INFO, "VFS: d:\\ and game:\\ -> %s", std::filesystem::absolute(dir).string().c_str());
+        LOG_KERNEL(INFO, "VFS: d:\\ and game:\\ -> %s (read-only)", std::filesystem::absolute(dir).string().c_str());
     }
 
-    bool Resolve(const std::string& guest_path, std::filesystem::path& host)
+    void SetSaveDirectory(const std::filesystem::path& dir)
+    {
+        g_save_dir = dir;
+        LOG_KERNEL(INFO, "VFS: d:\\Save -> %s (writable)", std::filesystem::absolute(dir).string().c_str());
+    }
+
+    std::filesystem::path DefaultSaveDirectory()
+    {
+        char* appdata = nullptr;
+        size_t len = 0;
+        std::filesystem::path root = ".";
+        if (_dupenv_s(&appdata, &len, "LOCALAPPDATA") == 0 && appdata != nullptr)
+        {
+            root = appdata;
+            free(appdata);
+        }
+        return root / "CondemnedPort" / "save";
+    }
+
+    bool Resolve(const std::string& guest_path, std::filesystem::path& host, bool* writable)
     {
         host.clear();
+        if (writable != nullptr)
+            *writable = false;
         std::string p = guest_path;
         std::replace(p.begin(), p.end(), '/', '\\');
         const std::string lower = Lower(p);
 
-        for (const char* device : kDiscDevices)
+        for (const Mount& m : kMounts)
         {
-            const size_t n = strlen(device);
-            if (lower.compare(0, n, device) != 0 || (lower.size() > n && lower[n] != '\\'))
+            const size_t n = strlen(m.prefix);
+            if (lower.compare(0, n, m.prefix) != 0 || (lower.size() > n && lower[n] != '\\'))
                 continue;
-            std::string rest = p.substr(n);
-            while (!rest.empty() && rest.front() == '\\')
-                rest.erase(rest.begin());
-            // Refuse any attempt to climb out of the game directory.
-            for (const auto& part : std::filesystem::path(rest))
+            std::string rest;
+            if (!Remainder(p, n, guest_path, rest))
+                return false;
+            if (m.writable)
             {
-                if (part == "..")
-                {
-                    LOG_KERNEL(WARN, "VFS: refusing path with '..': %s", guest_path.c_str());
-                    return false;
-                }
+                if (g_save_dir.empty())
+                    SetSaveDirectory(DefaultSaveDirectory());
+                std::error_code ec;
+                std::filesystem::create_directories(g_save_dir, ec);
+                host = rest.empty() ? g_save_dir : g_save_dir / rest;
             }
-            host = rest.empty() ? g_game_dir : g_game_dir / rest;
+            else
+            {
+                host = rest.empty() ? g_game_dir : g_game_dir / rest;
+            }
+            if (writable != nullptr)
+                *writable = m.writable;
             return true;
         }
 

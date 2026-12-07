@@ -1,5 +1,5 @@
 // File-system kernel calls on top of the minimal VFS (vfs.h), plus DbgPrint.
-// Phase 1 scope: synchronous, read-only access to the disc (d:\, game:\).
+// Phase 1 scope: synchronous I/O; the disc (d:\, game:\) is read-only, d:\Save is writable.
 //
 // Signatures and guest layouts follow Xenia's xboxkrnl implementation and match the
 // boot-log arguments (e.g. NtCreateFile attributes in r5, NtReadFile IO_STATUS_BLOCK in r7,
@@ -15,6 +15,7 @@
 
 #include "guest_memory.h"
 #include "imports.h"
+#include "kernel_objects.h"
 #include "log.h"
 #include "vfs.h"
 
@@ -43,9 +44,18 @@ namespace
     constexpr uint32_t X_STATUS_OBJECT_PATH_NOT_FOUND = 0xC000003A;
 
     // Creation dispositions; the disc is read-only, so only "open existing" variants work.
+    constexpr uint32_t X_FILE_SUPERSEDE = 0;
     constexpr uint32_t X_FILE_OPEN = 1;
+    constexpr uint32_t X_FILE_CREATE = 2;
     constexpr uint32_t X_FILE_OPEN_IF = 3;
-    constexpr uint32_t X_FILE_OPENED = 1; // IO_STATUS_BLOCK.information after an open
+    constexpr uint32_t X_FILE_OVERWRITE = 4;
+    constexpr uint32_t X_FILE_OVERWRITE_IF = 5;
+    // IO_STATUS_BLOCK.information after an open
+    constexpr uint32_t X_FILE_OPENED = 1;
+    constexpr uint32_t X_FILE_CREATED = 2;
+    constexpr uint32_t X_FILE_OVERWRITTEN = 3;
+    constexpr uint32_t X_FILE_DIRECTORY_FILE = 0x1; // create option
+    constexpr uint32_t X_STATUS_OBJECT_NAME_COLLISION = 0xC0000035;
 
     constexpr uint32_t X_FileStandardInformation = 5;
     constexpr uint32_t X_FilePositionInformation = 14;
@@ -59,6 +69,7 @@ namespace
     {
         HANDLE handle = INVALID_HANDLE_VALUE;
         bool directory = false;
+        bool writable = false;
         uint64_t position = 0;
         std::string guest_path;
         std::filesystem::path host_path;
@@ -149,21 +160,24 @@ namespace
         GuestMemory::Write32(info + 0x34, 0);
     }
 
-    // Shared body of NtCreateFile / NtOpenFile.
+    // Shared body of NtCreateFile / NtOpenFile. `options` are the NT create options
+    // (FILE_DIRECTORY_FILE = 1 creates/opens a directory).
     uint32_t OpenFile(const char* api, uint32_t handle_out, uint32_t access, uint32_t obj_attrs, uint32_t io_status,
-                      uint32_t disposition, uint32_t lr)
+                      uint32_t disposition, uint32_t options, uint32_t lr)
     {
         if (handle_out != 0)
             GuestMemory::Write32(handle_out, 0);
         const std::string guest_path = ObjectAttributesPath(obj_attrs);
         std::filesystem::path host;
-        if (guest_path.empty() || !Vfs::Resolve(guest_path, host))
+        bool writable = false;
+        if (guest_path.empty() || !Vfs::Resolve(guest_path, host, &writable))
         {
             LOG_KERNEL(WARN, "%s \"%s\" -> path not found (lr=%08X)", api, guest_path.c_str(), lr);
             SetIoStatus(io_status, X_STATUS_OBJECT_PATH_NOT_FOUND, 0);
             return X_STATUS_OBJECT_PATH_NOT_FOUND;
         }
-        if (disposition != X_FILE_OPEN && disposition != X_FILE_OPEN_IF)
+        const bool opens_existing_only = disposition == X_FILE_OPEN;
+        if (!writable && disposition != X_FILE_OPEN && disposition != X_FILE_OPEN_IF)
         {
             LOG_KERNEL(WARN, "%s \"%s\" disposition %u on read-only disc -> access denied (lr=%08X)", api,
                        guest_path.c_str(), disposition, lr);
@@ -171,20 +185,61 @@ namespace
             return X_STATUS_ACCESS_DENIED;
         }
 
-        const DWORD attrs = GetFileAttributesW(host.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES)
+        DWORD attrs = GetFileAttributesW(host.c_str());
+        const bool exists = attrs != INVALID_FILE_ATTRIBUTES;
+        uint32_t information = X_FILE_OPENED;
+        if (!exists && (!writable || opens_existing_only))
         {
             LOG_KERNEL(INFO, "%s \"%s\" -> not found (lr=%08X)", api, guest_path.c_str(), lr);
             SetIoStatus(io_status, X_STATUS_OBJECT_NAME_NOT_FOUND, 0);
             return X_STATUS_OBJECT_NAME_NOT_FOUND;
         }
+        if (exists && disposition == X_FILE_CREATE)
+        {
+            SetIoStatus(io_status, X_STATUS_OBJECT_NAME_COLLISION, 0);
+            return X_STATUS_OBJECT_NAME_COLLISION;
+        }
+        if (!exists && (options & X_FILE_DIRECTORY_FILE))
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(host, ec);
+            if (ec)
+            {
+                LOG_KERNEL(WARN, "%s \"%s\": cannot create directory (%s)", api, guest_path.c_str(), ec.message().c_str());
+                SetIoStatus(io_status, X_STATUS_ACCESS_DENIED, 0);
+                return X_STATUS_ACCESS_DENIED;
+            }
+            attrs = FILE_ATTRIBUTE_DIRECTORY;
+            information = X_FILE_CREATED;
+        }
 
         auto file = std::make_shared<HostFile>();
-        file->directory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        file->directory = exists ? (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 : (options & X_FILE_DIRECTORY_FILE) != 0;
         file->guest_path = guest_path;
         file->host_path = host;
-        file->handle =CreateFileW(host.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                   file->directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD host_disposition = OPEN_EXISTING;
+        if (writable && !file->directory)
+        {
+            switch (disposition)
+            {
+            case X_FILE_SUPERSEDE:
+            case X_FILE_OVERWRITE_IF: host_disposition = CREATE_ALWAYS; break;
+            case X_FILE_CREATE: host_disposition = CREATE_NEW; break;
+            case X_FILE_OPEN_IF: host_disposition = OPEN_ALWAYS; break;
+            case X_FILE_OVERWRITE: host_disposition = TRUNCATE_EXISTING; break;
+            default: host_disposition = OPEN_EXISTING; break;
+            }
+            if (!exists)
+                information = X_FILE_CREATED;
+            else if (disposition == X_FILE_SUPERSEDE || disposition == X_FILE_OVERWRITE ||
+                     disposition == X_FILE_OVERWRITE_IF)
+                information = X_FILE_OVERWRITTEN;
+        }
+        const DWORD host_access = writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+        file->writable = writable;
+        file->handle = CreateFileW(host.c_str(), host_access, FILE_SHARE_READ | (writable ? FILE_SHARE_WRITE : 0), nullptr,
+                                   host_disposition, file->directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL,
+                                   nullptr);
         if (file->handle == INVALID_HANDLE_VALUE)
         {
             LOG_KERNEL(WARN, "%s \"%s\": host open failed (error %lu) (lr=%08X)", api, guest_path.c_str(),
@@ -202,12 +257,12 @@ namespace
         }
         if (handle_out != 0)
             GuestMemory::Write32(handle_out, handle);
-        SetIoStatus(io_status, X_STATUS_SUCCESS, X_FILE_OPENED);
-        LOG_KERNEL(INFO, "%s \"%s\" access=%08X -> handle %08X%s (lr=%08X)", api, guest_path.c_str(), access, handle,
-                   file->directory ? " [dir]" : "", lr);
+        SetIoStatus(io_status, X_STATUS_SUCCESS, information);
+        LOG_KERNEL(INFO, "%s \"%s\" access=%08X disposition=%u -> handle %08X%s%s (lr=%08X)", api, guest_path.c_str(),
+                   access, disposition, handle, file->directory ? " [dir]" : "",
+                   information == X_FILE_CREATED ? " [created]" : "", lr);
         return X_STATUS_SUCCESS;
     }
-
     std::string GuestCString(uint32_t addr, size_t max = 512)
     {
         if (addr == 0)
@@ -223,7 +278,10 @@ PPC_FUNC(__imp__NtCreateFile)
 {
     (void)base;
     IMPORT_ENTER(NtCreateFile);
-    ctx.r3.u64 = OpenFile("NtCreateFile", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r10.u32,
+    // 9th argument (create_options) is on the caller's stack at r1 + 0x54 (verified at the
+    // XAPI caller sub_826BBE78: stw r11,84(r1) with r11 = 0x4021 before the call).
+    const uint32_t options = GuestMemory::Read32(ctx.r1.u32 + 0x54);
+    ctx.r3.u64 = OpenFile("NtCreateFile", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r10.u32, options,
                           uint32_t(ctx.lr));
 }
 
@@ -233,7 +291,8 @@ PPC_FUNC(__imp__NtOpenFile)
 {
     (void)base;
     IMPORT_ENTER(NtOpenFile);
-    ctx.r3.u64 = OpenFile("NtOpenFile", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, X_FILE_OPEN, uint32_t(ctx.lr));
+    ctx.r3.u64 = OpenFile("NtOpenFile", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, X_FILE_OPEN, ctx.r8.u32,
+                          uint32_t(ctx.lr));
 }
 
 // NtQueryFullAttributesFile(OBJECT_ATTRIBUTES* attrs, FILE_NETWORK_OPEN_INFORMATION* info)
@@ -275,9 +334,22 @@ PPC_FUNC(__imp__NtReadFile)
         ctx.r3.u64 = X_STATUS_INVALID_HANDLE;
         return;
     }
-    if (event != 0 || apc != 0)
-        LOG_KERNEL(WARN, "NtReadFile %s: event %08X / apc %08X not signalled (sync completion) (lr=%08X)",
-                   file->guest_path.c_str(), event, apc, uint32_t(ctx.lr));
+    if (apc != 0)
+        LOG_KERNEL(WARN, "NtReadFile %s: APC %08X not delivered (APCs not implemented) (lr=%08X)",
+                   file->guest_path.c_str(), apc, uint32_t(ctx.lr));
+    // The read completes synchronously below; the event (if any) is set once it has, so a
+    // caller that waits on it returns immediately.
+    struct SignalOnExit
+    {
+        uint32_t event;
+        ~SignalOnExit()
+        {
+            if (event != 0 && !Kernel::SetEventHandle(event))
+                LOG_KERNEL(WARN, "NtReadFile: completion event %08X is not an event", event);
+        }
+    } signal_on_exit{event};
+    if (event != 0)
+        Kernel::ResetEventHandle(event);
 
     uint64_t offset = file->position;
     if (offset_ptr != 0)
@@ -313,6 +385,65 @@ PPC_FUNC(__imp__NtReadFile)
     ctx.r3.u64 = X_STATUS_SUCCESS;
 }
 
+// NtWriteFile(u32 handle, u32 event, u32 apc_routine, u32 apc_context, IO_STATUS_BLOCK* io_status,
+//             const void* buffer, u32 length, u64* byte_offset)  (same layout as NtReadFile)
+// Only files on a writable mount (d:\Save) accept writes. Completes synchronously.
+PPC_FUNC(__imp__NtWriteFile)
+{
+    IMPORT_ENTER(NtWriteFile);
+    const uint32_t handle = ctx.r3.u32, event = ctx.r4.u32, io_status = ctx.r7.u32;
+    const uint32_t buffer = ctx.r8.u32, length = ctx.r9.u32, offset_ptr = ctx.r10.u32;
+    auto file = LookupFile(handle);
+    if (file == nullptr || file->directory || !file->writable)
+    {
+        LOG_KERNEL(WARN, "NtWriteFile: handle %08X is not a writable file (lr=%08X)", handle, uint32_t(ctx.lr));
+        SetIoStatus(io_status, X_STATUS_ACCESS_DENIED, 0);
+        ctx.r3.u64 = file == nullptr ? X_STATUS_INVALID_HANDLE : X_STATUS_ACCESS_DENIED;
+        return;
+    }
+    uint64_t offset = file->position;
+    if (offset_ptr != 0)
+    {
+        const uint64_t requested = Read64(offset_ptr);
+        if (requested != 0xFFFFFFFFFFFFFFFEull) // FILE_USE_FILE_POINTER_POSITION
+            offset = requested;
+    }
+    OVERLAPPED ov{};
+    ov.Offset = DWORD(offset);
+    ov.OffsetHigh = DWORD(offset >> 32);
+    DWORD written = 0;
+    if (!WriteFile(file->handle, base + buffer, length, &written, &ov))
+    {
+        LOG_KERNEL(WARN, "NtWriteFile %s: host write failed (error %lu)", file->guest_path.c_str(), GetLastError());
+        SetIoStatus(io_status, X_STATUS_ACCESS_DENIED, 0);
+        ctx.r3.u64 = X_STATUS_ACCESS_DENIED;
+        return;
+    }
+    file->position = offset + written;
+    LOG_KERNEL(INFO, "NtWriteFile %s @%llu len %u", file->guest_path.c_str(), static_cast<unsigned long long>(offset),
+               length);
+    SetIoStatus(io_status, X_STATUS_SUCCESS, written);
+    if (event != 0)
+        Kernel::SetEventHandle(event);
+    ctx.r3.u64 = X_STATUS_SUCCESS;
+}
+
+// NtFlushBuffersFile(u32 handle, IO_STATUS_BLOCK* io_status)
+PPC_FUNC(__imp__NtFlushBuffersFile)
+{
+    (void)base;
+    IMPORT_ENTER(NtFlushBuffersFile);
+    auto file = LookupFile(ctx.r3.u32);
+    if (file == nullptr)
+    {
+        ctx.r3.u64 = X_STATUS_INVALID_HANDLE;
+        return;
+    }
+    if (file->writable && !file->directory)
+        FlushFileBuffers(file->handle);
+    SetIoStatus(ctx.r4.u32, X_STATUS_SUCCESS, 0);
+    ctx.r3.u64 = X_STATUS_SUCCESS;
+}
 // NtQueryInformationFile(u32 handle, IO_STATUS_BLOCK* io_status, void* info, u32 length, u32 info_class)
 PPC_FUNC(__imp__NtQueryInformationFile)
 {
@@ -526,8 +657,7 @@ PPC_FUNC(__imp__NtQueryDirectoryFile)
     ctx.r3.u64 = X_STATUS_SUCCESS;
 }
 
-// NtClose(u32 handle). Files are closed here; other object types do not exist yet, so a
-// handle we do not own is logged and reported as closed.
+// NtClose(u32 handle): files here, kernel objects in kernel_objects.cpp.
 PPC_FUNC(__imp__NtClose)
 {
     (void)base;
@@ -544,10 +674,15 @@ PPC_FUNC(__imp__NtClose)
         }
     }
     if (file != nullptr)
+    {
         LOG_KERNEL(TRACE, "NtClose %08X (%s)", handle, file->guest_path.c_str());
-    else
-        LOG_KERNEL(WARN, "NtClose %08X: not a file handle (no other objects yet) -> success (lr=%08X)", handle,
-                   uint32_t(ctx.lr));
+    }
+    else if (!Kernel::CloseObjectHandle(handle))
+    {
+        LOG_KERNEL(WARN, "NtClose %08X: invalid handle (lr=%08X)", handle, uint32_t(ctx.lr));
+        ctx.r3.u64 = X_STATUS_INVALID_HANDLE;
+        return;
+    }
     ctx.r3.u64 = X_STATUS_SUCCESS;
 }
 
