@@ -1,7 +1,8 @@
 #pragma once
 // Thin render hardware interface. Every graphics-API call of runtime/gpu goes through it, so
-// the D3D12 backend (primary) and a later Vulkan backend are interchangeable (CLAUDE.md §1,
-// runtime/gpu/README.md). Phase 2 milestone 1 needs only a swap chain: clear the back buffer
+// the D3D12 backend (primary) and the Phase 6 Vulkan backend are interchangeable. API-specific
+// code lives only in the backend folders (runtime/gpu/d3d12/, later runtime/gpu/vulkan/;
+// CLAUDE.md §2 "Respect the RHI boundary"); this header and its users stay API-neutral. Phase 2 milestone 1 needs only a swap chain: clear the back buffer
 // and present; the interface grows with the command processor.
 
 #include <cstdint>
@@ -50,6 +51,18 @@ namespace Rhi
         Device& m_device;
     };
 
-    // Returns nullptr on failure (logged). debug_layer enables the D3D12 debug layer.
-    std::unique_ptr<Device> CreateD3D12Device(const NativeWindow& window, uint32_t width, uint32_t height, bool debug_layer);
+    enum class Backend
+    {
+        D3D12, // primary (Windows)
+    };
+
+    struct DeviceDesc
+    {
+        NativeWindow window;
+        uint32_t width = 0, height = 0;
+        bool validation = false; // backend debug/validation layer (D3D12 debug layer)
+    };
+
+    // Create a device of the given backend (rhi.cpp). Returns nullptr on failure (logged).
+    std::unique_ptr<Device> CreateDevice(Backend backend, const DeviceDesc& desc);
 }

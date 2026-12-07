@@ -18,7 +18,8 @@ public:
     ~Presenter();
 
     // Create the window and the device. Call on the host main thread. False on failure (logged).
-    bool Init(uint32_t width, uint32_t height, bool debug_layer);
+    // gpu_validation: the backend's debug/validation layer.
+    bool Init(uint32_t width, uint32_t height, bool gpu_validation);
 
     // Process window events; call regularly on the host main thread. Returns false once the
     // user has closed the window.

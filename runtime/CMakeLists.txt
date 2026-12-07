@@ -39,13 +39,22 @@ if(CONDEMNED_RHI_D3D12)
     set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
     add_subdirectory(thirdparty/SDL EXCLUDE_FROM_ALL)
 
+    # D3D12 RHI backend: the only target that includes D3D12/DXGI headers or links their
+    # libraries (CLAUDE.md §2, RHI boundary). A Vulkan backend would be a sibling target.
+    add_library(CondemnedGpuD3D12 STATIC
+        gpu/d3d12/d3d12_device.cpp
+    )
+    target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel d3d12 dxgi dxguid)
+
+    # API-neutral renderer: RHI backend selection, command processor, presenter.
     add_library(CondemnedGpu STATIC
         gpu/command_processor.cpp
-        gpu/d3d12/d3d12_device.cpp
         gpu/presenter.cpp
+        gpu/rhi.cpp
     )
     target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
-    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel SDL3::SDL3-static d3d12 dxgi dxguid)
+    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel SDL3::SDL3-static PRIVATE CondemnedGpuD3D12)
 
     add_executable(Condemned condemned_main.cpp)
     target_link_libraries(Condemned PRIVATE CondemnedGpu)

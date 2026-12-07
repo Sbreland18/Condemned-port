@@ -1,7 +1,7 @@
 // D3D12 backend of the RHI (rhi.h): device, direct queue, flip-model swap chain, one command
 // list per back buffer, frame fences, and PIX-compatible debug markers.
 
-#include "rhi.h"
+#include "d3d12_backend.h"
 #include "log.h"
 
 #include <array>
@@ -308,10 +308,10 @@ namespace
     };
 }
 
-std::unique_ptr<Rhi::Device> Rhi::CreateD3D12Device(const NativeWindow& window, uint32_t width, uint32_t height, bool debug_layer)
+std::unique_ptr<Rhi::Device> Rhi::CreateD3D12Device(const DeviceDesc& desc)
 {
     auto device = std::make_unique<D3D12Device>();
-    if (!device->Init(window, width, height, debug_layer))
+    if (!device->Init(desc.window, desc.width, desc.height, desc.validation))
         return nullptr;
     return device;
 }

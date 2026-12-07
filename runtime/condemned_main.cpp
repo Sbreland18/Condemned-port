@@ -1,8 +1,8 @@
-// Windowed runner (Phase 2): the title with an SDL3 window and the D3D12 RHI. The host main
+// Windowed runner (Phase 2): the title with an SDL3 window and the RHI (D3D12 backend). The host main
 // thread pumps window events while the guest runs on its own threads; frames are presented
 // on the GPU command-processor thread when it reaches each VdSwap. Options and exit codes as
 // in runtime/kernel/runner.cpp (no watchdog unless --timeout is given), plus:
-//   --d3d12-debug   enable the D3D12 debug layer
+//   --gpu-validation   enable the RHI backend's debug/validation layer (D3D12 debug layer)
 // Closing the window ends the process with exit code 0.
 
 #include "command_processor.h"
@@ -24,11 +24,11 @@
 
 int main(int argc, char** argv)
 {
-    bool debug_layer = false;
+    bool gpu_validation = false;
     for (int i = 1; i < argc; i++)
-        if (strcmp(argv[i], "--d3d12-debug") == 0)
+        if (strcmp(argv[i], "--gpu-validation") == 0)
         {
-            debug_layer = true;
+            gpu_validation = true;
             argv[i] = argv[argc - 1]; // remove it before Runner::Load parses the rest
             argc--;
             i--;
@@ -40,7 +40,7 @@ int main(int argc, char** argv)
 
     SDL_SetMainReady();
     Presenter presenter;
-    if (!presenter.Init(1280, 720, debug_layer))
+    if (!presenter.Init(1280, 720, gpu_validation))
         return 5;
     CommandProcessor command_processor;
     command_processor.IndexImageShaders();
