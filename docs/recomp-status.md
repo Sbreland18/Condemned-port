@@ -20,7 +20,13 @@ All 10 required addresses were found and verified (see comments in `tools/config
 ## XenonRecomp run 2 (exit 0, about 5 s)
 - 92,901 functions mapped. .pdata lists 38,119; the rest come from bl targets and gap analysis.
   381 output files (229 MB) in `recomp/generated/` (git-ignored).
-- 3,836 mapping entries are `sub_0` (address 0): not investigated yet.
+- 3,836 mapping entries are `sub_0` (address 0). **Cause found:** .pdata (0x82116A00,
+  virtual size 0x51F18) has 41,955 entries. The first 38,119 are sorted, unique, real
+  functions. The last 3,836 (starting at 0x82161138) are all-zero padding.
+  `Recompiler::Analyse` (recompiler.cpp, the .pdata loop) adds a function for each one,
+  with BeginAddress 0 and size 0. This produces 3,836 identical `PPC_FUNC_IMPL(__imp__sub_0)`
+  definitions, which will be redefinition errors when the output is compiled.
+  Fix (fork): skip .pdata entries whose BeginAddress is 0.
 - **2,514 "switch case jumps outside function" errors across 95 switch tables.** The
   function boundaries are wrong for functions that contain jump tables (a known XenonAnalyse
   limitation). Fix: manual `functions = [...]` entries, or extend the analyzer to use

@@ -1,3 +1,4 @@
 [submodule "tools/XenonRecomp"]
 	path = tools/XenonRecomp
-	url = https://github.com/hedge-dev/XenonRecomp.git
+	url = https://github.com/Sbreland18/XenonRecomp.git
+	branch = condemned
