@@ -1,5 +1,6 @@
 #include "log.h"
 
+#include <atomic>
 #include <chrono>
 #include <mutex>
 
@@ -7,6 +8,7 @@ namespace
 {
     std::mutex g_log_mutex;
     FILE* g_log_file = nullptr;
+    std::atomic<int> g_min_severity{int(LogSeverity::INFO)};
     const auto g_start = std::chrono::steady_clock::now();
 
     const char* SeverityName(LogSeverity s)
@@ -34,6 +36,16 @@ void LogOpenFile(const char* path)
 #else
     g_log_file = fopen(path, "w");
 #endif
+}
+
+void LogSetMinSeverity(LogSeverity severity)
+{
+    g_min_severity = int(severity);
+}
+
+bool LogEnabled(LogSeverity severity)
+{
+    return int(severity) >= g_min_severity.load(std::memory_order_relaxed);
 }
 
 void LogWrite(const char* category, LogSeverity severity, const char* fmt, ...)

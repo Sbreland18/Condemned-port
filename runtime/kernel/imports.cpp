@@ -1,7 +1,8 @@
 // Phase 1 import stubs: one __imp__<Name> per xboxkrnl/xam function import of the xex
-// (generated list: import_table.inc). Nothing here is implemented yet. Every stub logs
+// (generated list: import_table.inc) that has no real implementation yet. Every stub logs
 // lib!Name, ordinal, r3..r8 and ctx.lr (CLAUDE.md §2: no silent stubs) and returns 0 in r3.
-// Real implementations will replace stubs one by one as the boot log asks for them.
+// Imports with a real implementation (kernel_*.cpp) are emitted as CONDEMNED_IMPORT_IMPL
+// by tools/gen_import_stubs.py and skipped here.
 
 #include "imports.h"
 #include "guest_memory.h"
@@ -48,9 +49,11 @@ namespace
         ctx.r3.u64 = 0;                                                          \
     }
 #define CONDEMNED_IMPORT_VAR(lib, ordinal, Name, record)
+#define CONDEMNED_IMPORT_IMPL(lib, ordinal, Name, thunk) // defined in kernel_*.cpp
 #include "import_table.inc"
 #undef CONDEMNED_IMPORT_FUNC
 #undef CONDEMNED_IMPORT_VAR
+#undef CONDEMNED_IMPORT_IMPL
 
 namespace Imports
 {
@@ -61,6 +64,7 @@ namespace Imports
         // placeholder block so reads are well-defined and show up as 0 in traces.
         constexpr uint32_t kPlaceholderSize = 0x100;
 #define CONDEMNED_IMPORT_FUNC(lib, ordinal, Name, thunk)
+#define CONDEMNED_IMPORT_IMPL(lib, ordinal, Name, thunk)
 #define CONDEMNED_IMPORT_VAR(lib, ordinal, Name, record)                                              \
         {                                                                                             \
             const uint32_t block = GuestMemory::Alloc(kPlaceholderSize, 16);                          \
@@ -71,6 +75,13 @@ namespace Imports
 #include "import_table.inc"
 #undef CONDEMNED_IMPORT_FUNC
 #undef CONDEMNED_IMPORT_VAR
+#undef CONDEMNED_IMPORT_IMPL
+    }
+
+    void NoteCall(const char* name, uint32_t lr)
+    {
+        g_last_import = name;
+        g_last_import_lr = lr;
     }
 
     const char* LastImport(uint32_t* lr)

@@ -5,6 +5,8 @@
 
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -16,7 +18,22 @@ namespace
 {
     uint8_t* g_base = nullptr;
     std::mutex g_heap_mutex;
-    uint32_t g_heap_next = GuestMemory::kHeapBegin;
+    // Free ranges and live allocations of the guest heap: start -> size.
+    std::map<uint32_t, uint32_t> g_free{{GuestMemory::kHeapBegin, GuestMemory::kHeapEnd - GuestMemory::kHeapBegin}};
+    std::map<uint32_t, uint32_t> g_allocs;
+
+    // Take [addr, addr+size) out of the free range `it` (which must contain it).
+    void CarveLocked(std::map<uint32_t, uint32_t>::iterator it, uint32_t addr, uint32_t size)
+    {
+        const uint32_t start = it->first;
+        const uint64_t end = uint64_t(it->first) + it->second;
+        g_free.erase(it);
+        if (addr > start)
+            g_free.emplace(start, addr - start);
+        if (uint64_t(addr) + size < end)
+            g_free.emplace(addr + size, uint32_t(end - (uint64_t(addr) + size)));
+        g_allocs.emplace(addr, size);
+    }
 
     uint32_t BE32(const uint8_t* p)
     {
@@ -139,15 +156,76 @@ namespace GuestMemory
 
     uint32_t Alloc(uint32_t size, uint32_t align)
     {
+        if (size == 0)
+            size = 1;
         std::lock_guard lock(g_heap_mutex);
-        const uint32_t addr = (g_heap_next + align - 1) & ~(align - 1);
-        if (uint64_t(addr) + size > kHeapEnd)
+        for (auto it = g_free.begin(); it != g_free.end(); ++it)
         {
-            LOG_KERNEL(ERROR, "Runtime guest heap exhausted (request 0x%X)", size);
-            return 0;
+            const uint64_t start = it->first, end = uint64_t(it->first) + it->second;
+            const uint64_t addr = (start + align - 1) & ~uint64_t(align - 1);
+            if (addr + size > end)
+                continue;
+            CarveLocked(it, uint32_t(addr), size);
+            return uint32_t(addr);
         }
-        g_heap_next = addr + size;
-        return addr;
+        LOG_KERNEL(ERROR, "Guest heap exhausted (request 0x%X, align 0x%X)", size, align);
+        return 0;
+    }
+
+    bool AllocAt(uint32_t addr, uint32_t size)
+    {
+        std::lock_guard lock(g_heap_mutex);
+        auto it = g_free.upper_bound(addr);
+        if (it == g_free.begin())
+            return false;
+        --it;
+        if (uint64_t(addr) + size > uint64_t(it->first) + it->second)
+            return false;
+        CarveLocked(it, addr, size);
+        return true;
+    }
+
+    uint32_t Free(uint32_t addr)
+    {
+        std::lock_guard lock(g_heap_mutex);
+        auto a = g_allocs.find(addr);
+        if (a == g_allocs.end())
+            return 0;
+        const uint32_t size = a->second;
+        g_allocs.erase(a);
+        memset(g_base + addr, 0, size);
+        // Insert and coalesce with neighbours.
+        auto [it, inserted] = g_free.emplace(addr, size);
+        auto next = std::next(it);
+        if (next != g_free.end() && it->first + it->second == next->first)
+        {
+            it->second += next->second;
+            g_free.erase(next);
+        }
+        if (it != g_free.begin())
+        {
+            auto prev = std::prev(it);
+            if (prev->first + prev->second == it->first)
+            {
+                prev->second += it->second;
+                g_free.erase(it);
+            }
+        }
+        return size;
+    }
+
+    bool FindAllocation(uint32_t addr, uint32_t* start, uint32_t* size)
+    {
+        std::lock_guard lock(g_heap_mutex);
+        auto it = g_allocs.upper_bound(addr);
+        if (it == g_allocs.begin())
+            return false;
+        --it;
+        if (addr >= uint64_t(it->first) + it->second)
+            return false;
+        *start = it->first;
+        *size = it->second;
+        return true;
     }
 
     bool IsGuestPointer(const void* host)
@@ -168,6 +246,18 @@ namespace GuestMemory
         p[1] = uint8_t(value >> 16);
         p[2] = uint8_t(value >> 8);
         p[3] = uint8_t(value);
+    }
+
+    void Write16(uint32_t guest_addr, uint16_t value)
+    {
+        g_base[guest_addr] = uint8_t(value >> 8);
+        g_base[guest_addr + 1] = uint8_t(value);
+    }
+
+    void Write64(uint32_t guest_addr, uint64_t value)
+    {
+        Write32(guest_addr, uint32_t(value >> 32));
+        Write32(guest_addr + 4, uint32_t(value));
     }
 
     uint32_t Read32(uint32_t guest_addr)

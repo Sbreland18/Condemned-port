@@ -9,6 +9,8 @@ add_library(CondemnedKernel STATIC
     kernel/log.cpp
     kernel/guest_memory.cpp
     kernel/imports.cpp
+    kernel/kernel_core.cpp
+    kernel/kernel_io.cpp
 )
 target_include_directories(CondemnedKernel PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/kernel")
 target_link_libraries(CondemnedKernel PUBLIC CondemnedRecomp)

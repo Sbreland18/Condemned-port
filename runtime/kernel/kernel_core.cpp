@@ -1,0 +1,399 @@
+// First real xboxkrnl implementations, chosen from the Phase 1 boot log (docs/phase1-boot.md):
+// virtual memory, critical sections, TLS, time, ANSI strings, process type, fatal exits.
+//
+// Calling conventions follow the Xbox 360 ABI (args r3.., result r3). Signatures and
+// guest struct layouts are taken from Xenia's xboxkrnl implementation (the same project
+// whose export tables name our imports) and cross-checked against the boot-log arguments
+// where noted. Guest memory is only touched through GuestMemory's big-endian helpers.
+
+#include "guest_memory.h"
+#include "imports.h"
+#include "log.h"
+
+#include <ppc_context.h>
+
+#include <array>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+#define WIN32_LEAN_AND_MEAN
+#define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
+#include <windows.h>
+
+namespace
+{
+    constexpr uint32_t X_STATUS_SUCCESS = 0x00000000;
+    constexpr uint32_t X_STATUS_INVALID_PARAMETER = 0xC000000D;
+    constexpr uint32_t X_STATUS_NO_MEMORY = 0xC0000017;
+    constexpr uint32_t X_STATUS_MEMORY_NOT_ALLOCATED = 0xC00000A0;
+
+    constexpr uint32_t MEM_LARGE_PAGES_X = 0x20000000; // 64 KB pages
+    constexpr uint32_t MEM_RELEASE_X = 0x8000;
+
+    uint32_t AlignUp(uint32_t v, uint32_t a)
+    {
+        return (v + a - 1) & ~(a - 1);
+    }
+
+    [[noreturn]] void Fatal(const char* what, const PPCContext& ctx)
+    {
+        LOG_KERNEL(ERROR, "FATAL: %s (r3=%08X r4=%08X r5=%08X r6=%08X r7=%08X lr=%08X)", what, ctx.r3.u32, ctx.r4.u32,
+                   ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, uint32_t(ctx.lr));
+        ExitProcess(5);
+    }
+
+    // Guest-visible id for the calling host thread. Threads are not modelled yet, so each
+    // host thread gets a small zeroed guest block whose address stands in for its thread
+    // object (non-zero and unique, which is all owner checks need).
+    uint32_t CurrentThreadId()
+    {
+        thread_local uint32_t id = GuestMemory::Alloc(0x10, 16);
+        return id;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Virtual memory
+// ---------------------------------------------------------------------------------------
+
+// NtAllocateVirtualMemory(u32* base_ptr, u32* size_ptr, u32 alloc_type, u32 protect, u32 debug)
+// Boot log: r5 = 0x60002000 / 0x60001000, r6 = 4 (PAGE_READWRITE), r3/r4 on the stack.
+PPC_FUNC(__imp__NtAllocateVirtualMemory)
+{
+    (void)base;
+    IMPORT_ENTER(NtAllocateVirtualMemory);
+    const uint32_t base_ptr = ctx.r3.u32, size_ptr = ctx.r4.u32, type = ctx.r5.u32;
+    if (base_ptr == 0 || size_ptr == 0)
+    {
+        ctx.r3.u64 = X_STATUS_INVALID_PARAMETER;
+        return;
+    }
+    const uint32_t page = (type & MEM_LARGE_PAGES_X) ? 0x10000 : 0x1000;
+    const uint32_t requested = GuestMemory::Read32(base_ptr);
+    const uint32_t size = AlignUp(GuestMemory::Read32(size_ptr), page);
+    if (size == 0)
+    {
+        ctx.r3.u64 = X_STATUS_INVALID_PARAMETER;
+        return;
+    }
+
+    uint32_t addr = 0;
+    if (requested != 0)
+    {
+        // Commit inside an existing allocation is a no-op: all guest memory is committed.
+        uint32_t start = 0, len = 0;
+        const uint32_t want = requested & ~(page - 1);
+        if (GuestMemory::FindAllocation(want, &start, &len) && uint64_t(want) + size <= uint64_t(start) + len)
+            addr = want;
+        else if (GuestMemory::AllocAt(want, size))
+            addr = want;
+    }
+    else
+    {
+        addr = GuestMemory::Alloc(size, page);
+    }
+
+    if (addr == 0)
+    {
+        LOG_KERNEL(WARN, "NtAllocateVirtualMemory: no memory for base=%08X size=0x%X type=%08X (lr=%08X)", requested,
+                   size, type, uint32_t(ctx.lr));
+        ctx.r3.u64 = X_STATUS_NO_MEMORY;
+        return;
+    }
+    GuestMemory::Write32(base_ptr, addr);
+    GuestMemory::Write32(size_ptr, size);
+    LOG_KERNEL(INFO, "NtAllocateVirtualMemory: 0x%08X size 0x%X type %08X protect %X (lr=%08X)", addr, size, type,
+               ctx.r6.u32, uint32_t(ctx.lr));
+    ctx.r3.u64 = X_STATUS_SUCCESS;
+}
+
+// NtFreeVirtualMemory(u32* base_ptr, u32* size_ptr, u32 free_type, u32 debug)
+PPC_FUNC(__imp__NtFreeVirtualMemory)
+{
+    (void)base;
+    IMPORT_ENTER(NtFreeVirtualMemory);
+    const uint32_t base_ptr = ctx.r3.u32, size_ptr = ctx.r4.u32, type = ctx.r5.u32;
+    if (base_ptr == 0)
+    {
+        ctx.r3.u64 = X_STATUS_INVALID_PARAMETER;
+        return;
+    }
+    const uint32_t addr = GuestMemory::Read32(base_ptr);
+    if (!(type & MEM_RELEASE_X))
+    {
+        // VERIFIED_NOOP: decommit only; guest memory stays committed for the whole run and
+        // the range remains allocated, so there is nothing to undo.
+        ctx.r3.u64 = X_STATUS_SUCCESS;
+        return;
+    }
+    const uint32_t freed = GuestMemory::Free(addr);
+    if (freed == 0)
+    {
+        LOG_KERNEL(WARN, "NtFreeVirtualMemory: 0x%08X is not an allocation (lr=%08X)", addr, uint32_t(ctx.lr));
+        ctx.r3.u64 = X_STATUS_MEMORY_NOT_ALLOCATED;
+        return;
+    }
+    if (size_ptr != 0)
+        GuestMemory::Write32(size_ptr, freed);
+    ctx.r3.u64 = X_STATUS_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------------------
+// Critical sections
+// Guest RTL_CRITICAL_SECTION, 0x1C bytes (boot log: consecutive objects 0x1C apart):
+//   0x00 dispatcher header (16 bytes, first byte = type)
+//   0x10 be32 lock_count   (-1 when free)
+//   0x14 be32 recursion_count
+//   0x18 be32 owning_thread
+// Mutual exclusion uses a host recursive mutex per guest address; the guest fields are
+// kept up to date for code that inspects them.
+// ---------------------------------------------------------------------------------------
+
+namespace
+{
+    std::mutex g_cs_map_mutex;
+    std::unordered_map<uint32_t, std::unique_ptr<std::recursive_mutex>> g_cs_map;
+
+    std::recursive_mutex& HostLockFor(uint32_t cs, bool create_quietly)
+    {
+        std::lock_guard lock(g_cs_map_mutex);
+        auto& slot = g_cs_map[cs];
+        if (!slot)
+        {
+            slot = std::make_unique<std::recursive_mutex>();
+            if (!create_quietly)
+                LOG_KERNEL(WARN, "Critical section 0x%08X used before RtlInitializeCriticalSection", cs);
+        }
+        return *slot;
+    }
+
+    void InitCriticalSectionFields(uint32_t cs)
+    {
+        uint8_t* p = GuestMemory::Base() + cs;
+        memset(p, 0, 0x1C);
+        p[0] = 1; // dispatcher type: synchronization event
+        GuestMemory::Write32(cs + 0x10, 0xFFFFFFFF);
+    }
+
+    void NoteAcquired(uint32_t cs)
+    {
+        const uint32_t lock_count = GuestMemory::Read32(cs + 0x10);
+        GuestMemory::Write32(cs + 0x10, lock_count + 1);
+        GuestMemory::Write32(cs + 0x14, GuestMemory::Read32(cs + 0x14) + 1);
+        GuestMemory::Write32(cs + 0x18, CurrentThreadId());
+    }
+}
+
+// RtlInitializeCriticalSection(RTL_CRITICAL_SECTION* cs)
+PPC_FUNC(__imp__RtlInitializeCriticalSection)
+{
+    (void)base;
+    IMPORT_ENTER(RtlInitializeCriticalSection);
+    const uint32_t cs = ctx.r3.u32;
+    InitCriticalSectionFields(cs);
+    HostLockFor(cs, true);
+}
+
+// RtlEnterCriticalSection(RTL_CRITICAL_SECTION* cs)
+PPC_FUNC(__imp__RtlEnterCriticalSection)
+{
+    (void)base;
+    IMPORT_ENTER(RtlEnterCriticalSection);
+    const uint32_t cs = ctx.r3.u32;
+    HostLockFor(cs, false).lock();
+    NoteAcquired(cs);
+}
+
+// RtlTryEnterCriticalSection(RTL_CRITICAL_SECTION* cs) -> BOOL
+PPC_FUNC(__imp__RtlTryEnterCriticalSection)
+{
+    (void)base;
+    IMPORT_ENTER(RtlTryEnterCriticalSection);
+    const uint32_t cs = ctx.r3.u32;
+    const bool ok = HostLockFor(cs, false).try_lock();
+    if (ok)
+        NoteAcquired(cs);
+    ctx.r3.u64 = ok ? 1 : 0;
+}
+
+// RtlLeaveCriticalSection(RTL_CRITICAL_SECTION* cs)
+PPC_FUNC(__imp__RtlLeaveCriticalSection)
+{
+    (void)base;
+    IMPORT_ENTER(RtlLeaveCriticalSection);
+    const uint32_t cs = ctx.r3.u32;
+    const uint32_t recursion = GuestMemory::Read32(cs + 0x14);
+    if (recursion == 0)
+    {
+        LOG_KERNEL(ERROR, "RtlLeaveCriticalSection(0x%08X) without matching enter (lr=%08X)", cs, uint32_t(ctx.lr));
+        return;
+    }
+    GuestMemory::Write32(cs + 0x14, recursion - 1);
+    GuestMemory::Write32(cs + 0x10, GuestMemory::Read32(cs + 0x10) - 1);
+    if (recursion == 1)
+        GuestMemory::Write32(cs + 0x18, 0);
+    HostLockFor(cs, false).unlock();
+}
+
+// ---------------------------------------------------------------------------------------
+// Thread-local storage: per host thread, 64 slots (slot count is a runtime choice).
+// ---------------------------------------------------------------------------------------
+
+namespace
+{
+    constexpr uint32_t kTlsSlots = 64;
+    std::mutex g_tls_mutex;
+    std::array<bool, kTlsSlots> g_tls_used{};
+    thread_local std::array<uint32_t, kTlsSlots> g_tls_values{};
+}
+
+// KeTlsAlloc() -> index, or 0xFFFFFFFF when none is free
+PPC_FUNC(__imp__KeTlsAlloc)
+{
+    (void)base;
+    IMPORT_ENTER(KeTlsAlloc);
+    std::lock_guard lock(g_tls_mutex);
+    for (uint32_t i = 0; i < kTlsSlots; i++)
+    {
+        if (!g_tls_used[i])
+        {
+            g_tls_used[i] = true;
+            ctx.r3.u64 = i;
+            return;
+        }
+    }
+    LOG_KERNEL(WARN, "KeTlsAlloc: all %u slots in use (lr=%08X)", kTlsSlots, uint32_t(ctx.lr));
+    ctx.r3.u64 = 0xFFFFFFFF;
+}
+
+// KeTlsFree(u32 index) -> BOOL
+PPC_FUNC(__imp__KeTlsFree)
+{
+    (void)base;
+    IMPORT_ENTER(KeTlsFree);
+    const uint32_t i = ctx.r3.u32;
+    std::lock_guard lock(g_tls_mutex);
+    const bool ok = i < kTlsSlots && g_tls_used[i];
+    if (ok)
+        g_tls_used[i] = false;
+    ctx.r3.u64 = ok ? 1 : 0;
+}
+
+// KeTlsGetValue(u32 index) -> value
+PPC_FUNC(__imp__KeTlsGetValue)
+{
+    (void)base;
+    IMPORT_ENTER(KeTlsGetValue);
+    const uint32_t i = ctx.r3.u32;
+    ctx.r3.u64 = i < kTlsSlots ? g_tls_values[i] : 0;
+}
+
+// KeTlsSetValue(u32 index, u32 value) -> BOOL
+PPC_FUNC(__imp__KeTlsSetValue)
+{
+    (void)base;
+    IMPORT_ENTER(KeTlsSetValue);
+    const uint32_t i = ctx.r3.u32;
+    if (i >= kTlsSlots)
+    {
+        ctx.r3.u64 = 0;
+        return;
+    }
+    g_tls_values[i] = ctx.r4.u32;
+    ctx.r3.u64 = 1;
+}
+
+// ---------------------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------------------
+
+// KeQuerySystemTime(u64* time): FILETIME (100 ns since 1601), big-endian.
+PPC_FUNC(__imp__KeQuerySystemTime)
+{
+    (void)base;
+    IMPORT_ENTER(KeQuerySystemTime);
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    if (ctx.r3.u32 != 0)
+        GuestMemory::Write64(ctx.r3.u32, (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
+}
+
+// KeQueryPerformanceFrequency() -> u64 ticks per second.
+// The recompiled code implements mftb (the guest timebase) with the host __rdtsc(), so the
+// matching frequency is the host TSC rate, measured once against QueryPerformanceCounter.
+PPC_FUNC(__imp__KeQueryPerformanceFrequency)
+{
+    (void)base;
+    IMPORT_ENTER(KeQueryPerformanceFrequency);
+    static const uint64_t tsc_hz = []
+    {
+        LARGE_INTEGER qpf, q0, q1;
+        QueryPerformanceFrequency(&qpf);
+        QueryPerformanceCounter(&q0);
+        const uint64_t t0 = __rdtsc();
+        do
+            QueryPerformanceCounter(&q1);
+        while (q1.QuadPart - q0.QuadPart < qpf.QuadPart / 50); // 20 ms
+        const uint64_t t1 = __rdtsc();
+        const uint64_t hz = (t1 - t0) * uint64_t(qpf.QuadPart) / uint64_t(q1.QuadPart - q0.QuadPart);
+        LOG_KERNEL(INFO, "Timebase (host TSC) measured at %llu Hz", static_cast<unsigned long long>(hz));
+        return hz;
+    }();
+    ctx.r3.u64 = tsc_hz;
+}
+
+// ---------------------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------------------
+
+// RtlInitAnsiString(ANSI_STRING* dest, const char* src)
+// ANSI_STRING: be16 Length, be16 MaximumLength, be32 Buffer.
+PPC_FUNC(__imp__RtlInitAnsiString)
+{
+    IMPORT_ENTER(RtlInitAnsiString);
+    const uint32_t dest = ctx.r3.u32, src = ctx.r4.u32;
+    uint16_t len = 0;
+    if (src != 0)
+        len = uint16_t(strnlen(reinterpret_cast<const char*>(base + src), 0xFFFE));
+    GuestMemory::Write16(dest, len);
+    GuestMemory::Write16(dest + 2, src != 0 ? uint16_t(len + 1) : 0);
+    GuestMemory::Write32(dest + 4, src);
+}
+
+// ---------------------------------------------------------------------------------------
+// Process / fatal
+// ---------------------------------------------------------------------------------------
+
+// KeGetCurrentProcessType() -> 1 (user/title process; 0 = idle, 2 = system).
+PPC_FUNC(__imp__KeGetCurrentProcessType)
+{
+    (void)base;
+    IMPORT_ENTER(KeGetCurrentProcessType);
+    ctx.r3.u64 = 1;
+}
+
+// KeBugCheck(u32 code): never returns on the console.
+PPC_FUNC(__imp__KeBugCheck)
+{
+    (void)base;
+    IMPORT_ENTER(KeBugCheck);
+    Fatal("KeBugCheck", ctx);
+}
+
+// KeBugCheckEx(u32 code, u32 p1, u32 p2, u32 p3, u32 p4): never returns.
+PPC_FUNC(__imp__KeBugCheckEx)
+{
+    (void)base;
+    IMPORT_ENTER(KeBugCheckEx);
+    Fatal("KeBugCheckEx", ctx);
+}
+
+// HalReturnToFirmware(u32 routine): the title asks to leave to the dashboard/reboot.
+PPC_FUNC(__imp__HalReturnToFirmware)
+{
+    (void)base;
+    IMPORT_ENTER(HalReturnToFirmware);
+    Fatal("HalReturnToFirmware", ctx);
+}

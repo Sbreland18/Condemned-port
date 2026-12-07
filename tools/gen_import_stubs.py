@@ -1,10 +1,13 @@
 """Generate runtime/kernel/import_table.inc from the xex import table.
 
-Usage: python -I gen_import_stubs.py <default_unpacked.xex> <XenonRecomp/XenonUtils/xbox> <out.inc>
+Usage: python -I gen_import_stubs.py <default_unpacked.xex> <XenonRecomp/XenonUtils/xbox> <out.inc> [runtime/kernel]
 
 Each import record of the xex becomes one line:
   CONDEMNED_IMPORT_FUNC(lib, ordinal, Name, thunk_address)   - function (record type 1)
+  CONDEMNED_IMPORT_IMPL(lib, ordinal, Name, thunk_address)   - function with a real implementation
   CONDEMNED_IMPORT_VAR(lib, ordinal, Name, record_address)    - variable (record type 0)
+A function counts as implemented when a .cpp file in the kernel directory (4th argument)
+defines it with PPC_FUNC(__imp__Name); imports.cpp generates logged stubs for the rest.
 Names come from the Xenia export tables vendored in XenonRecomp (the same tables
 XenonRecomp uses to name the __imp__ symbols). Unknown ordinals are emitted as
 Name = <lib>_ord_<ordinal> and flagged in a comment, so nothing is silently dropped.
@@ -29,6 +32,12 @@ def load_names(path):
 
 def main():
     xex, tables, out = sys.argv[1:4]
+    implemented = set()
+    if len(sys.argv) > 4:
+        for fn in os.listdir(sys.argv[4]):
+            if fn.endswith(".cpp"):
+                src = open(os.path.join(sys.argv[4], fn)).read()
+                implemented.update(re.findall(r"PPC_FUNC\(__imp__(\w+)\)", src))
     d, hdrs, img, base = fh.load(xex)
     lines = []
     counts = {}
@@ -42,7 +51,9 @@ def main():
         short, inc = LIBS[lib]
         names = load_names(os.path.join(tables, inc))
         name, kind = names.get(ordv, ("%s_ord_%03X" % (short, ordv), "unknown"))
-        macro = "CONDEMNED_IMPORT_FUNC" if typ == 1 else "CONDEMNED_IMPORT_VAR"
+        macro = "CONDEMNED_IMPORT_VAR"
+        if typ == 1:
+            macro = "CONDEMNED_IMPORT_IMPL" if name in implemented else "CONDEMNED_IMPORT_FUNC"
         note = "" if ordv in names else "  // ordinal not in export table"
         lines.append("%s(%s, 0x%03X, %s, 0x%08X)%s" % (macro, short, ordv, name, va, note))
         key = (short, macro)

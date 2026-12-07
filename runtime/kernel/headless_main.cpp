@@ -2,7 +2,7 @@
 // recompiled function table and import stubs, then run the entry point (_xstart) on a
 // host thread with a large stack. No window, GPU, audio or input.
 //
-// Usage: CondemnedHeadless [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds]
+// Usage: CondemnedHeadless [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds] [--trace]
 
 #include "guest_memory.h"
 #include "imports.h"
@@ -120,6 +120,8 @@ int main(int argc, char** argv)
     {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc)
             log_path = argv[++i];
+        else if (strcmp(argv[i], "--trace") == 0)
+            LogSetMinSeverity(LogSeverity::TRACE);
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc)
             timeout_ms = DWORD(strtoul(argv[++i], nullptr, 10) * 1000);
         else

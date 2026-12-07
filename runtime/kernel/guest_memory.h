@@ -28,11 +28,19 @@ namespace GuestMemory
     // recompiled function start gets its host function.
     size_t InstallFunctionTable(const PPCFuncMapping* mappings, PPCFunc* unmapped);
 
-    // Simple bump allocator for runtime-owned guest memory (stacks, PCR, import
-    // variables) in [kHeapBegin, kHeapEnd). Zero-filled, `align` must be a power of 2.
+    // Guest virtual heap in [kHeapBegin, kHeapEnd): used by NtAllocateVirtualMemory and for
+    // runtime-owned guest blocks (stacks, r13 block, import variables). First-fit over a
+    // free list; `align` must be a power of 2. Freed memory is zero-filled on free, so new
+    // allocations always start zeroed. Returns 0 on failure (logged).
     constexpr uint32_t kHeapBegin = 0x40000000;
     constexpr uint32_t kHeapEnd = 0x7F000000;
     uint32_t Alloc(uint32_t size, uint32_t align = 16);
+    // Allocate exactly [addr, addr+size) if it is entirely free. Returns false otherwise.
+    bool AllocAt(uint32_t addr, uint32_t size);
+    // Free the allocation starting at `addr`; returns its size (0 if `addr` is not an allocation start).
+    uint32_t Free(uint32_t addr);
+    // Start and size of the allocation containing `addr`; false if none.
+    bool FindAllocation(uint32_t addr, uint32_t* start, uint32_t* size);
 
     template <typename T>
     T* GuestToHost(uint32_t guest_addr)
@@ -44,6 +52,8 @@ namespace GuestMemory
     uint32_t HostToGuest(const void* host);
 
     // Big-endian guest stores/loads for runtime code (never cast raw guest memory, §6).
+    void Write16(uint32_t guest_addr, uint16_t value);
     void Write32(uint32_t guest_addr, uint32_t value);
+    void Write64(uint32_t guest_addr, uint64_t value);
     uint32_t Read32(uint32_t guest_addr);
 }
