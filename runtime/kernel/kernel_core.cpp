@@ -13,6 +13,8 @@
 #include <ppc_context.h>
 
 #include <array>
+#include <atomic>
+#include <thread>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -396,4 +398,128 @@ PPC_FUNC(__imp__HalReturnToFirmware)
     (void)base;
     IMPORT_ENTER(HalReturnToFirmware);
     Fatal("HalReturnToFirmware", ctx);
+}
+
+// ---------------------------------------------------------------------------------------
+// Physical memory
+// ---------------------------------------------------------------------------------------
+
+namespace
+{
+    constexpr uint32_t X_MEM_LARGE_PAGES = 0x20000000; // 64 KB pages -> 0xA0000000 view
+    constexpr uint32_t X_MEM_16MB_PAGES = 0x80000000;  // 16 MB pages -> 0xC0000000 view
+
+    uint32_t AllocPhysical(const char* api, uint32_t size, uint32_t protect, uint32_t min_phys, uint32_t max_phys,
+                           uint32_t alignment, uint32_t lr)
+    {
+        uint32_t view = 0xE0000000, page = 0x1000;
+        if (protect & X_MEM_16MB_PAGES)
+        {
+            view = 0xC0000000;
+            page = 0x1000000;
+        }
+        else if (protect & X_MEM_LARGE_PAGES)
+        {
+            view = 0xA0000000;
+            page = 0x10000;
+        }
+        const uint32_t align = alignment > page ? alignment : page;
+        const uint32_t rounded = AlignUp(size, page);
+        const uint32_t addr = GuestMemory::PhysicalAlloc(view, rounded, align, min_phys, max_phys);
+        if (addr == 0)
+            LOG_KERNEL(WARN, "%s: no memory for size 0x%X protect %08X range %08X-%08X align 0x%X (lr=%08X)", api, size,
+                       protect, min_phys, max_phys, alignment, lr);
+        else
+            LOG_KERNEL(INFO, "%s: 0x%08X size 0x%X protect %08X range %08X-%08X align 0x%X (lr=%08X)", api, addr,
+                       rounded, protect, min_phys, max_phys, alignment, lr);
+        return addr;
+    }
+}
+
+// MmAllocatePhysicalMemoryEx(u32 flags, u32 size, u32 protect, u32 min_phys, u32 max_phys, u32 alignment)
+// -> guest address or 0. Arguments verified at the XAPI caller sub_826BB7A8 (r4 = size,
+// r5 = protect, r6/r7 = range or 0/-1, r8 = alignment).
+PPC_FUNC(__imp__MmAllocatePhysicalMemoryEx)
+{
+    (void)base;
+    IMPORT_ENTER(MmAllocatePhysicalMemoryEx);
+    ctx.r3.u64 = AllocPhysical("MmAllocatePhysicalMemoryEx", ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
+                               ctx.r8.u32, uint32_t(ctx.lr));
+}
+
+// MmAllocatePhysicalMemory(u32 flags, u32 size, u32 protect) -> guest address or 0
+PPC_FUNC(__imp__MmAllocatePhysicalMemory)
+{
+    (void)base;
+    IMPORT_ENTER(MmAllocatePhysicalMemory);
+    ctx.r3.u64 = AllocPhysical("MmAllocatePhysicalMemory", ctx.r4.u32, ctx.r5.u32, 0, 0xFFFFFFFF, 0, uint32_t(ctx.lr));
+}
+
+// MmFreePhysicalMemory(u32 type, u32 address)
+PPC_FUNC(__imp__MmFreePhysicalMemory)
+{
+    (void)base;
+    IMPORT_ENTER(MmFreePhysicalMemory);
+    const uint32_t addr = ctx.r4.u32;
+    if (GuestMemory::PhysicalFree(addr) == 0)
+        LOG_KERNEL(WARN, "MmFreePhysicalMemory: 0x%08X is not an allocation (lr=%08X)", addr, uint32_t(ctx.lr));
+}
+
+// MmQueryAllocationSize(u32 address) -> size of the allocation containing it (virtual or physical)
+PPC_FUNC(__imp__MmQueryAllocationSize)
+{
+    (void)base;
+    IMPORT_ENTER(MmQueryAllocationSize);
+    const uint32_t addr = ctx.r3.u32;
+    uint32_t start = 0, size = 0;
+    if (addr >= 0xA0000000)
+        size = GuestMemory::PhysicalSize(addr);
+    else if (!GuestMemory::FindAllocation(addr, &start, &size))
+        size = 0;
+    if (size == 0)
+        LOG_KERNEL(WARN, "MmQueryAllocationSize: 0x%08X is not allocated (lr=%08X)", addr, uint32_t(ctx.lr));
+    ctx.r3.u64 = size;
+}
+
+// MmGetPhysicalAddress(u32 address) -> physical address (see GuestMemory::GuestToPhysical)
+PPC_FUNC(__imp__MmGetPhysicalAddress)
+{
+    (void)base;
+    IMPORT_ENTER(MmGetPhysicalAddress);
+    ctx.r3.u64 = GuestMemory::GuestToPhysical(ctx.r3.u32);
+}
+
+// KeTimeStampBundle (variable import, ord 0x0AD). Layout as the title reads it: +16 is a
+// u32 millisecond tick count (sub_826BBCA0 returns *(*(0x83240B44) + 16), used as the frame
+// limiter's clock in sub_82273600 / sub_8217B530). The u64s at +0 (interrupt time) and +8
+// (system time, FILETIME) follow the kernel's KTIME_STAMP_BUNDLE order; nothing in the
+// title has been seen reading them yet. A host thread refreshes the block every millisecond.
+namespace Kernel
+{
+    void StartTimeStampBundle(uint32_t block)
+    {
+        static std::atomic<bool> started{false};
+        if (block == 0 || started.exchange(true))
+            return;
+        std::thread([block] {
+            const ULONGLONG start_ms = GetTickCount64();
+            LARGE_INTEGER freq, t0;
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&t0);
+            for (;;)
+            {
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                const uint64_t interrupt_100ns =
+                    static_cast<uint64_t>((now.QuadPart - t0.QuadPart) * 10000000.0 / static_cast<double>(freq.QuadPart));
+                FILETIME ft;
+                GetSystemTimeAsFileTime(&ft);
+                GuestMemory::Write64(block + 0, interrupt_100ns);
+                GuestMemory::Write64(block + 8, (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
+                GuestMemory::Write32(block + 16, static_cast<uint32_t>(GetTickCount64() - start_ms));
+                Sleep(1);
+            }
+        }).detach();
+        LOG_KERNEL(INFO, "KeTimeStampBundle at 0x%08X: millisecond tick (+16) and times updated by a host thread", block);
+    }
 }

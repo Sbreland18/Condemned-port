@@ -26,3 +26,9 @@ namespace Imports
         LOG_KERNEL(TRACE, "%s r3=%08X r4=%08X r5=%08X r6=%08X lr=%08X", #Name, ctx.r3.u32, ctx.r4.u32, \
                    ctx.r5.u32, ctx.r6.u32, uint32_t(ctx.lr));                                       \
     } while (0)
+
+namespace Kernel
+{
+    // Start refreshing the KeTimeStampBundle variable import at guest lock (kernel_core.cpp).
+    void StartTimeStampBundle(uint32_t block);
+}

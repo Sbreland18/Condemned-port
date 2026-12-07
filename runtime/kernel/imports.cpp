@@ -11,6 +11,7 @@
 #include <ppc_context.h>
 
 #include <atomic>
+#include <cstring>
 
 namespace
 {
@@ -91,6 +92,8 @@ namespace Imports
             GuestMemory::Write32(record, block);                                                      \
             LOG_KERNEL(WARN, "VAR  %s!%s (ord 0x%03X): record 0x%08X -> zeroed placeholder 0x%08X",    \
                        #lib, #Name, ordinal, uint32_t(record), block);                                \
+            if (strcmp(#Name, "KeTimeStampBundle") == 0)                                              \
+                Kernel::StartTimeStampBundle(block);                                                  \
         }
 #include "import_table.inc"
 #undef CONDEMNED_IMPORT_FUNC

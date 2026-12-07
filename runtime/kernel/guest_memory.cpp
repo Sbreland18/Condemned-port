@@ -1,5 +1,6 @@
 #include "guest_memory.h"
 #include "log.h"
+#include "range_heap.h"
 
 #include <ppc_context.h>
 
@@ -17,23 +18,12 @@
 namespace
 {
     uint8_t* g_base = nullptr;
-    std::mutex g_heap_mutex;
-    // Free ranges and live allocations of the guest heap: start -> size.
-    std::map<uint32_t, uint32_t> g_free{{GuestMemory::kHeapBegin, GuestMemory::kHeapEnd - GuestMemory::kHeapBegin}};
-    std::map<uint32_t, uint32_t> g_allocs;
-
-    // Take [addr, addr+size) out of the free range `it` (which must contain it).
-    void CarveLocked(std::map<uint32_t, uint32_t>::iterator it, uint32_t addr, uint32_t size)
-    {
-        const uint32_t start = it->first;
-        const uint64_t end = uint64_t(it->first) + it->second;
-        g_free.erase(it);
-        if (addr > start)
-            g_free.emplace(start, addr - start);
-        if (uint64_t(addr) + size < end)
-            g_free.emplace(addr + size, uint32_t(end - (uint64_t(addr) + size)));
-        g_allocs.emplace(addr, size);
-    }
+    RangeHeap g_virtual(GuestMemory::kHeapBegin, GuestMemory::kHeapEnd);
+    // Physical memory offsets [0, 512 MB). 0xA0000000/0xC0000000 alias each other (Init);
+    // an 0xE0000000 allocation is visible through that view only.
+    RangeHeap g_physical(0, GuestMemory::kPhysicalSize);
+    std::mutex g_views_mutex;
+    std::map<uint32_t, uint32_t> g_physical_views; // physical start -> view base
 
     uint32_t BE32(const uint8_t* p)
     {
@@ -49,18 +39,64 @@ namespace GuestMemory
 {
     bool Init()
     {
-        // Commit everything up front: Windows backs untouched committed pages lazily.
-        void* p = VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (p == nullptr)
+        // Layout (CLAUDE.md §5.1): one 4 GB host reservation. The 0xA0000000 and 0xC0000000
+        // physical views are two mappings of one 512 MB section, so a physical page written
+        // through one is seen through the other (the title does this: it hands the GPU a
+        // physical address of an 0xA0000000 allocation and later reads the same memory back
+        // as 0xC0000000 + physical, e.g. the GPU callback argument 0xC0028180 in the boot log).
+        // The 0xE0000000 view cannot join them: it is offset by 4 KB from physical (see
+        // guest_memory.h) and Windows maps views only at 64 KB granularity, so it is plain
+        // memory and its allocations are reachable through 0xE0000000 only.
+        // Everything else is committed up front; Windows backs untouched pages lazily.
+        using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+        using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+        HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+        auto virtual_alloc2 = kernelbase ? reinterpret_cast<VirtualAlloc2Fn>(GetProcAddress(kernelbase, "VirtualAlloc2")) : nullptr;
+        auto map_view3 = kernelbase ? reinterpret_cast<MapViewOfFile3Fn>(GetProcAddress(kernelbase, "MapViewOfFile3")) : nullptr;
+        if (virtual_alloc2 == nullptr || map_view3 == nullptr)
         {
-            LOG_KERNEL(ERROR, "VirtualAlloc of 4 GB guest space failed (error %lu)", GetLastError());
+            LOG_KERNEL(ERROR, "VirtualAlloc2/MapViewOfFile3 unavailable (Windows 10 1803+ required)");
             return false;
         }
-        g_base = static_cast<uint8_t*>(p);
-        LOG_KERNEL(INFO, "Guest memory: 4 GB at host %p", static_cast<void*>(g_base));
+        auto* base = static_cast<uint8_t*>(virtual_alloc2(nullptr, nullptr, kSize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                                         PAGE_NOACCESS, nullptr, 0));
+        if (base == nullptr)
+        {
+            LOG_KERNEL(ERROR, "Reserving the 4 GB guest space failed (error %lu)", GetLastError());
+            return false;
+        }
+        // Split the placeholder into [0, A0000000) [A0000000, C0000000) [C0000000, E0000000) [E0000000, 4 GB).
+        constexpr uint64_t kViewA = 0xA0000000, kViewC = 0xC0000000, kViewE = 0xE0000000;
+        for (uint64_t split : {kViewA, kViewC, kViewE})
+        {
+            if (!VirtualFree(base + split, kSize - split, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER))
+            {
+                LOG_KERNEL(ERROR, "Splitting the guest reservation at 0x%llX failed (error %lu)",
+                           static_cast<unsigned long long>(split), GetLastError());
+                return false;
+            }
+        }
+        auto commit = [&](uint64_t begin, uint64_t end) {
+            return virtual_alloc2(nullptr, base + begin, end - begin, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                                  PAGE_READWRITE, nullptr, 0) != nullptr;
+        };
+        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kPhysicalSize, nullptr);
+        bool ok = section != nullptr && commit(0, kViewA) && commit(kViewE, kSize);
+        for (uint64_t view : {kViewA, kViewC})
+            ok = ok && map_view3(section, GetCurrentProcess(), base + view, 0, kPhysicalSize, MEM_REPLACE_PLACEHOLDER,
+                                 PAGE_READWRITE, nullptr, 0) != nullptr;
+        if (!ok)
+        {
+            LOG_KERNEL(ERROR, "Mapping the guest space failed (error %lu)", GetLastError());
+            return false;
+        }
+        // The section handle is no longer needed: the views keep the section alive.
+        CloseHandle(section);
+        g_base = base;
+        LOG_KERNEL(INFO, "Guest memory: 4 GB at host %p (0xA0000000 and 0xC0000000 views share 512 MB physical)",
+                   static_cast<void*>(g_base));
         return true;
     }
-
     uint8_t* Base()
     {
         return g_base;
@@ -158,74 +194,80 @@ namespace GuestMemory
     {
         if (size == 0)
             size = 1;
-        std::lock_guard lock(g_heap_mutex);
-        for (auto it = g_free.begin(); it != g_free.end(); ++it)
+        uint32_t addr = 0;
+        if (!g_virtual.Alloc(size, align, kHeapBegin, kHeapEnd - 1, &addr))
         {
-            const uint64_t start = it->first, end = uint64_t(it->first) + it->second;
-            const uint64_t addr = (start + align - 1) & ~uint64_t(align - 1);
-            if (addr + size > end)
-                continue;
-            CarveLocked(it, uint32_t(addr), size);
-            return uint32_t(addr);
+            LOG_KERNEL(ERROR, "Guest heap exhausted (request 0x%X, align 0x%X)", size, align);
+            return 0;
         }
-        LOG_KERNEL(ERROR, "Guest heap exhausted (request 0x%X, align 0x%X)", size, align);
-        return 0;
+        return addr;
     }
 
     bool AllocAt(uint32_t addr, uint32_t size)
     {
-        std::lock_guard lock(g_heap_mutex);
-        auto it = g_free.upper_bound(addr);
-        if (it == g_free.begin())
-            return false;
-        --it;
-        if (uint64_t(addr) + size > uint64_t(it->first) + it->second)
-            return false;
-        CarveLocked(it, addr, size);
-        return true;
+        return g_virtual.AllocAt(addr, size);
     }
 
     uint32_t Free(uint32_t addr)
     {
-        std::lock_guard lock(g_heap_mutex);
-        auto a = g_allocs.find(addr);
-        if (a == g_allocs.end())
-            return 0;
-        const uint32_t size = a->second;
-        g_allocs.erase(a);
-        memset(g_base + addr, 0, size);
-        // Insert and coalesce with neighbours.
-        auto [it, inserted] = g_free.emplace(addr, size);
-        auto next = std::next(it);
-        if (next != g_free.end() && it->first + it->second == next->first)
-        {
-            it->second += next->second;
-            g_free.erase(next);
-        }
-        if (it != g_free.begin())
-        {
-            auto prev = std::prev(it);
-            if (prev->first + prev->second == it->first)
-            {
-                prev->second += it->second;
-                g_free.erase(it);
-            }
-        }
+        const uint32_t size = g_virtual.Free(addr);
+        if (size != 0)
+            memset(g_base + addr, 0, size);
         return size;
     }
 
     bool FindAllocation(uint32_t addr, uint32_t* start, uint32_t* size)
     {
-        std::lock_guard lock(g_heap_mutex);
-        auto it = g_allocs.upper_bound(addr);
-        if (it == g_allocs.begin())
-            return false;
-        --it;
-        if (addr >= uint64_t(it->first) + it->second)
-            return false;
-        *start = it->first;
-        *size = it->second;
-        return true;
+        return g_virtual.Find(addr, start, size);
+    }
+
+    uint32_t PhysicalAlloc(uint32_t view_base, uint32_t size, uint32_t align, uint32_t min_phys, uint32_t max_phys)
+    {
+        if (max_phys > kPhysicalSize - 1)
+            max_phys = kPhysicalSize - 1;
+        uint32_t phys = 0;
+        // The 0xE0000000 view is offset by one page: guest 0xE0000000 + x = physical x + 0x1000.
+        const uint32_t view_offset = view_base == 0xE0000000 ? 0x1000 : 0;
+        if (min_phys < view_offset)
+            min_phys = view_offset;
+        if (size == 0 || min_phys > max_phys || !g_physical.Alloc(size, align, min_phys, max_phys, &phys))
+            return 0;
+        std::lock_guard lock(g_views_mutex);
+        g_physical_views[phys] = view_base;
+        return view_base + phys - view_offset;
+    }
+
+    uint32_t PhysicalFree(uint32_t guest_addr)
+    {
+        const uint32_t size = g_physical.Free(GuestToPhysical(guest_addr));
+        if (size != 0)
+            memset(g_base + guest_addr, 0, size);
+        return size;
+    }
+
+    uint32_t GuestToPhysical(uint32_t guest_addr)
+    {
+        return (guest_addr & (kPhysicalSize - 1)) + (guest_addr >= 0xE0000000 ? 0x1000 : 0);
+    }
+
+    uint32_t PhysicalToGuest(uint32_t phys)
+    {
+        uint32_t start = 0, size = 0;
+        if (!g_physical.Find(phys, &start, &size))
+            return 0;
+        std::lock_guard lock(g_views_mutex);
+        auto it = g_physical_views.find(start);
+        if (it == g_physical_views.end())
+            return 0;
+        return it->second + phys - (it->second == 0xE0000000 ? 0x1000 : 0);
+    }
+
+    uint32_t PhysicalSize(uint32_t guest_addr)
+    {
+        uint32_t start = 0, size = 0;
+        if (!g_physical.Find(GuestToPhysical(guest_addr), &start, &size))
+            return 0;
+        return size;
     }
 
     bool IsGuestPointer(const void* host)

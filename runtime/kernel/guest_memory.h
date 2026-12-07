@@ -42,6 +42,25 @@ namespace GuestMemory
     // Start and size of the allocation containing `addr`; false if none.
     bool FindAllocation(uint32_t addr, uint32_t* start, uint32_t* size);
 
+    // Physical memory (512 MB) seen through the console's views at 0xA0000000 (64 KB pages),
+    // 0xC0000000 (16 MB pages) and 0xE0000000 (4 KB pages): guest = view_base + physical,
+    // except that the 0xE0000000 view is one page lower: guest 0xE0000000 + x = physical
+    // x + 0x1000. Verified in the title's own inline conversion (sub_826CD088 at 0x826CD2A4:
+    // phys = (va & 0x1FFFFFFF) + (((va >> 20) + 0x200) & 0x1000)), which matches the GPU
+    // writing the fence for guest 0xE0008000 to physical 0x9000.
+    // One allocator serves all views, so physical ranges never overlap. The 0xA0000000 and
+    // 0xC0000000 views map the same memory (guest_memory.cpp, Init); an 0xE0000000
+    // allocation is only accessible through 0xE0000000 (64 KB host mapping granularity).
+    constexpr uint32_t kPhysicalSize = 0x20000000;
+    // Returns the guest address, 0 on failure. min/max bound the physical address.
+    uint32_t PhysicalAlloc(uint32_t view_base, uint32_t size, uint32_t align, uint32_t min_phys, uint32_t max_phys);
+    uint32_t PhysicalFree(uint32_t guest_addr);  // size freed, 0 if not an allocation start
+    uint32_t PhysicalSize(uint32_t guest_addr);  // size of the containing allocation, 0 if none
+    // Guest address of a physical address, through the view its allocation was made in
+    // (0 if the physical address is not allocated). Used for GPU-side addresses.
+    uint32_t PhysicalToGuest(uint32_t phys);
+    uint32_t GuestToPhysical(uint32_t guest_addr);
+
     template <typename T>
     T* GuestToHost(uint32_t guest_addr)
     {
