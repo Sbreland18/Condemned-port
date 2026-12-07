@@ -16,6 +16,7 @@
 #include <ppc_context.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -922,4 +923,51 @@ PPC_FUNC(__imp__KeLeaveCriticalRegion)
 {
     (void)base;
     IMPORT_ENTER(KeLeaveCriticalRegion);
+}
+
+// ---------------------------------------------------------------------------------------
+// Headless test milestones
+// ---------------------------------------------------------------------------------------
+
+namespace
+{
+    std::atomic<uint64_t> g_exit_after_swaps{0};
+    std::string g_exit_on_open; // lower case; set before the title starts, read-only afterwards
+
+    std::string ToLower(std::string s)
+    {
+        for (char& c : s)
+            c = char(tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    [[noreturn]] void ExitMilestone(const char* what, const std::string& detail)
+    {
+        LOG_KERNEL(INFO, "Milestone reached: %s %s (thread %u); exiting with code 0", what, detail.c_str(),
+                   Kernel::CurrentThreadId());
+        ExitProcess(0);
+    }
+}
+
+void Kernel::SetExitAfterSwaps(uint64_t swaps)
+{
+    g_exit_after_swaps = swaps;
+}
+
+void Kernel::SetExitOnOpen(const std::string& substring)
+{
+    g_exit_on_open = ToLower(substring);
+}
+
+void Kernel::NoteSwap(uint64_t swap_count)
+{
+    const uint64_t limit = g_exit_after_swaps.load();
+    if (limit != 0 && swap_count >= limit)
+        ExitMilestone("VdSwap count", std::to_string(swap_count));
+}
+
+void Kernel::NoteFileOpened(const std::string& guest_path)
+{
+    if (!g_exit_on_open.empty() && ToLower(guest_path).find(g_exit_on_open) != std::string::npos)
+        ExitMilestone("file opened", guest_path);
 }

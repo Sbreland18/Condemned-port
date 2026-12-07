@@ -18,6 +18,8 @@ if(CONDEMNED_BUILD_TOOLS)
     add_subdirectory(tools/XenonRecomp)
 endif()
 
+enable_testing()
+
 # Recompiled game code (recomp/generated, local only) -> CondemnedRecomp static library
 add_subdirectory(recomp)
 

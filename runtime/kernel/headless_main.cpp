@@ -4,7 +4,11 @@
 //
 // Usage: CondemnedHeadless [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds] [--trace]
 //                         [--game-dir source/extracted] [--save-dir dir] [--watch hexaddr] [--dump [*]hexaddr[+off][:count]]...
-//                         [--trace-call hexaddr]...
+//                         [--trace-call hexaddr]... [--exit-after-swaps N] [--exit-on-open text]
+//
+// Exit codes: 0 = guest main thread exited or a requested milestone (--exit-after-swaps,
+// --exit-on-open) was reached; 1 = load failure; 2 = crash; 3 = unmapped indirect call;
+// 4 = watchdog timeout; 77 = the xex does not exist (ctest: skipped, no local game data).
 
 #include "guest_memory.h"
 #include "imports.h"
@@ -133,6 +137,10 @@ int main(int argc, char** argv)
             dumps.push_back(argv[++i]);
         else if (strcmp(argv[i], "--trace-call") == 0 && i + 1 < argc)
             g_traced.emplace_back(uint32_t(strtoul(argv[++i], nullptr, 16)), nullptr);
+        else if (strcmp(argv[i], "--exit-after-swaps") == 0 && i + 1 < argc)
+            Kernel::SetExitAfterSwaps(strtoull(argv[++i], nullptr, 10));
+        else if (strcmp(argv[i], "--exit-on-open") == 0 && i + 1 < argc)
+            Kernel::SetExitOnOpen(argv[++i]);
         else if (strcmp(argv[i], "--trace") == 0)
             LogSetMinSeverity(LogSeverity::TRACE);
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc)
@@ -146,6 +154,11 @@ int main(int argc, char** argv)
     LOG_KERNEL(INFO, "CondemnedHeadless (phase 1): %s", xex.c_str());
     AddVectoredExceptionHandler(1, CrashHandler);
 
+    if (GetFileAttributesA(xex.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        LOG_KERNEL(ERROR, "%s not found (local game data, see docs); exiting with 77 (skip)", xex.c_str());
+        return 77;
+    }
     Vfs::SetGameDirectory(game_dir);
     if (!GuestMemory::Init())
         return 1;

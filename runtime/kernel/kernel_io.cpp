@@ -261,6 +261,7 @@ namespace
         LOG_KERNEL(INFO, "%s \"%s\" access=%08X disposition=%u -> handle %08X%s%s (lr=%08X)", api, guest_path.c_str(),
                    access, disposition, handle, file->directory ? " [dir]" : "",
                    information == X_FILE_CREATED ? " [created]" : "", lr);
+        Kernel::NoteFileOpened(guest_path);
         return X_STATUS_SUCCESS;
     }
     std::string GuestCString(uint32_t addr, size_t max = 512)

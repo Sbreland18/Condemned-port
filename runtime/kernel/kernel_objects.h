@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
 struct PPCContext;
 
@@ -51,4 +52,11 @@ namespace Kernel
     PPCContext* CurrentContext();
     // Guest thread id of the calling host thread (0 if not a guest thread).
     uint32_t CurrentThreadId();
+
+    // Headless test milestones (runner flags --exit-after-swaps / --exit-on-open, used by
+    // ctest): when one is reached it is logged and the process ends with exit code 0.
+    void SetExitAfterSwaps(uint64_t swaps);           // 0 = off
+    void SetExitOnOpen(const std::string& substring); // case-insensitive; empty = off
+    void NoteSwap(uint64_t swap_count);               // called by VdSwap
+    void NoteFileOpened(const std::string& guest_path);
 }

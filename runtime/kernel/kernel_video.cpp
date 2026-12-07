@@ -519,5 +519,6 @@ PPC_FUNC(__imp__VdSwap)
     if (n <= 4 || n % 600 == 0)
         LOG_GPU(INFO, "VdSwap #%llu: buffer 0x%08X, r4=%08X r5=%08X (lr=%08X)", static_cast<unsigned long long>(n), buffer,
                 ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
+    Kernel::NoteSwap(n);
     ctx.r3.u64 = 0;
 }
