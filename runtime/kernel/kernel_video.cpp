@@ -40,11 +40,12 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace
 {
-    constexpr uint32_t kRegisterBase = 0x7FC80000;       // guest GPU register block
-    constexpr uint32_t kRegisterCount = 0x8000;
+    using Video::kRegisterBase;  // guest GPU register block
+    using Video::kRegisterCount;
     constexpr uint32_t kRegCpRbWptr = kRegisterBase + 0x1C5 * 4;
     constexpr uint32_t kRegVblankStatus = 0x7FC86544;    // tested by the vblank path of the callback
     // Display timing registers read by the GPU callback sub_826CA318: it computes
@@ -101,6 +102,7 @@ namespace
     std::atomic<uint64_t> g_vblanks{0};
     std::atomic<uint64_t> g_fences{0};
     Video::SwapHandler g_swap_handler; // set before the title starts, read-only afterwards
+    Video::CommandSink* g_sink = nullptr; // likewise
 
     struct NullGpu
     {
@@ -111,6 +113,7 @@ namespace
         std::map<uint32_t, uint64_t> skipped; // opcode -> count (logged once per opcode)
         uint64_t indirect_buffers = 0;
         uint64_t bin_mask = ~0ull, bin_select = ~0ull;
+        std::vector<uint32_t> sink_data; // packet data handed to the command sink
         // Last packets seen, logged when a WAIT_REG_MEM stalls for long (diagnosis aid).
         struct Recent { uint32_t header, d0, d1, d2; };
         std::array<Recent, 48> recent{};
@@ -328,7 +331,14 @@ namespace
             case PM4_NOP:
                 break;
             default:
-                if (skipped[op]++ == 0)
+                if (g_sink != nullptr)
+                {
+                    sink_data.resize(n);
+                    for (uint32_t k = 0; k < n; k++)
+                        sink_data[k] = rd(at + 1 + k);
+                    g_sink->ExecutePacket(op, sink_data.data(), n);
+                }
+                else if (skipped[op]++ == 0)
                     LOG_GPU(INFO, "null GPU: skipping PM4 opcode 0x%02X (first seen, %u dwords)", op, n);
                 break;
             }
@@ -543,4 +553,20 @@ PPC_FUNC(__imp__VdSwap)
 void Video::SetSwapHandler(SwapHandler handler)
 {
     g_swap_handler = std::move(handler);
+}
+
+void Video::SetCommandSink(CommandSink* sink)
+{
+    g_sink = sink;
+}
+
+uint32_t Video::ReadRegister(uint32_t index)
+{
+    return index < kRegisterCount ? GuestMemory::Read32(kRegisterBase + index * 4) : 0;
+}
+
+void Video::WriteRegister(uint32_t index, uint32_t value)
+{
+    if (index < kRegisterCount)
+        GuestMemory::Write32(kRegisterBase + index * 4, value);
 }
