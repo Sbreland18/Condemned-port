@@ -153,6 +153,64 @@ Next blockers, from this log:
 - KeSetBasePriorityThread is called with a handle (0xF9000024 from ExCreateThread at lr 826E0310), not a KTHREAD pointer. To check: what the title expects ExCreateThread to return there.
 - PCR + 256 is read by the GPU hang check (sub_826DEB98) as a pointer; it is still zero, so the check never fires.
 
+## Fifth boot: intro movies and front end (boot17–boot23)
+
+The fourth boot stopped in the first intro movie. Two null-GPU bugs caused that, and two
+kernel details were corrected along the way.
+
+1. **Predicated tiling.** The title replays each command buffer once per screen tile.
+   - It selects the tile with SET_BIN_SELECT (0x51) and tags packets with SET_BIN_MASK (0x50)
+     plus the type-3 predicate bit.
+   - The null GPU ran every pass, so the movie player's frame-release callback fired twice per
+     frame (traced with `--trace-call`: releases from lr 826CB268 in pairs, while only three
+     frames were ever allocated).
+   - The allocator's in-use count (+368, vtable 0x8204E4C0) underflowed, and GetFrame
+     (sub_827534A0) waited forever.
+   - Fix: predicated packets run only when `(mask & select) != 0`.
+2. **VdSwap packet size.** The caller reserves 64 dwords, but the NOP packet covered 63.
+   - The stale 64th dword (0x10000042) ran as a 4097-register type-0 write.
+   - That write overwrote SCRATCH_UMSK/SCRATCH_ADDR (found with the stall packet history).
+   - The next GPU callback handshake (WAIT_REG_MEM, mailbox == 4) then never completed. In
+     boot17 this happened at 26.9 s.
+   - Fix: the packet is now 64 dwords.
+3. **ExCreateThread flag 0x80** returns the KTHREAD pointer instead of a handle.
+   - The GPU setup passes the result to KeSetBasePriorityThread and KeWaitForSingleObject.
+   - Before the fix, `KeSetBasePriorityThread: 0xF9000024 is not a thread` was logged.
+4. **PCR +256** is the current thread object.
+   - Evidence: SetLastError/GetLastError use +352 of it, and sub_826BCD68 returns +332, a
+     per-thread id.
+   - It is now set, and +332 holds the thread id.
+   - +88 (read by the GPU hang check as a millisecond time base) is still 0.
+
+Result (boot22, 90 s, `--timeout 90`):
+
+- segalogo.wmv (0.45 s), wblogo.wmv (1.37 s) and monolithbumper.wmv (1.60 s) are opened, and
+  then the title runs its per-frame main loop at 0x82179B14 (`while (!sub_8217D420(...))`).
+- At 21.8 s the front end's attract mode opens AttractVideo.wmv (the front-end config key
+  `AttractVideoScene`, read in sub_828EA8D0). It reopens it every ~20.6 s (42.3, 62.9, 83.4 s).
+- No stall. VdSwap #2400 is reached at 75.9 s (~31.6 per second).
+- Every sample shows the main thread in the frame limiter (sub_8217B530 → Sleep).
+
+Known gap: the movies end much sooner than their ASF play durations.
+
+- segalogo lasts 8.97 s, wblogo 14.54 s, monolithbumper 11.01 s and AttractVideo 68.73 s.
+- In the boot they end after about 0.9 s, 0.25 s, ~0 s and ~0 s.
+- This is likely because no audio or XMA path drives the movie clock. XMACreateContext is
+  still a logged stub.
+- Phase 1 does not need real-time playback. It is left for the audio work (Phase 3).
+
+Tests (`ctest --test-dir build`, they need the local game data and are skipped with exit
+code 77 without it):
+
+- `boot_reaches_main_loop`: 300 presented frames within 40 s (passes in ~9.8 s).
+- `boot_reaches_front_end`: AttractVideo.wmv opened within 60 s (passes in ~21.8 s).
+
+New runner options:
+
+- `--dump [*]ADDR[+OFF][:COUNT]`
+- `--trace-call ADDR`
+- `--exit-after-swaps N`
+- `--exit-on-open TEXT`
 ## Next steps
 
 These were the next steps after the first boot, in order. Steps 1–3 are done (see above):
