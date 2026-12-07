@@ -39,9 +39,21 @@ Notes on semantics:
 - XenonRecomp stores VMX registers fully byte-reversed. Element-wise ops are unaffected.
   Packs put vB in the host's low half, like the existing vpkshus. vslo reads the shift count
   from host byte 0 and shifts toward higher host bytes.
-- The generated C++ has **not been compiled yet**. So far the new emitters are checked by
-  reading their output. Compiling recomp/generated into a static library (spec Phase 0) is
-  the real test.
+- mulhd/mulhdu first emitted `unsigned __int128(x)`, which does not compile (4 errors in one
+  translation unit). Fixed with C-style casts in e48a7e2.
+
+## Static library (spec Phase 0)
+`recomp/CMakeLists.txt` builds `CondemnedRecomp`: 362 generated translation units plus
+`ppc_func_mapping.cpp`, with clang-cl RelWithDebInfo, `-fno-strict-aliasing /fp:strict /arch:AVX`,
+and a PCH of `ppc_recomp_shared.h`.
+
+    cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    cmake --build build --target CondemnedRecomp
+
+Result with fork e48a7e2: **0 errors, 0 warnings**. `build/recomp/CondemnedRecomp.lib` is
+233,005,352 bytes, built in about 1 minute on 20 cores. Nothing links against it yet. Unresolved
+symbols (the kernel/xam import thunks and the `__imp__` overrides) will only show up once
+Phase 1 links a runtime against it.
 
 ## Remaining recompiler errors
 - **2,514 "switch case jumps outside function" errors across 95 switch tables.** The
