@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 
@@ -26,7 +27,7 @@ namespace
 
     namespace Reg
     {
-        constexpr uint32_t RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001;
+        constexpr uint32_t RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002;
         constexpr uint32_t PA_SC_WINDOW_OFFSET = 0x2080, PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082;
         constexpr uint32_t RB_COLOR_MASK = 0x2104;
         constexpr uint32_t RB_ALPHA_REF = 0x210E;
@@ -36,6 +37,7 @@ namespace
         constexpr uint32_t PA_SU_VTX_CNTL = 0x2302;
         constexpr uint32_t RB_COPY_CONTROL = 0x2318, RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231A,
                            RB_COPY_DEST_INFO = 0x231B;
+        constexpr uint32_t RB_DEPTH_CLEAR = 0x231D, RB_COLOR_CLEAR = 0x231E;
         constexpr uint32_t ALU_CONSTANTS_VS = 0x4000, ALU_CONSTANTS_PS = 0x4400; // 256 float4 each
         constexpr uint32_t FETCH_CONSTANTS = 0x4800;
     }
@@ -198,7 +200,8 @@ void CommandProcessor::ExecuteDraw(uint32_t opcode, const uint32_t* data, uint32
     const uint32_t mode = R(Reg::RB_MODECONTROL) & 7;
     switch (mode)
     {
-    case 4:
+    case 4: // colour + depth
+    case 5: // depth only (colour writes masked in RenderDraw)
         if (vs.ok && ps.ok)
             RenderDraw(opcode, data, count, initiator, vs, ps);
         break;
@@ -249,22 +252,26 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     {
         const bool index32 = ((initiator >> 11) & 1) != 0;
         const uint32_t phys = data[2], endian = data[3] >> 30, bytes = index_count * (index32 ? 4 : 2);
-        const uint8_t* src = (phys & 3) == 0 ? PhysicalRange(phys, bytes) : nullptr;
+        // The endian swap works on 32-bit units of memory, so read from the unit that holds
+        // the first index (16-bit index buffers are only 2-byte aligned).
+        const uint32_t lead = phys & 3, span = (lead + bytes + 3) & ~3u;
+        const uint8_t* src = PhysicalRange(phys - lead, span);
         if (src == nullptr)
         {
-            LogOnce("Index buffer 0x%08X (%u bytes) is unaligned or not in allocated physical memory", phys, bytes);
+            LogOnce("Index buffer 0x%08X (%u bytes) is not in allocated physical memory", phys, bytes);
             return;
         }
-        std::vector<uint8_t> swapped(bytes);
-        CopySwapped(swapped.data(), src, bytes, endian);
+        std::vector<uint8_t> swapped(span);
+        CopySwapped(swapped.data(), src, span, endian);
+        const uint8_t* first = swapped.data() + lead;
         for (uint32_t i = 0; i < index_count; i++)
         {
             if (index32)
-                memcpy(&indices[i], swapped.data() + 4 * i, 4);
+                memcpy(&indices[i], first + 4 * i, 4);
             else
             {
                 uint16_t v;
-                memcpy(&v, swapped.data() + 2 * i, 2);
+                memcpy(&v, first + 2 * i, 2);
                 indices[i] = v;
             }
         }
@@ -428,27 +435,21 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         desc.topology = Rhi::Topology::TriangleList;
     }
 
-    // Render target.
-    if (m_rt == nullptr)
-    {
-        Rhi::TextureDesc td;
-        td.width = kRenderWidth;
-        td.height = kRenderHeight;
-        td.format = Rhi::Format::R8G8B8A8_UNORM;
-        td.render_target = true;
-        td.name = "eDRAM colour (logical)";
-        m_rt = m_device->CreateTexture(td);
-        if (m_rt == nullptr)
-            return;
-        const float black[4] = {0, 0, 0, 1};
-        m_device->ClearTexture(*m_rt, black);
-    }
+    if (!EnsureTargets())
+        return;
     if (const uint32_t pitch = R(RB_SURFACE_INFO) & 0x3FFF; pitch != kRenderWidth)
         LogOnce("Render target pitch %u drawn into the %ux%u logical target", pitch, kRenderWidth, kRenderHeight);
     if (const uint32_t format = (R(RB_COLOR_INFO) >> 16) & 0xF; format > 1)
         LogOnce("Render target format %u drawn as 8_8_8_8", format);
-    if ((R(RB_DEPTHCONTROL) & 0x6) != 0)
-        LogOnce("Depth test/write requested (RB_DEPTHCONTROL %08X): no depth buffer yet", R(RB_DEPTHCONTROL));
+    // RB_DEPTHCONTROL (registers.h): stencil_enable 0, z_enable 1, z_write_enable 2, zfunc 4-6
+    // (CompareFunction, the same order as Rhi::CompareFunc).
+    const uint32_t depth_control = R(RB_DEPTHCONTROL);
+    desc.depth_format = Rhi::Format::D32_FLOAT_S8;
+    desc.depth_test = (depth_control & 2) != 0;
+    desc.depth_write = desc.depth_test && (depth_control & 4) != 0;
+    desc.depth_func = Rhi::CompareFunc((depth_control >> 4) & 7);
+    if ((depth_control & 1) != 0)
+        LogOnce("Stencil test requested (RB_DEPTHCONTROL %08X): not implemented yet", depth_control);
 
     // Pipeline state: cull, blend, colour mask.
     const uint32_t mode_cntl = R(PA_SU_SC_MODE_CNTL);
@@ -470,7 +471,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
                    desc.op_alpha == Rhi::BlendOp::Add);
     if (constant)
         LogOnce("Blend control %08X uses constant factors: blend constant not implemented yet", blend);
-    desc.write_mask = uint8_t(R(RB_COLOR_MASK) & 0xF);
+    desc.write_mask = (R(RB_MODECONTROL) & 7) == 5 ? 0 : uint8_t(R(RB_COLOR_MASK) & 0xF);
     desc.vertex_shader = &vs.bytecode;
     desc.pixel_shader = &ps.bytecode;
     desc.color_format = Rhi::Format::R8G8B8A8_UNORM;
@@ -489,6 +490,9 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     Append(key, desc.op);
     Append(key, desc.op_alpha);
     Append(key, desc.write_mask);
+    Append(key, desc.depth_test);
+    Append(key, desc.depth_write);
+    Append(key, desc.depth_func);
     auto [pipeline_it, created] = m_pipelines.try_emplace(key);
     if (created)
         pipeline_it->second = m_device->CreatePipeline(desc);
@@ -564,7 +568,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     snprintf(name, sizeof(name), "Draw %u: prim %u, %zu vertices, VS %04llX PS %04llX", m_draw_in_frame, prim, indices.size(),
              static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
     Rhi::ScopedMarker marker(*m_device, name);
-    m_device->SetRenderTarget(*m_rt);
+    m_device->SetRenderTarget(*m_rt, m_depth.get());
     m_device->SetViewport(0.0f, 0.0f, W, H);
     m_device->SetScissor(left, top, right, bottom);
     m_device->SetPipeline(*pipeline_it->second);
@@ -721,10 +725,8 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
         LogOnce("Resolve to format %u is not supported yet", format);
         return;
     }
-    if ((copy_control & 0x300) != 0)
-        LogOnce("Clear on resolve (RB_COPY_CONTROL %08X) not implemented: RB_COLOR_CLEAR layout unverified", copy_control);
-    if (m_rt == nullptr)
-        return; // VERIFIED_NOOP: nothing was rendered yet, so the logical target is undefined.
+    if (!EnsureTargets())
+        return;
 
     if (vs.translation.vertex_fetches.empty())
     {
@@ -752,7 +754,10 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     const uint32_t window = R(PA_SC_WINDOW_OFFSET);
     const int32_t wx = Signed15(window), wy = Signed15(window >> 16);
     const bool logical_vertices = ((R(PA_SU_SC_MODE_CNTL) >> 16) & 1) != 0;
-    int32_t lx0 = int32_t(x0), ly0 = int32_t(y0), lx1 = int32_t(x1), ly1 = int32_t(y1);
+    // The title's resolve rectangles have their corners on pixel edges in D3D coordinates
+    // (e.g. -0.5..647.5 for pixels 0-647), so round to the nearest edge.
+    int32_t lx0 = int32_t(std::floor(x0 + 0.5f)), ly0 = int32_t(std::floor(y0 + 0.5f));
+    int32_t lx1 = int32_t(std::floor(x1 + 0.5f)), ly1 = int32_t(std::floor(y1 + 0.5f));
     if (!logical_vertices)
         lx0 -= wx, lx1 -= wx, ly0 -= wy, ly1 -= wy;
     lx0 = std::clamp(lx0, 0, int32_t(kRenderWidth)), lx1 = std::clamp(lx1, 0, int32_t(kRenderWidth));
@@ -795,4 +800,64 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
                           uint32_t(ly1 - ly0));
     m_front = rt.texture.get();
     m_frame.resolves++;
+    ClearAfterResolve(copy_control, Rhi::Rect{lx0, ly0, lx1, ly1});
+}
+
+// RB_COPY_CONTROL color_clear_enable (bit 8) / depth_clear_enable (bit 9): after the copy the
+// resolved eDRAM rectangle is filled with RB_COLOR_CLEAR / RB_DEPTH_CLEAR. Both hold the raw
+// 32-bit eDRAM value: for 8_8_8_8 colour, red in bits 0-7; for depth, depth in bits 8-31 and
+// stencil in bits 0-7, the depth being 24-bit unorm (RB_DEPTH_INFO bit 16 = 0) or 20e4 float
+// (bit 16 = 1). Packing as in Xenia's render target transfer shaders
+// (d3d12_render_target_cache.cc).
+void CommandProcessor::ClearAfterResolve(uint32_t copy_control, const Rhi::Rect& rect)
+{
+    using namespace Reg;
+    if ((copy_control & 0x100) != 0)
+    {
+        const uint32_t v = R(RB_COLOR_CLEAR);
+        if (const uint32_t format = (R(RB_COLOR_INFO) >> 16) & 0xF; format > 1)
+            LogOnce("Colour clear 0x%08X for render target format %u treated as 8_8_8_8", v, format);
+        const float rgba[4] = {float(v & 0xFF) / 255.0f, float((v >> 8) & 0xFF) / 255.0f, float((v >> 16) & 0xFF) / 255.0f,
+                               float(v >> 24) / 255.0f};
+        m_device->ClearTexture(*m_rt, rgba, &rect);
+    }
+    if ((copy_control & 0x200) != 0)
+    {
+        const uint32_t v = R(RB_DEPTH_CLEAR), d24 = v >> 8;
+        float depth;
+        if ((R(RB_DEPTH_INFO) >> 16) & 1)
+        {
+            // 20e4: 4-bit exponent (bias 15), 20-bit mantissa; exponent 0 is denormal.
+            const uint32_t e = d24 >> 20, m = d24 & 0xFFFFF;
+            depth = e == 0 ? std::ldexp(float(m), -34) : std::ldexp(1.0f + float(m) / 1048576.0f, int(e) - 15);
+        }
+        else
+            depth = float(d24) / 16777215.0f;
+        m_device->ClearDepth(*m_depth, std::min(depth, 1.0f), uint8_t(v & 0xFF), &rect);
+    }
+}
+
+bool CommandProcessor::EnsureTargets()
+{
+    if (m_rt != nullptr)
+        return true;
+    Rhi::TextureDesc td;
+    td.width = kRenderWidth;
+    td.height = kRenderHeight;
+    td.format = Rhi::Format::R8G8B8A8_UNORM;
+    td.render_target = true;
+    td.name = "eDRAM colour (logical)";
+    auto rt = m_device->CreateTexture(td);
+    td.format = Rhi::Format::D32_FLOAT_S8;
+    td.render_target = false;
+    td.depth_stencil = true;
+    td.name = "eDRAM depth (logical)";
+    m_depth = m_device->CreateTexture(td);
+    if (rt == nullptr || m_depth == nullptr)
+        return false;
+    m_rt = std::move(rt);
+    const float black[4] = {0, 0, 0, 1};
+    m_device->ClearTexture(*m_rt, black);
+    m_device->ClearDepth(*m_depth, 1.0f, 0);
+    return true;
 }

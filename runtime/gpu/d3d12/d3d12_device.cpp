@@ -27,6 +27,7 @@ namespace
     constexpr uint32_t kFramesInFlight = 3;
     constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
     constexpr uint64_t kUploadRingSize = 64ull << 20;   // per frame in flight
+    constexpr uint32_t kDepthStencilViewCount = 64;
     constexpr uint32_t kShaderViewCount = 16384;        // bindless texture views
     constexpr uint32_t kSamplerCount = 256;
     constexpr uint32_t kRenderTargetViewCount = 256;    // back buffers + render target textures
@@ -119,6 +120,7 @@ namespace
         case Rhi::Format::BC1_UNORM: return DXGI_FORMAT_BC1_UNORM;
         case Rhi::Format::BC2_UNORM: return DXGI_FORMAT_BC2_UNORM;
         case Rhi::Format::BC3_UNORM: return DXGI_FORMAT_BC3_UNORM;
+        case Rhi::Format::D32_FLOAT_S8: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         case Rhi::Format::Unknown: break;
         }
         return DXGI_FORMAT_UNKNOWN;
@@ -217,6 +219,7 @@ float4 main(V i) : SV_Target
         uint32_t width = 0, height = 0;
         Rhi::Format format = Rhi::Format::Unknown;
         int32_t rtv = -1;
+        int32_t dsv = -1;
         std::vector<std::pair<Rhi::Swizzle, uint32_t>> views; // bindless SRV indices
     };
 
@@ -436,6 +439,8 @@ float4 main(V i) : SV_Target
             rd.Format = ToDxgi(desc.format);
             rd.SampleDesc.Count = 1;
             rd.Flags = desc.render_target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
+            if (desc.depth_stencil)
+                rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
             if (rd.Format == DXGI_FORMAT_UNKNOWN ||
@@ -444,6 +449,16 @@ float4 main(V i) : SV_Target
                        "CreateCommittedResource (texture)"))
                 return nullptr;
             t->resource->SetName(Widen(desc.name).c_str());
+            if (desc.depth_stencil)
+            {
+                if (m_dsv_next >= kDepthStencilViewCount)
+                {
+                    LOG_GPU(ERROR, "D3D12: out of depth-stencil views");
+                    return nullptr;
+                }
+                t->dsv = int32_t(m_dsv_next++);
+                m_device->CreateDepthStencilView(t->resource.Get(), nullptr, Dsv(uint32_t(t->dsv)));
+            }
             if (desc.render_target)
             {
                 if (m_rtv_next >= kRenderTargetViewCount)
@@ -560,7 +575,15 @@ float4 main(V i) : SV_Target
                                                                               : D3D12_CULL_MODE_BACK;
             pd.RasterizerState.FrontCounterClockwise = desc.front_ccw ? TRUE : FALSE;
             pd.RasterizerState.DepthClipEnable = TRUE;
-            pd.InputLayout = {elements.data(), UINT(elements.size())};
+            if (desc.depth_format != Rhi::Format::Unknown)
+            {
+                pd.DSVFormat = ToDxgi(desc.depth_format);
+                pd.DepthStencilState.DepthEnable = desc.depth_test || desc.depth_write ? TRUE : FALSE;
+                pd.DepthStencilState.DepthWriteMask = desc.depth_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+                pd.DepthStencilState.DepthFunc =
+                    desc.depth_test ? D3D12_COMPARISON_FUNC(D3D12_COMPARISON_FUNC_NEVER + uint32_t(desc.depth_func))
+                                    : D3D12_COMPARISON_FUNC_ALWAYS;
+            }            pd.InputLayout = {elements.data(), UINT(elements.size())};
             pd.NumRenderTargets = 1;
             pd.RTVFormats[0] = ToDxgi(desc.color_format);
             pd.SampleDesc.Count = 1;
@@ -588,13 +611,25 @@ float4 main(V i) : SV_Target
             return p;
         }
 
-        void ClearTexture(Rhi::Texture& target, const float rgba[4]) override
+        void ClearTexture(Rhi::Texture& target, const float rgba[4], const Rhi::Rect* rect) override
         {
             auto& t = static_cast<D3D12Texture&>(target);
             if (t.rtv < 0 || !EnsureOpen())
                 return;
             Use(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            m_list->ClearRenderTargetView(Rtv(uint32_t(t.rtv)), rgba, 0, nullptr);
+            const D3D12_RECT r = rect != nullptr ? D3D12_RECT{rect->left, rect->top, rect->right, rect->bottom} : D3D12_RECT{};
+            m_list->ClearRenderTargetView(Rtv(uint32_t(t.rtv)), rgba, rect != nullptr ? 1 : 0, rect != nullptr ? &r : nullptr);
+        }
+
+        void ClearDepth(Rhi::Texture& depth, float value, uint8_t stencil, const Rhi::Rect* rect) override
+        {
+            auto& t = static_cast<D3D12Texture&>(depth);
+            if (t.dsv < 0 || !EnsureOpen())
+                return;
+            Use(t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            const D3D12_RECT r = rect != nullptr ? D3D12_RECT{rect->left, rect->top, rect->right, rect->bottom} : D3D12_RECT{};
+            m_list->ClearDepthStencilView(Dsv(uint32_t(t.dsv)), D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, value, stencil,
+                                          rect != nullptr ? 1 : 0, rect != nullptr ? &r : nullptr);
         }
 
         void CopyTexture(Rhi::Texture& dst, uint32_t dst_x, uint32_t dst_y, Rhi::Texture& src, uint32_t src_x, uint32_t src_y,
@@ -620,11 +655,13 @@ float4 main(V i) : SV_Target
             m_list->CopyTextureRegion(&dl, dst_x, dst_y, 0, &sl, &box);
         }
 
-        void SetRenderTarget(Rhi::Texture& target) override
+        void SetRenderTarget(Rhi::Texture& target, Rhi::Texture* depth) override
         {
             auto& t = static_cast<D3D12Texture&>(target);
             if (t.rtv >= 0)
                 m_current_rt = &t;
+            auto* d = static_cast<D3D12Texture*>(depth);
+            m_current_depth = d != nullptr && d->dsv >= 0 ? d : nullptr;
         }
 
         void SetViewport(float x, float y, float width, float height) override { m_viewport = {x, y, width, height, 0.0f, 1.0f}; }
@@ -704,6 +741,7 @@ float4 main(V i) : SV_Target
         }
 
         D3D12_CPU_DESCRIPTOR_HANDLE Rtv(uint32_t index) const { return CpuHandle(m_rtv_heap.Get(), m_rtv_size, index); }
+        D3D12_CPU_DESCRIPTOR_HANDLE Dsv(uint32_t index) const { return CpuHandle(m_dsv_heap.Get(), m_dsv_size, index); }
 
         void Barrier(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
         {
@@ -740,7 +778,14 @@ float4 main(V i) : SV_Target
             TransitionPending();
             Use(*m_current_rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
             const D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(uint32_t(m_current_rt->rtv));
-            m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            if (m_current_depth != nullptr)
+            {
+                Use(*m_current_depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                const D3D12_CPU_DESCRIPTOR_HANDLE dsv = Dsv(uint32_t(m_current_depth->dsv));
+                m_list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+            }
+            else
+                m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
             m_list->RSSetViewports(1, &m_viewport);
             m_list->RSSetScissorRects(1, &m_scissor);
             m_list->SetPipelineState(m_current_pipeline->state.Get());
@@ -771,6 +816,7 @@ float4 main(V i) : SV_Target
             m_list->SetGraphicsRootDescriptorTable(kRootTexturesCube, srv);
             m_list->SetGraphicsRootDescriptorTable(kRootSamplers, m_sampler_heap->GetGPUDescriptorHandleForHeapStart());
             m_current_rt = nullptr;
+            m_current_depth = nullptr;
             m_current_pipeline = nullptr;
             return true;
         }
@@ -827,6 +873,11 @@ float4 main(V i) : SV_Target
             hd.NumDescriptors = kRenderTargetViewCount;
             if (!Check(m_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_rtv_heap)), "CreateDescriptorHeap (RTV)"))
                 return false;
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+            hd.NumDescriptors = kDepthStencilViewCount;
+            if (!Check(m_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_dsv_heap)), "CreateDescriptorHeap (DSV)"))
+                return false;
+            m_dsv_size = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
             hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             hd.NumDescriptors = kShaderViewCount;
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
@@ -957,7 +1008,8 @@ float4 main(V i) : SV_Target
         ComPtr<ID3D12CommandQueue> m_queue;
         ComPtr<IDXGISwapChain3> m_swap_chain;
         std::array<ComPtr<ID3D12Resource>, kBackBufferCount> m_back_buffers;
-        ComPtr<ID3D12DescriptorHeap> m_rtv_heap, m_srv_heap, m_sampler_heap;
+        ComPtr<ID3D12DescriptorHeap> m_rtv_heap, m_dsv_heap, m_srv_heap, m_sampler_heap;
+        uint32_t m_dsv_size = 0, m_dsv_next = 0;
         uint32_t m_rtv_size = 0, m_srv_size = 0, m_sampler_size = 0;
         uint32_t m_rtv_next = 0, m_srv_next = 0;
         std::vector<std::pair<Rhi::SamplerDesc, uint32_t>> m_samplers;
@@ -974,6 +1026,7 @@ float4 main(V i) : SV_Target
         bool m_open = false;
         bool m_ring_full_logged = false;
         D3D12Texture* m_current_rt = nullptr;
+        D3D12Texture* m_current_depth = nullptr;
         D3D12Pipeline* m_current_pipeline = nullptr;
         std::vector<D3D12Texture*> m_pending_srv;
         D3D12_VIEWPORT m_viewport{};

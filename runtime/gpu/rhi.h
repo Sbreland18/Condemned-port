@@ -41,6 +41,7 @@ namespace Rhi
         BC1_UNORM, // block-compressed: 4x4 texel blocks, sizes in texels a multiple of 4
         BC2_UNORM,
         BC3_UNORM,
+        D32_FLOAT_S8, // depth-stencil (32-bit float depth, 8-bit stencil)
     };
     uint32_t FormatBytes(Format format); // bytes per texel / element, per 4x4 block for BCn (rhi.cpp)
     bool IsBlockCompressed(Format format);
@@ -58,6 +59,7 @@ namespace Rhi
         uint32_t width = 1, height = 1;
         Format format = Format::R8G8B8A8_UNORM;
         bool render_target = false;
+        bool depth_stencil = false; // format D32_FLOAT_S8
         const char* name = "";
     };
 
@@ -87,6 +89,12 @@ namespace Rhi
         DestAlpha, InvDestAlpha, Constant, InvConstant, SrcAlphaSaturate,
     };
     enum class BlendOp : uint8_t { Add, Subtract, RevSubtract, Min, Max };
+    enum class CompareFunc : uint8_t { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
+
+    struct Rect
+    {
+        int32_t left = 0, top = 0, right = 0, bottom = 0;
+    };
 
     struct VertexElement
     {
@@ -111,6 +119,9 @@ namespace Rhi
         BlendOp op = BlendOp::Add, op_alpha = BlendOp::Add;
         uint8_t write_mask = 0xF; // RGBA
         Format color_format = Format::R8G8B8A8_UNORM;
+        Format depth_format = Format::Unknown; // Unknown: no depth-stencil target
+        bool depth_test = false, depth_write = false;
+        CompareFunc depth_func = CompareFunc::Always;
     };
 
     class Pipeline
@@ -154,12 +165,14 @@ namespace Rhi
         virtual std::unique_ptr<Pipeline> CreatePipeline(const PipelineDesc& desc) = 0;
 
         // Render target operations.
-        virtual void ClearTexture(Texture& target, const float rgba[4]) = 0;
+        // Clears the whole texture, or rect of it.
+        virtual void ClearTexture(Texture& target, const float rgba[4], const Rect* rect = nullptr) = 0;
+        virtual void ClearDepth(Texture& depth, float value, uint8_t stencil, const Rect* rect = nullptr) = 0;
         virtual void CopyTexture(Texture& dst, uint32_t dst_x, uint32_t dst_y, Texture& src, uint32_t src_x,
                                  uint32_t src_y, uint32_t width, uint32_t height) = 0;
 
         // Draw state and draws. Data passed by pointer is copied into the frame's upload memory.
-        virtual void SetRenderTarget(Texture& target) = 0;
+        virtual void SetRenderTarget(Texture& target, Texture* depth = nullptr) = 0;
         virtual void SetViewport(float x, float y, float width, float height) = 0;
         virtual void SetScissor(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0;
         virtual void SetPipeline(Pipeline& pipeline) = 0;

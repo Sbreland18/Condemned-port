@@ -79,6 +79,7 @@ private:
     void RenderDraw(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs,
                     const CompiledShader& ps);
     void Resolve(const CompiledShader& vs);
+    void ClearAfterResolve(uint32_t copy_control, const Rhi::Rect& rect);
     bool ReadVertexBuffer(uint32_t fetch_constant, std::vector<uint8_t>& out);
     uint32_t BindTexture(uint32_t fetch_constant, uint32_t& sampler); // bindless index of the texture
     void LogOnce(const char* format, ...);
@@ -119,6 +120,8 @@ private:
     uint32_t m_summaries = 0;
 
     std::unique_ptr<Rhi::Texture> m_rt;                                   // logical eDRAM colour target
+    std::unique_ptr<Rhi::Texture> m_depth;                                // logical eDRAM depth-stencil target
+    bool EnsureTargets();
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, GuestTexture> m_guest_textures; // by base + fetch constant
     std::map<uint32_t, ResolvedTexture> m_resolved;                       // by physical base
     std::map<std::string, std::unique_ptr<Rhi::Pipeline>> m_pipelines;    // by pipeline description

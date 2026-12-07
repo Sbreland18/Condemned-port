@@ -29,7 +29,8 @@ uint32_t Rhi::FormatBytes(Format format)
     case Format::R32G32_FLOAT: return 8;
     case Format::R32G32B32_FLOAT: return 12;
     case Format::R32G32B32A32_FLOAT: return 16;
-    case Format::BC1_UNORM: return 8;
+    case Format::BC1_UNORM:
+    case Format::D32_FLOAT_S8: return 8;
     case Format::BC2_UNORM:
     case Format::BC3_UNORM: return 16;
     case Format::Unknown: break;
