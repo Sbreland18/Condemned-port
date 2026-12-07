@@ -1,0 +1,46 @@
+# XenonRecomp config for Condemned (534507D2). Paths are relative to this file.
+# Shape follows XenonRecomp's README and UnleashedRecomp's SWA.toml.
+
+[main]
+file_path = "../source/default_unpacked.xex"   # local only, git-ignored
+# No title update for this game, so no patch_file_path / patched_file_path.
+out_directory_path = "../recomp/generated"     # local only, git-ignored
+switch_table_file_path = "switch_tables.toml"  # XenonAnalyse output, 553 tables
+
+# Optimizations stay OFF until a recompilation runs correctly (README advice).
+# skip_lr = true
+# skip_msr = true
+# ctr_as_local = true
+# xer_as_local = true
+# reserved_as_local = true
+# cr_as_local = true
+# non_argument_as_local = true
+# non_volatile_as_local = true
+
+# Register save/restore helpers. Each was found with tools/find_helpers.py:
+# a byte-pattern search in executable sections, then a check that the
+# complete expected instruction sequence is present (all 18 GPR/FPR or
+# 18/64 VMX save or restore ops, plus the closing blr / mtlr). Exactly one
+# full match each.
+savegprlr_14_address = 0x825CCE50   # std r14,-0x98(r1) ... std r31,-0x10(r1); stw r12,-8(r1); blr
+restgprlr_14_address = 0x825CCEA0   # ld r14,-0x98(r1) ... ld r31; lwz r12,-8(r1); mtlr r12; blr
+savefpr_14_address   = 0x825CEA90   # stfd f14,-0x90(r12) ... stfd f31,-8(r12); blr
+restfpr_14_address   = 0x825CEADC   # lfd  f14,-0x90(r12) ... lfd  f31,-8(r12); blr
+savevmx_14_address   = 0x82B0D260   # li r11,-0x120; stvx v14,r11,r12 ... v31; blr
+restvmx_14_address   = 0x82B0D4F8   # li r11,-0x120; lvx  v14,r11,r12 ... v31; blr
+savevmx_64_address   = 0x82B0D2F4   # li r11,-0x400; stvx128 v64,r11,r12 ... v127; blr
+restvmx_64_address   = 0x82B0D58C   # li r11,-0x400; lvx128  v64,r11,r12 ... v127; blr
+
+# longjmp: the .pdata function at 0x82B0D790. It contains one of the three
+# calls to the RtlUnwind import thunk (xboxkrnl ordinal 0x147, thunk at
+# 0x82170470). It reloads f14-f31 (jmp_buf+0x00..0x88), r13-r31 (+0x98..0x128),
+# CR (+0x130), LR (+0x134) and r1 (+0x90), then returns val (1 if val == 0).
+longjmp_address = 0x82B0D790
+# setjmp: 0x82B0D9E0, which follows longjmp in the same CRT block. It opens with an
+# optional indirect hook (lwz r0,0xCDC(0x83220000); bnectr), then mflr r0 / mfcr r4,
+# stores exactly the jmp_buf layout that longjmp reloads, and returns 0
+# (li r3,0; blr). Found by searching for stfd f14,0(r3); stfd f15,8(r3).
+setjmp_address = 0x82B0D9E0
+
+# functions = [ ]      # add manual boundaries here if analysis misses any
+# [[midasm_hook]]      # game patches go here later
