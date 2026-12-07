@@ -33,6 +33,7 @@
 
 #include <ppc_context.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -92,6 +93,10 @@ namespace
         uint32_t callback = 0, callback_user = 0;
         std::map<uint32_t, uint64_t> skipped; // opcode -> count (logged once per opcode)
         uint64_t indirect_buffers = 0;
+        // Last packets seen, logged when a WAIT_REG_MEM stalls for long (diagnosis aid).
+        struct Recent { uint32_t header, d0, d1, d2; };
+        std::array<Recent, 48> recent{};
+        uint32_t recent_next = 0;
 
         void CallInterrupt(uint32_t source)
         {
@@ -195,6 +200,14 @@ namespace
                     warned = true;
                     LOG_GPU(WARN, "null GPU: WAIT_REG_MEM %08X on %s 0x%08X (ref %08X mask %08X, now %08X) still waiting after 5 s",
                             wait_info, (wait_info & 0x10) != 0 ? "memory" : "register", address, reference, mask, value);
+                    LOG_GPU(WARN, "  SCRATCH_UMSK %08X SCRATCH_ADDR %08X scratch0 %08X scratch4 %08X",
+                            GuestMemory::Read32(kRegisterBase + kRegScratchUmsk * 4), GuestMemory::Read32(kRegisterBase + kRegScratchAddr * 4),
+                            GuestMemory::Read32(kRegisterBase + kRegScratch0 * 4), GuestMemory::Read32(kRegisterBase + (kRegScratch0 + 4) * 4));
+                    for (uint32_t k = 0; k < recent.size(); k++)
+                    {
+                        const Recent& r = recent[(recent_next + k) % recent.size()];
+                        LOG_GPU(WARN, "  earlier packet: %08X %08X %08X %08X", r.header, r.d0, r.d1, r.d2);
+                    }
                 }
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             }
@@ -213,6 +226,7 @@ namespace
         uint32_t ExecutePacket(Reader rd, uint32_t at, int depth)
         {
             const uint32_t h = rd(at);
+            recent[recent_next++ % recent.size()] = {h, rd(at + 1), rd(at + 2), rd(at + 3)};
             switch (h >> 30)
             {
             case 0:

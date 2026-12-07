@@ -3,7 +3,8 @@
 // first guest thread (kernel_objects.cpp). No window, GPU, audio or input.
 //
 // Usage: CondemnedHeadless [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds] [--trace]
-//                         [--game-dir source/extracted] [--save-dir dir] [--watch hexaddr] [--dump hexaddr]...
+//                         [--game-dir source/extracted] [--save-dir dir] [--watch hexaddr] [--dump [*]hexaddr[+off][:count]]...
+//                         [--trace-call hexaddr]...
 
 #include "guest_memory.h"
 #include "imports.h"
@@ -13,6 +14,7 @@
 
 #include <ppc_recomp_shared.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -45,6 +47,30 @@ namespace
         LOG_KERNEL(ERROR, "Indirect call to unmapped guest address ctr=%08X (lr=%08X)", ctx.ctr.u32, uint32_t(ctx.lr));
         LogContext("Aborting: unmapped indirect call");
         ExitProcess(3);
+    }
+
+    // --trace-call ADDR: debugging aid. Replaces the indirect-call table entry of a guest
+    // function with a logging wrapper, so calls through function pointers / vtables (bctrl,
+    // ctr = target) are logged with thread, caller and arguments. Direct `bl` calls are
+    // compiled as direct C++ calls and are not seen.
+    std::vector<std::pair<uint32_t, PPCFunc*>> g_traced;
+    std::atomic<uint32_t> g_traced_calls{0};
+    void TracedCall(PPCContext& ctx, uint8_t* base)
+    {
+        const uint32_t target = ctx.ctr.u32;
+        PPCFunc* original = nullptr;
+        for (const auto& [addr, fn] : g_traced)
+            if (addr == target)
+                original = fn;
+        if (g_traced_calls.fetch_add(1) < 2000)
+            LOG_KERNEL(INFO, "CALL 0x%08X thread %u lr=%08X r3=%08X r4=%08X r5=%08X r6=%08X", target, Kernel::CurrentThreadId(),
+                       uint32_t(ctx.lr), ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+        if (original == nullptr)
+        {
+            LOG_KERNEL(ERROR, "--trace-call wrapper reached with ctr=%08X, which is not traced", target);
+            ExitProcess(3);
+        }
+        original(ctx, base);
     }
 
     LONG CALLBACK CrashHandler(EXCEPTION_POINTERS* info)
@@ -90,7 +116,9 @@ int main(int argc, char** argv)
     DWORD timeout_ms = 30000;
     std::string game_dir = "source/extracted";
     uint32_t watch = 0;
-    std::vector<uint32_t> dumps; // --dump ADDR: guest u32s logged when the watchdog fires
+    // --dump ADDR[:COUNT]: guest u32s logged when the watchdog fires. ADDR may be *ADDR+OFF
+    // to follow a pointer first (e.g. *4010F278+0 dumps the object that word points to).
+    std::vector<std::string> dumps;
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc)
@@ -102,7 +130,9 @@ int main(int argc, char** argv)
         else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc)
             watch = uint32_t(strtoul(argv[++i], nullptr, 16));
         else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc)
-            dumps.push_back(uint32_t(strtoul(argv[++i], nullptr, 16)));
+            dumps.push_back(argv[++i]);
+        else if (strcmp(argv[i], "--trace-call") == 0 && i + 1 < argc)
+            g_traced.emplace_back(uint32_t(strtoul(argv[++i], nullptr, 16)), nullptr);
         else if (strcmp(argv[i], "--trace") == 0)
             LogSetMinSeverity(LogSeverity::TRACE);
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc)
@@ -124,6 +154,12 @@ int main(int argc, char** argv)
         return 1;
     GuestMemory::InstallFunctionTable(PPCFuncMappings, UnmappedIndirectCall);
     Imports::InstallVariableImports();
+    for (auto& [addr, fn] : g_traced)
+    {
+        fn = PPC_LOOKUP_FUNC(GuestMemory::Base(), addr);
+        PPC_LOOKUP_FUNC(GuestMemory::Base(), addr) = TracedCall;
+        LOG_KERNEL(INFO, "Tracing indirect calls to 0x%08X", addr);
+    }
     if (watch != 0)
         Imports::SetWatch(watch);
 
@@ -131,8 +167,22 @@ int main(int argc, char** argv)
     {
         LogContext("Watchdog: guest main thread still running after timeout (hang or main loop?)");
         Kernel::LogAllThreads();
-        for (uint32_t a : dumps)
-            LOG_KERNEL(ERROR, "  dump [0x%08X] = %08X", a, GuestMemory::Read32(a));
+        for (const std::string& spec : dumps)
+        {
+            const char* s = spec.c_str();
+            const bool deref = *s == '*';
+            char* end = nullptr;
+            uint32_t a = uint32_t(strtoul(deref ? s + 1 : s, &end, 16));
+            if (deref)
+            {
+                a = GuestMemory::Read32(a);
+                if (*end == '+')
+                    a += uint32_t(strtoul(end + 1, &end, 16));
+            }
+            const uint32_t count = *end == ':' ? uint32_t(strtoul(end + 1, nullptr, 10)) : 1;
+            for (uint32_t k = 0; k < count && k < 256; k++)
+                LOG_KERNEL(ERROR, "  dump [0x%08X] = %08X", a + 4 * k, GuestMemory::Read32(a + 4 * k));
+        }
         LOG_KERNEL(INFO, "Stopping after %lu s", timeout_ms / 1000);
         ExitProcess(4);
     }

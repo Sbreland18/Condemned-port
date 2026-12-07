@@ -6,6 +6,7 @@
 
 #include "imports.h"
 #include "guest_memory.h"
+#include "kernel_objects.h"
 #include "log.h"
 
 #include <ppc_context.h>
@@ -34,8 +35,8 @@ namespace
         const uint32_t v = GuestMemory::Read32(g_watch_addr);
         if (v != g_watch_value)
         {
-            LOG_KERNEL(WARN, "WATCH 0x%08X: %08X -> %08X (seen at %s, lr=%08X; previous import: %s lr=%08X)",
-                       g_watch_addr, g_watch_value, v, name, lr, g_last_import ? g_last_import : "(none)",
+            LOG_KERNEL(WARN, "WATCH 0x%08X: %08X -> %08X (seen on thread %u at %s, lr=%08X; previous import: %s lr=%08X)",
+                       g_watch_addr, g_watch_value, v, Kernel::CurrentThreadId(), name, lr, g_last_import ? g_last_import : "(none)",
                        g_last_import_lr);
             g_watch_value = v;
         }
