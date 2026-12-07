@@ -1,12 +1,13 @@
 // Phase 1 headless runner: load default_unpacked.xex into guest memory, install the
-// recompiled function table and import stubs, then run the entry point (_xstart) on a
-// host thread with a large stack. No window, GPU, audio or input.
+// recompiled function table and import stubs, then run the entry point (_xstart) as the
+// first guest thread (kernel_objects.cpp). No window, GPU, audio or input.
 //
 // Usage: CondemnedHeadless [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds] [--trace]
-//                         [--game-dir source/extracted] [--watch hexaddr]
+//                         [--game-dir source/extracted] [--save-dir dir] [--watch hexaddr] [--dump hexaddr]...
 
 #include "guest_memory.h"
 #include "imports.h"
+#include "kernel_objects.h"
 #include "vfs.h"
 #include "log.h"
 
@@ -15,34 +16,28 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
 #include <windows.h>
 
+
 namespace
 {
-    constexpr uint32_t kGuestStackSize = 1 * 1024 * 1024;  // main guest thread stack
-    constexpr uint32_t kGuestR13BlockSize = 0x2000;        // placeholder for the r13 block (see Run)
-    constexpr SIZE_T kHostStackSize = 256ull * 1024 * 1024; // recompiled code recurses on the host stack
-
-    PPCContext* g_main_ctx = nullptr;
-
     void LogContext(const char* why)
     {
         uint32_t last_lr = 0;
         const char* last = Imports::LastImport(&last_lr);
         LOG_KERNEL(ERROR, "%s", why);
-        LOG_KERNEL(ERROR, "  last import on this thread: %s (lr=%08X); distinct imports hit: %u",
-                   last != nullptr ? last : "(none)", last_lr, Imports::UniqueImportsHit());
-        if (g_main_ctx != nullptr)
+        LOG_KERNEL(ERROR, "  thread %u; last import on this thread: %s (lr=%08X); distinct stubs hit: %u",
+                   Kernel::CurrentThreadId(), last != nullptr ? last : "(none)", last_lr, Imports::UniqueImportsHit());
+        if (const PPCContext* c = Kernel::CurrentContext(); c != nullptr)
         {
-            const PPCContext& c = *g_main_ctx;
-            LOG_KERNEL(ERROR, "  main ctx: lr=%08X ctr=%08X r1=%08X r3=%08X r4=%08X r5=%08X r13=%08X r31=%08X",
-                       uint32_t(c.lr), c.ctr.u32, c.r1.u32, c.r3.u32, c.r4.u32, c.r5.u32, c.r13.u32, c.r31.u32);
+            LOG_KERNEL(ERROR, "  ctx: lr=%08X ctr=%08X r1=%08X r3=%08X r4=%08X r5=%08X r13=%08X r31=%08X",
+                       uint32_t(c->lr), c->ctr.u32, c->r1.u32, c->r3.u32, c->r4.u32, c->r5.u32, c->r13.u32, c->r31.u32);
         }
     }
-
     // Indirect call/branch to an address with no recompiled function.
     void UnmappedIndirectCall(PPCContext& ctx, uint8_t* base)
     {
@@ -83,37 +78,8 @@ namespace
         LOG_KERNEL(ERROR, "  host rip = exe+0x%llX (symbolize with llvm-symbolizer --obj=CondemnedHeadless.exe)",
                    static_cast<unsigned long long>(rip - module));
         LogContext(what);
+        Kernel::LogAllThreads();
         ExitProcess(2);
-    }
-
-    DWORD WINAPI GuestMainThread(LPVOID param)
-    {
-        const uint32_t entry = *static_cast<uint32_t*>(param);
-        uint8_t* base = GuestMemory::Base();
-
-        auto* ctx = static_cast<PPCContext*>(_aligned_malloc(sizeof(PPCContext), alignof(PPCContext)));
-        memset(static_cast<void*>(ctx), 0, sizeof(PPCContext));
-        ctx->msr = 0x200A000; // memset cleared the default member initializer (ppc_context.h)
-        g_main_ctx = ctx;
-
-        const uint32_t stack = GuestMemory::Alloc(kGuestStackSize, 0x1000);
-        ctx->r1.u64 = stack + kGuestStackSize - 0x100;
-
-        // On the console r13 points at the processor control region, which code reads
-        // through fixed offsets (TLS, current thread). Its layout is not modelled yet;
-        // a zeroed block gives deterministic reads until boot logs show which fields matter.
-        const uint32_t r13_block = GuestMemory::Alloc(kGuestR13BlockSize, 0x1000);
-        ctx->r13.u64 = r13_block;
-        ctx->fpscr.loadFromHost();
-
-        LOG_KERNEL(INFO, "Guest main thread: stack 0x%08X-0x%08X r1=%08X, r13 placeholder block 0x%08X (zeroed)", stack,
-                   stack + kGuestStackSize, ctx->r1.u32, r13_block);
-
-        PPCFunc* fn = PPC_LOOKUP_FUNC(base, entry);
-        LOG_KERNEL(INFO, "Calling entry point 0x%08X", entry);
-        fn(*ctx, base);
-        LOG_KERNEL(INFO, "Entry point returned: r3=%08X", ctx->r3.u32);
-        return 0;
     }
 }
 
@@ -124,14 +90,19 @@ int main(int argc, char** argv)
     DWORD timeout_ms = 30000;
     std::string game_dir = "source/extracted";
     uint32_t watch = 0;
+    std::vector<uint32_t> dumps; // --dump ADDR: guest u32s logged when the watchdog fires
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--log") == 0 && i + 1 < argc)
             log_path = argv[++i];
         else if (strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc)
             game_dir = argv[++i];
+        else if (strcmp(argv[i], "--save-dir") == 0 && i + 1 < argc)
+            Vfs::SetSaveDirectory(argv[++i]);
         else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc)
             watch = uint32_t(strtoul(argv[++i], nullptr, 16));
+        else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc)
+            dumps.push_back(uint32_t(strtoul(argv[++i], nullptr, 16)));
         else if (strcmp(argv[i], "--trace") == 0)
             LogSetMinSeverity(LogSeverity::TRACE);
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc)
@@ -156,18 +127,15 @@ int main(int argc, char** argv)
     if (watch != 0)
         Imports::SetWatch(watch);
 
-    HANDLE thread = CreateThread(nullptr, kHostStackSize, GuestMainThread, &entry, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (thread == nullptr)
-    {
-        LOG_KERNEL(ERROR, "CreateThread failed (%lu)", GetLastError());
-        return 1;
-    }
-    if (WaitForSingleObject(thread, timeout_ms) == WAIT_TIMEOUT)
+    if (!Kernel::RunMainThread(entry, timeout_ms))
     {
         LogContext("Watchdog: guest main thread still running after timeout (hang or main loop?)");
+        Kernel::LogAllThreads();
+        for (uint32_t a : dumps)
+            LOG_KERNEL(ERROR, "  dump [0x%08X] = %08X", a, GuestMemory::Read32(a));
         LOG_KERNEL(INFO, "Stopping after %lu s", timeout_ms / 1000);
         ExitProcess(4);
     }
-    LOG_KERNEL(INFO, "Guest main thread exited; distinct imports hit: %u", Imports::UniqueImportsHit());
+    LOG_KERNEL(INFO, "Guest main thread exited; distinct stubs hit: %u", Imports::UniqueImportsHit());
     return 0;
 }

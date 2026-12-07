@@ -126,6 +126,33 @@ Next blockers, from this log:
 - Kernel objects: NtCreateEvent/Set/Clear/Wait and ExCreateThread. A worker thread is created at lr 826BD998 and never runs.
 - A writable save location for `D:\Save`.
 
+## Fourth boot: physical memory, threads, null GPU (boot16)
+
+Command: `.\build\runtime\CondemnedHeadless.exe source\default_unpacked.xex --log build\boot16.log --timeout 30 --dump 4030779C --dump E0008000`
+
+Added in this round:
+
+- **Physical memory:** MmAllocatePhysicalMemoryEx / MmAllocatePhysicalMemory / MmFreePhysicalMemory / MmQueryAllocationSize / MmGetPhysicalAddress over one 512 MB physical allocator (alignment and address range honoured). The 0xA0000000 and 0xC0000000 views are two mappings of one section, so they alias like the console's; 0xE0000000 is one page off physical (the title's own formula at 0x826CD2A4) and cannot be aliased at 64 KB host granularity, so it stays separate.
+- **Kernel objects:** events (NtCreateEvent/Set/Clear, KeSetEvent/KeResetEvent, guest-initialised KEVENTs adopted on first use), waits with timeouts, ExCreateThread on real host threads (suspended start, affinity, resume/suspend/terminate), spin locks, Ob* lookups. NtReadFile signals its event. PCR + 268 holds the hardware-thread number (the GPU interrupt handler acknowledges with it).
+- **Save data:** `D:\Save` maps to `%LOCALAPPDATA%\CondemnedPort\save` (`--save-dir` overrides); NtCreateFile creates files and directories there and NtWriteFile works; the disc stays read-only.
+- **KeTimeStampBundle:** a host thread updates it every millisecond. The title's millisecond clock (sub_826BBCA0) reads +16, and the frame limiter (sub_8217B530) spun forever on the zeroed placeholder.
+- **Vd\* and a null GPU:** VdInitializeEngines, VdSetGraphicsInterruptCallback, VdInitializeRingBuffer, VdEnableRingBufferRPtrWriteBack, VdIsHSIOTrainingSucceeded (returns 1: with 0 the title sets a D3D flag that silently drops every later indirect buffer), VdSwap (fills its 63 reserved dwords with a PM4 NOP). The null GPU walks the ring and indirect buffers and executes only what the CPU can observe: register writes (with scratch-register write-back to the interrupt mailbox), EVENT_WRITE_SHD fences, MEM_WRITE, INTERRUPT (callback per CPU in the mask), and WAIT_REG_MEM as a real stall. A separate thread delivers the 60 Hz vblank and a scanline counter (the swap callback divides by the viewport height register).
+
+Result: no crash; the watchdog stops the run at 30 s.
+
+1. Boot as before through the archives and config files; `D:\Save` is created in the host save folder.
+2. Graphics init completes. Ring and indirect buffers execute; fences retire (about 2 per vblank).
+3. **The main loop runs:** the frame limiter returns, VdSwap is called, `XamInputGetState` is polled for 4 pads, `XNotifyGetNext` and `XamInputGetKeystrokeEx` are called every frame.
+4. The intro movie starts: `game:\StartupAssets\segalogo.wmv` is opened and read, and the WMV player creates 4 suspended threads (routines 0x827523D0/0x82752400/0x82752430/0x82752460), resumes 3 of them, and decodes the first frames.
+5. **Stall:** after about 4 frames the main thread waits in the player (sub_827534A0, lr 0x827539B8) for event 0x40F2A2D4 while its frame allocator reports 0x8000000A (pending). The three decoder threads wait on their own events. The D3D fence counter is 0x11 and the GPU has retired 0xF: the two newest fences sit in a command buffer that nothing kicks while the main thread is blocked.
+
+Next blockers, from this log:
+
+- The intro-movie stall above. Candidates to check against the disassembly: what releases player frame buffers (vtable slot 0x7C, sub_82752848), the D3D auto-present path in thread entry 0x826DFD88 (only waits with its 30 ms timeout in some states), and whether the 4th (audio) player thread should be resumed (it is resumed only when player field +240 is set).
+- Remaining logged stubs hit every frame: VdGetSystemCommandBuffer, VdRetrainEDRAM, XNotifyGetNext, XamInputGetKeystrokeEx, XamInputGetState, MmQueryAddressProtect.
+- KeSetBasePriorityThread is called with a handle (0xF9000024 from ExCreateThread at lr 826E0310), not a KTHREAD pointer. To check: what the title expects ExCreateThread to return there.
+- PCR + 256 is read by the GPU hang check (sub_826DEB98) as a pointer; it is still zero, so the check never fires.
+
 ## Next steps
 
 These were the next steps after the first boot, in order. Steps 1–3 are done (see above):
