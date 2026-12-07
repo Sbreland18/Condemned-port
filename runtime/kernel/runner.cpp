@@ -6,6 +6,7 @@
 // Options: [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds] [--trace]
 //          [--game-dir source/extracted] [--save-dir dir] [--watch hexaddr] [--dump [*]hexaddr[+off][:count]]...
 //          [--trace-call hexaddr]... [--exit-after-swaps N] [--exit-on-open text]
+//          [--press BUTTON[+BUTTON]@seconds[:hold]]... (debug input script, kernel_input.cpp)
 //
 // Exit codes: 0 = guest main thread exited or a requested milestone (--exit-after-swaps,
 // --exit-on-open) was reached; 1 = load failure; 2 = crash; 3 = unmapped indirect call;
@@ -148,6 +149,11 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
             Kernel::SetExitAfterSwaps(strtoull(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--exit-on-open") == 0 && i + 1 < argc)
             Kernel::SetExitOnOpen(argv[++i]);
+        else if (strcmp(argv[i], "--press") == 0 && i + 1 < argc)
+        {
+            if (!Kernel::AddInputScriptPress(argv[++i]))
+                return 1;
+        }
         else if (strcmp(argv[i], "--trace") == 0)
             LogSetMinSeverity(LogSeverity::TRACE);
         else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc)

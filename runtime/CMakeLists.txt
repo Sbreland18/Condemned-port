@@ -11,6 +11,7 @@ add_library(CondemnedKernel STATIC
     kernel/guest_memory.cpp
     kernel/imports.cpp
     kernel/kernel_core.cpp
+    kernel/kernel_input.cpp
     kernel/kernel_io.cpp
     kernel/kernel_objects.cpp
     kernel/kernel_video.cpp

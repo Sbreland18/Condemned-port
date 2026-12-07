@@ -64,4 +64,7 @@ namespace Kernel
     void SetExitOnOpen(const std::string& substring); // case-insensitive; empty = off
     void NoteSwap(uint64_t swap_count);               // called by VdSwap
     void NoteFileOpened(const std::string& guest_path);
+
+    // Debug input script (runner flag --press, kernel_input.cpp): "BUTTON[+BUTTON]@s[:hold_s]".
+    bool AddInputScriptPress(const char* spec);
 }
