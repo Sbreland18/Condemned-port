@@ -118,27 +118,55 @@ applied in a vertex shader epilogue (XENOS_VS_EPILOGUE) from the shared constant
 
 ### Not implemented yet (each is logged once when the title hits it)
 
-- depth/stencil, eDRAM modes other than colour and copy, and render target formats other than
-  8_8_8_8;
-- MSAA;
-- clear-on-resolve, because the RB_COLOR_CLEAR layout is unverified (the title's own clear
-  draws cover the front end);
-- blend constants;
-- alpha test functions other than >, >= and always;
-- vertex formats other than 32-bit float and 8_8_8_8;
-- texture formats other than k_8, k_8_8, k_8_8_8_8 and DXT1/3/5;
-- non-2D textures, mips and signed texture components;
-- fetch constants 16-31;
-- immediate indices.
+- stencil (the level's clear draws request it), eDRAM render target formats other than
+  8_8_8_8, MSAA (the level's surfaces are 2x);
+- resolves from depth (copy source 4: the shadow map and the level's depth copies);
+- render targets narrower than 1280 (pitch 160/320/800) are drawn into the 1280x720 logical
+  target, at its top-left;
+- blend constants, alpha test functions other than >, >= and always;
+- texture formats other than k_8, k_8_8, k_8_8_8_8 and DXT1/3/5; 3D and cube textures
+  (dimension 2/3), mips, signed texture components;
+- fetch constants 16-31, immediate indices.
 
-Every draw re-reads its whole vertex buffer, and every texture is re-uploaded once per frame
-in which it is used. This is fine for the front end; a cache with write tracking comes with
-the first level.
+## Milestone 3: the first level (in progress)
+
+Getting there (debug only, before Phase 3 input): `--press START@6 --press A@11` opens the
+main menu and starts New Game (kernel_input.cpp logs every scripted press as INPUT SCRIPT);
+the level is drawn from about 55 s.
+
+Done:
+- depth buffer (D32_FLOAT_S8 for the guest's D24S8/D24FS8), depth-only draws (edram mode 5),
+  clear-on-resolve (RB_COLOR_CLEAR / RB_DEPTH_CLEAR layouts verified against Xenia);
+- guest vertex/index buffer cache: chunks hashed with XXH3 and re-uploaded when they change;
+  vertex formats the input layout cannot read are converted to float4 streams. The level runs
+  at about 20 fps (was 2);
+- resolves clipped to the current tile's eDRAM surface;
+- alpha-channel blend factors (*_COLOR -> *_ALPHA, as Xenia does).
+
+Level frame (traced with `--trace-draws 1@1900`, about 2000 draws, 10 resolves): a 128x128
+shadow map resolved from depth; a 320x240 pass; the scene twice (predicated tiling, surface
+pitch 800, 2x MSAA, window offset 0 / -640) with depth copies and a colour resolve per tile to
+0x00A40000; three 320x180 bloom passes (0x01CD1000 / 0x01D0D000); a full-screen post pass
+(VS 098CE098D0C98C0A, PS D10BA3B8257FF001) resolved to 0x00310000; the HUD/subtitles; the
+final resolve to 0x00DD8000.
+
+Open:
+- The post pass output is a flat colour: its vertex shader builds UVs from c254/c255, and c255
+  reads (0.451, 0, 0, 1) at that draw. At that draw SQ_VS_CONST is 0x000FF100 and
+  SQ_PS_CONST 0 (the title otherwise writes 0x000FF000 / 0x000FF100), i.e. the title moves the
+  vertex shader's constant window to 256. Honouring the base registers changes the post pass
+  but did not give a correct image yet; to be settled against Xenia / the Xenos constant
+  window semantics before it goes in.
+- The scene's surfaces look smeared; likely the missing cube/3D textures and depth resolves.
+
+Debugging aids: `--trace-draws N@FIRST` (draw state and resolve rectangles of N frames from
+frame FIRST), `--show-resolve ADDR` (present one resolve target, e.g. 00A40000 for the scene),
+`--shader-dump DIR`.
 
 ## Next
 
-1. Depth buffer and the first level's render passes. They will show which of the gaps above
-   matter first.
-2. A PSO and shader cache on disk built ahead of time (CLAUDE.md §5.3): today pipelines are
+1. The post pass constants above, then stencil, depth resolves and cube/3D textures.
+2. Texture cache (textures are re-uploaded once per frame in which they are used).
+3. A PSO and shader cache on disk built ahead of time (CLAUDE.md §5.3): today pipelines are
    created at first use.
-3. Input (Phase 3) to get past "Press START".
+4. A title-screen render test in ctest (non-uniform frame hash).
