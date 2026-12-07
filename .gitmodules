@@ -5,3 +5,6 @@
 [submodule "runtime/thirdparty/SDL"]
 	path = runtime/thirdparty/SDL
 	url = https://github.com/libsdl-org/SDL.git
+[submodule "tools/XenosRecomp"]
+	path = tools/XenosRecomp
+	url = https://github.com/hedge-dev/XenosRecomp.git

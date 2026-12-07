@@ -1,6 +1,12 @@
 # tools
 
 - `XenonRecomp/`: git submodule (hedge-dev/XenonRecomp): XenonAnalyse + XenonRecomp.
+- `XenosRecomp/`: git submodule (hedge-dev/XenosRecomp): Xenos shader microcode → HLSL → DXIL.
+  Built on its own (it ships Microsoft-signed DXC 1.8.2407 binaries in `thirdparty/dxc-bin`):
+  `cmake -S tools/XenosRecomp -B build/xenosrecomp -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Release`
+  then `cmake --build build/xenosrecomp`. Condemned's shader containers use an older
+  header (flags 0x102A0E0x) than the one XenosRecomp scans for (0x102A11xx); see
+  docs/phase2-render.md.
 - `config.toml`: XenonRecomp config for default_unpacked.xex.
 - `switch_tables.toml`: jump tables found by XenonAnalyse (addresses only).
 - `god2iso.py`, `gdf_extract.py`, `xex_info.py`: Phase 0 extraction helpers.
