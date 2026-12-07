@@ -51,9 +51,20 @@ The xex holds 15 containers with an older header (flags 0x102A0E00 / 0x102A0E01)
   likely its YUV shaders;
 - 0x820B8130 … 0x820B9540: 12 more, probably the D3D library's own shaders.
 
-The header layout differs from XenosRecomp's `ShaderContainer`: the table offsets are at
-other positions. The words at +0x1C/+0x20 are non-zero in some containers. XenosRecomp needs
-a reader for this header version before it can translate them.
+The header layout differs from XenosRecomp's `ShaderContainer`. The fork's `condemned` branch
+reads it (`tools/XenosRecomp/XenosRecomp/legacy_container.cpp`, which documents the layout)
+by rewriting each older container into the newer layout before recompiling. In short:
+
+- the header has no fieldC, and the definition table comes before the constant table;
+- literal constants sit inline in the definition table. Each register is encoded as
+  ALU index + 0x30. This was checked at run time: the movie pixel shader's literals are in
+  ALU constants 510-511;
+- the shader description is shorter. The interpolator info is at +0x10. For pixel shaders,
+  the output mask and interpolators follow at +0x1C. For vertex shaders, the entry counts
+  are at +0x18..+0x20 and the entries start at +0x28.
+
+All 15 containers convert and compile to DXIL and SPIR-V. The movie pixel shader
+(0x8204E2C8) comes out as the BT.709 YUV to RGB conversion, sampling Y, U and V planes.
 
 No containers appear as plain bytes in `Layer0/1.Arch00`. The game's own shaders are
 therefore stored in the archives in some other form, probably compressed. Extracting them
