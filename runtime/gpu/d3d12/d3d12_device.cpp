@@ -808,16 +808,16 @@ float4 main(V i) : SV_Target
             m_list->IASetIndexBuffer(&view);
         }
 
-        void Draw(uint32_t vertex_count) override
+        void Draw(uint32_t vertex_count, uint32_t first_vertex) override
         {
             if (PrepareDraw())
-                m_list->DrawInstanced(vertex_count, 1, 0, 0);
+                m_list->DrawInstanced(vertex_count, 1, first_vertex, 0);
         }
 
-        void DrawIndexed(uint32_t index_count) override
+        void DrawIndexed(uint32_t index_count, int32_t base_vertex) override
         {
             if (PrepareDraw())
-                m_list->DrawIndexedInstanced(index_count, 1, 0, 0, 0);
+                m_list->DrawIndexedInstanced(index_count, 1, 0, base_vertex, 0);
         }
 
     private:

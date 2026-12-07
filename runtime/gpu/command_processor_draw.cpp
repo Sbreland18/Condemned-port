@@ -32,6 +32,7 @@ namespace
     {
         constexpr uint32_t RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002;
         constexpr uint32_t PA_SC_WINDOW_OFFSET = 0x2080, PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082;
+        constexpr uint32_t VGT_MAX_VTX_INDX = 0x2100, VGT_MIN_VTX_INDX = 0x2101, VGT_INDX_OFFSET = 0x2102;
         constexpr uint32_t RB_COLOR_MASK = 0x2104;
         constexpr uint32_t RB_ALPHA_REF = 0x210E;
         constexpr uint32_t PA_CL_VPORT_XSCALE = 0x210F; // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
@@ -366,6 +367,22 @@ uint32_t CommandProcessor::VertexElementBytes(uint32_t format)
     }
 }
 
+// VGT_INDX_OFFSET (24 bits) is added to every vertex index, auto-generated or fetched, before
+// the vertex fetch; the result is then clamped to [VGT_MIN_VTX_INDX, VGT_MAX_VTX_INDX] (Xenia's
+// vertex_index_offset / vertex_index_min / vertex_index_max system constants). The title's
+// full-screen post-process triangle is auto-indexed with an offset of 0x18A1 into a shared
+// vertex pool. The clamp is not applied, so a draw that would need it is logged.
+uint32_t CommandProcessor::IndexOffset(uint32_t min_index, uint32_t max_index)
+{
+    using namespace Reg;
+    const uint32_t offset = R(VGT_INDX_OFFSET) & 0xFFFFFF;
+    const uint32_t lo = R(VGT_MIN_VTX_INDX) & 0xFFFFFF, hi = R(VGT_MAX_VTX_INDX) & 0xFFFFFF;
+    if (min_index + offset < lo || max_index + offset > hi)
+        LogOnce("Vertex indices %u-%u + offset %u fall outside VGT_MIN/MAX_VTX_INDX %u-%u (clamp not emulated)", min_index,
+                max_index, offset, lo, hi);
+    return offset;
+}
+
 // Geometry drawn from cached GPU buffers: point/line/triangle lists and strips.
 bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator,
                                    const CompiledShader& vs, Geometry& g)
@@ -429,6 +446,8 @@ bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32
         LogOnce("Draw packet %02X with index source %u is not supported yet", opcode, source);
         return false;
     }
+    g.base_vertex = IndexOffset(min_index, max_index);
+    min_index += g.base_vertex, max_index += g.base_vertex;
 
     // Vertex streams: one cached buffer per fetch constant for formats the input layout reads,
     // and one converted float4 stream per element for the others.
@@ -593,6 +612,14 @@ bool CommandProcessor::CpuGeometry(uint32_t opcode, const uint32_t* data, uint32
         LogOnce("Draw packet %02X with index source %u is not supported yet", opcode, source);
         return false;
     }
+    uint32_t index_offset = 0;
+    if (!indices.empty())
+    {
+        const auto [lo, hi] = std::minmax_element(indices.begin(), indices.end());
+        index_offset = IndexOffset(*lo, *hi);
+        for (uint32_t& i : indices)
+            i += index_offset;
+    }
 
     // Vertex streams: one per vertex fetch constant the shader reads.
     struct Stream
@@ -639,7 +666,7 @@ bool CommandProcessor::CpuGeometry(uint32_t opcode, const uint32_t* data, uint32
     }
 
     // Primitive type (xenos.h PrimitiveType) to a host topology.
-    bool indexed = source != 2;
+    bool indexed = source != 2 || index_offset != 0;
     switch (prim)
     {
     case 0x01: desc.topology = Rhi::Topology::PointList; break;
@@ -764,17 +791,29 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     using namespace Reg;
     const uint32_t prim = initiator & 0x3F, source = (initiator >> 6) & 3, index_count = initiator >> 16;
     if (index_count == 0)
+    {
+        if (Tracing())
+            LOG_GPU(INFO, "  draw %u not rendered (line %d)", m_draw_in_frame, __LINE__);
         return; // VERIFIED_NOOP: a draw of zero vertices draws nothing.
+    }
 
     // Geometry: fans, quads and rectangle lists are rebuilt on the CPU; everything else draws
     // straight from cached GPU copies of the guest's vertex and index buffers.
     Geometry g;
     const bool cpu_path = prim == 0x05 || prim == 0x08 || prim == 0x0D;
     if (!(cpu_path ? CpuGeometry(opcode, data, count, initiator, vs, g) : GpuGeometry(opcode, data, count, initiator, vs, g)))
+    {
+        if (Tracing())
+            LOG_GPU(INFO, "  draw %u not rendered (line %d)", m_draw_in_frame, __LINE__);
         return;
+    }
     Rhi::PipelineDesc& desc = g.desc;
     if (!EnsureTargets())
+    {
+        if (Tracing())
+            LOG_GPU(INFO, "  draw %u not rendered (line %d)", m_draw_in_frame, __LINE__);
         return;
+    }
     if (const uint32_t pitch = R(RB_SURFACE_INFO) & 0x3FFF; pitch != kRenderWidth)
         LogOnce("Render target pitch %u drawn into the %ux%u logical target", pitch, kRenderWidth, kRenderHeight);
     if (const uint32_t format = (R(RB_COLOR_INFO) >> 16) & 0xF; format > 1)
@@ -792,7 +831,11 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     // Pipeline state: cull, blend, colour mask.
     const uint32_t mode_cntl = R(PA_SU_SC_MODE_CNTL);
     if ((mode_cntl & 3) == 3)
+    {
+        if (Tracing())
+            LOG_GPU(INFO, "  draw %u not rendered (line %d)", m_draw_in_frame, __LINE__);
         return; // VERIFIED_NOOP: both faces culled draws nothing.
+    }
     if (prim != 0x08)
         desc.cull = (mode_cntl & 1) != 0 ? Rhi::CullMode::Front : (mode_cntl & 2) != 0 ? Rhi::CullMode::Back : Rhi::CullMode::None;
     desc.front_ccw = (mode_cntl & 4) == 0; // registers.h: face 0 = front is CCW
@@ -840,7 +883,11 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
                     static_cast<unsigned long long>(m_ps));
     }
     if (pipeline_it->second == nullptr)
+    {
+        if (Tracing())
+            LOG_GPU(INFO, "  draw %u not rendered (line %d)", m_draw_in_frame, __LINE__);
         return; // creation failure logged by the device
+    }
 
     // Shared constants: texture and sampler indices for s0-s15, then c16-c19
     // (xenos_shader_common.h).
@@ -855,6 +902,12 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
             continue;
         }
         shared[n] = BindTexture(n, shared[48 + n]);
+        if (Tracing())
+        {
+            const uint32_t base = R(Reg::FETCH_CONSTANTS + 6 * n + 1) & 0x1FFFF000;
+            LOG_GPU(INFO, "  tf%u: base %08X%s, texture %u, sampler %u", n, base, m_resolved.count(base) ? " (resolved)" : "", shared[n],
+                    shared[48 + n]);
+        }
     }
     // Alpha test (RB_COLORCONTROL alpha_func bits 0-2, enable bit 3; the translated shader
     // clips alpha < threshold).
@@ -865,7 +918,11 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         const uint32_t func = cc & 7;
         const float ref = RegFloat(RB_ALPHA_REF);
         if (func == 0)
+        {
+            if (Tracing())
+                LOG_GPU(INFO, "  draw %u not rendered (line %d)", m_draw_in_frame, __LINE__);
             return; // VERIFIED_NOOP: alpha test "never" rejects every pixel.
+        }
         if (func == 6 || func == 4)
         {
             spec |= 2; // SPEC_CONSTANT_ALPHA_TEST
@@ -905,7 +962,11 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     const int32_t left = int32_t(std::min(tl & 0x3FFF, kRenderWidth)), top = int32_t(std::min((tl >> 16) & 0x3FFF, kRenderHeight));
     const int32_t right = int32_t(std::min(br & 0x3FFF, kRenderWidth)), bottom = int32_t(std::min((br >> 16) & 0x3FFF, kRenderHeight));
     if (right <= left || bottom <= top)
+    {
+        if (Tracing())
+            LOG_GPU(INFO, "  draw %u not rendered (line %d)", m_draw_in_frame, __LINE__);
         return; // VERIFIED_NOOP: an empty scissor rectangle draws nothing.
+    }
 
     char name[96];
     snprintf(name, sizeof(name), "Draw %u: prim %u, %u vertices, VS %04llX PS %04llX", m_draw_in_frame, prim, g.count,
@@ -933,10 +994,30 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
             m_device->SetIndexBuffer(g.cpu_indices.data(), uint32_t(g.cpu_indices.size() * 4), true);
     }
     if (g.indexed)
-        m_device->DrawIndexed(g.count);
+        m_device->DrawIndexed(g.count, int32_t(g.base_vertex));
     else
-        m_device->Draw(g.count);
+        m_device->Draw(g.count, g.base_vertex);
     m_frame.rendered++;
+    if (m_show_draw != 0 && m_draw_in_frame == m_show_draw)
+    {
+        if (m_draw_snapshot == nullptr)
+        {
+            Rhi::TextureDesc td;
+            td.width = kRenderWidth;
+            td.height = kRenderHeight;
+            td.render_target = true;
+            td.name = "draw snapshot";
+            m_draw_snapshot = m_device->CreateTexture(td);
+        }
+        if (m_draw_snapshot != nullptr)
+        {
+            m_device->CopyTexture(*m_draw_snapshot, 0, 0, *m_rt, 0, 0, kRenderWidth, kRenderHeight);
+            m_front = m_draw_snapshot.get();
+        }
+    }
+    if (Tracing())
+        LOG_GPU(INFO, "  draw %u rendered: %u %s, scissor (%d,%d)-(%d,%d)", m_draw_in_frame, g.count, g.indexed ? "indices" : "vertices",
+                left, top, right, bottom);
 }
 
 uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
@@ -1062,23 +1143,6 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
 {
     using namespace Reg;
     const uint32_t copy_control = R(RB_COPY_CONTROL), dest_info = R(RB_COPY_DEST_INFO), dest_pitch = R(RB_COPY_DEST_PITCH);
-    if ((copy_control & 7) != 0)
-    {
-        LogOnce("Resolve from source %u (depth or another colour target) is not supported yet", copy_control & 7);
-        if (Tracing())
-            LOG_GPU(INFO, "  resolve from source %u skipped", copy_control & 7);
-        return;
-    }
-    if (const uint32_t command = (copy_control >> 20) & 3; command != 1)
-    {
-        LogOnce("Resolve copy command %u is not supported yet", command);
-        return;
-    }
-    if (const uint32_t format = (dest_info >> 7) & 0x3F; format != 6)
-    {
-        LogOnce("Resolve to format %u is not supported yet", format);
-        return;
-    }
     if (!EnsureTargets())
         return;
 
@@ -1089,14 +1153,15 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     }
     const auto& f = vs.translation.vertex_fetches[0];
     std::vector<uint8_t> vertices;
+    const uint32_t first = IndexOffset(0, 2); // the rectangle's three auto-indexed vertices
     if ((f.format != 37 && f.format != 38 && f.format != 57) || !ReadVertexBuffer(f.fetchConstant, vertices) ||
-        vertices.size() < size_t(f.stride) * 8 + f.offset * 4 + 8)
+        vertices.size() < (size_t(first) + 2) * f.stride * 4 + f.offset * 4 + 8)
     {
         LogOnce("Resolve rectangle (vertex format %u) could not be read", f.format);
         return;
     }
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-    for (uint32_t v = 0; v < 3; v++)
+    for (uint32_t v = first; v < first + 3; v++)
     {
         float p[2];
         memcpy(p, vertices.data() + size_t(v) * f.stride * 4 + f.offset * 4, 8);
@@ -1126,6 +1191,34 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     ly0 = std::clamp(ly0, 0, int32_t(kRenderHeight)), ly1 = std::clamp(ly1, 0, int32_t(kRenderHeight));
     if (lx1 <= lx0 || ly1 <= ly0)
         return; // VERIFIED_NOOP: an empty resolve rectangle copies nothing.
+    const Rhi::Rect rect{lx0, ly0, lx1, ly1};
+
+    // Copies not supported yet still clear: the clear is independent of the copy (Xenia's
+    // IssueCopy clears after any copy command, kNull included). Skipping it would leave e.g.
+    // the shadow map's depth in the shared logical depth target for the scene that follows.
+    bool supported = true;
+    if (const uint32_t source = copy_control & 7; source != 0)
+    {
+        LogOnce("Resolve from source %u (depth or another colour target) is not supported yet (cleared only)", source);
+        supported = false;
+    }
+    else if (const uint32_t command = (copy_control >> 20) & 3; command != 1)
+    {
+        LogOnce("Resolve copy command %u is not supported yet (cleared only)", command);
+        supported = false;
+    }
+    else if (const uint32_t format = (dest_info >> 7) & 0x3F; format != 6)
+    {
+        LogOnce("Resolve to format %u is not supported yet (cleared only)", format);
+        supported = false;
+    }
+    if (!supported)
+    {
+        if (Tracing())
+            LOG_GPU(INFO, "  resolve (%d,%d)-(%d,%d) not copied, copy control %08X", lx0, ly0, lx1, ly1, copy_control);
+        ClearAfterResolve(copy_control, rect);
+        return;
+    }
 
     const uint32_t pitch = dest_pitch & 0x3FFF, height = (dest_pitch >> 16) & 0x3FFF, pitch_aligned = (pitch + 31) & ~31u;
     if (pitch == 0 || height == 0)
@@ -1163,10 +1256,10 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     Rhi::ScopedMarker marker(*m_device, name);
     m_device->CopyTexture(*rt.texture, uint32_t(lx0), uint32_t(ly0), *m_rt, uint32_t(lx0), uint32_t(ly0), uint32_t(lx1 - lx0),
                           uint32_t(ly1 - ly0));
-    if (m_show_resolve == 0 || base == m_show_resolve)
+    if (m_show_draw == 0 && (m_show_resolve == 0 || base == m_show_resolve))
         m_front = rt.texture.get();
     m_frame.resolves++;
-    ClearAfterResolve(copy_control, Rhi::Rect{lx0, ly0, lx1, ly1});
+    ClearAfterResolve(copy_control, rect);
 }
 
 // RB_COPY_CONTROL color_clear_enable (bit 8) / depth_clear_enable (bit 9): after the copy the

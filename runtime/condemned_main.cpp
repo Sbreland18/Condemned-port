@@ -6,6 +6,7 @@
 //   --trace-draws N[@F] log every draw's GPU state for N frames, from frame F (default 0)
 //   --shader-dump DIR  write each translated shader's HLSL to DIR
 //   --show-resolve A   present the resolve target at guest address A (hex) instead of the frame
+//   --show-draw N      present the logical render target as it is after draw N of each frame
 // Closing the window ends the process with exit code 0.
 
 #include "command_processor.h"
@@ -32,7 +33,7 @@ int main(int argc, char** argv)
     bool gpu_validation = false;
     uint32_t trace_draw_frames = 0, trace_draw_first = 0;
     const char* shader_dump_dir = "";
-    uint32_t show_resolve = 0;
+    uint32_t show_resolve = 0, show_draw = 0;
     for (int i = 1; i < argc;)
     {
         int consumed = 0;
@@ -50,6 +51,8 @@ int main(int argc, char** argv)
             shader_dump_dir = argv[i + 1], consumed = 2;
         else if (strcmp(argv[i], "--show-resolve") == 0 && i + 1 < argc)
             show_resolve = uint32_t(strtoul(argv[i + 1], nullptr, 16)), consumed = 2;
+        else if (strcmp(argv[i], "--show-draw") == 0 && i + 1 < argc)
+            show_draw = uint32_t(strtoul(argv[i + 1], nullptr, 10)), consumed = 2;
         if (consumed == 0)
         {
             i++;
@@ -72,6 +75,7 @@ int main(int argc, char** argv)
     command_processor.SetDrawTrace(trace_draw_frames, trace_draw_first);
     command_processor.SetShaderDumpDir(shader_dump_dir);
     command_processor.SetShowResolve(show_resolve);
+    command_processor.SetShowDraw(show_draw);
     command_processor.IndexImageShaders();
     Video::SetCommandSink(&command_processor);
     Video::SetSwapHandler([&](const Video::SwapInfo& swap) {

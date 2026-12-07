@@ -193,8 +193,9 @@ namespace Rhi
         virtual void SetIndexBuffer(const void* data, uint32_t size, bool index32) = 0;
         virtual void SetVertexBuffer(uint32_t slot, Buffer& buffer, uint32_t offset, uint32_t size, uint32_t stride) = 0;
         virtual void SetIndexBuffer(Buffer& buffer, uint32_t offset, uint32_t size, bool index32) = 0;
-        virtual void Draw(uint32_t vertex_count) = 0;
-        virtual void DrawIndexed(uint32_t index_count) = 0;
+        // first_vertex / base_vertex are added to the generated or fetched index.
+        virtual void Draw(uint32_t vertex_count, uint32_t first_vertex = 0) = 0;
+        virtual void DrawIndexed(uint32_t index_count, int32_t base_vertex = 0) = 0;
     };
 
     // RAII debug marker: the RHI-level PIXScopedEvent.

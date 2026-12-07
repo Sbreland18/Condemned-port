@@ -36,6 +36,9 @@ public:
     void SetDrawTrace(uint32_t frames, uint32_t first = 0) { m_trace_frames = frames, m_trace_first = first; }
     // Debugging: present the resolve target at this guest address instead of the last one.
     void SetShowResolve(uint32_t address) { m_show_resolve = address & 0x1FFFFFFF; }
+    // Debugging: present the logical render target as it is after draw N of each frame (as
+    // numbered by the draw trace) instead of the frame; 0 = off.
+    void SetShowDraw(uint32_t draw) { m_show_draw = draw; }
     bool Tracing() const { return m_frames >= m_trace_first && m_frames - m_trace_first < m_trace_frames; }
     void SetShaderDumpDir(std::string dir) { m_shader_dump_dir = std::move(dir); }
 
@@ -107,6 +110,7 @@ private:
         Rhi::PipelineDesc desc; // elements and topology
         bool gpu = false, indexed = false;
         uint32_t count = 0;     // vertices or indices to draw
+        uint32_t base_vertex = 0; // gpu: VGT_INDX_OFFSET, added to every index by the draw
         // gpu: cached buffers
         struct Stream
         {
@@ -121,6 +125,7 @@ private:
         std::vector<uint32_t> cpu_strides;
         std::vector<uint32_t> cpu_indices;
     };
+    uint32_t IndexOffset(uint32_t min_index, uint32_t max_index);
     bool CpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs, Geometry& g);
     bool GpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs, Geometry& g);
     struct ChunkSource
@@ -160,6 +165,8 @@ private:
     Rhi::Device* m_device = nullptr;
     uint32_t m_trace_frames = 0, m_trace_first = 0;
     uint32_t m_show_resolve = 0;
+    uint32_t m_show_draw = 0;
+    std::unique_ptr<Rhi::Texture> m_draw_snapshot; // --show-draw copy of the logical target
     std::string m_shader_dump_dir;
     uint32_t m_draw_in_frame = 0;
     std::map<std::tuple<bool, uint64_t, uint32_t, uint32_t>, CompiledShader> m_compiled;

@@ -299,6 +299,8 @@ void CommandProcessor::TraceDraw(uint32_t opcode, const uint32_t* data, uint32_t
              r(RB_MODECONTROL), r(RB_SURFACE_INFO), r(RB_COLOR_INFO), r(RB_DEPTH_INFO), r(RB_COLOR_MASK), r(RB_BLENDCONTROL0),
              r(RB_DEPTHCONTROL), r(RB_COLORCONTROL), r(PA_SU_SC_MODE_CNTL));
     line += buf;
+    snprintf(buf, sizeof(buf), " | indx offset %X min %X max %X", r(0x2102), r(0x2101), r(0x2100));
+    line += buf;
     snprintf(buf, sizeof(buf), " | vte %08X vtx %08X vport %g %g %g %g %g %g win %08X %08X %08X", r(PA_CL_VTE_CNTL), r(PA_SU_VTX_CNTL),
              RegFloat(PA_CL_VPORT_XSCALE), RegFloat(PA_CL_VPORT_XSCALE + 1), RegFloat(PA_CL_VPORT_XSCALE + 2),
              RegFloat(PA_CL_VPORT_XSCALE + 3), RegFloat(PA_CL_VPORT_XSCALE + 4), RegFloat(PA_CL_VPORT_XSCALE + 5),

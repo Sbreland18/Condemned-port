@@ -120,7 +120,8 @@ applied in a vertex shader epilogue (XENOS_VS_EPILOGUE) from the shared constant
 
 - stencil (the level's clear draws request it), eDRAM render target formats other than
   8_8_8_8, MSAA (the level's surfaces are 2x);
-- resolves from depth (copy source 4: the shadow map and the level's depth copies);
+- resolves from depth (copy source 4: the shadow map and the level's depth copies): the copy is
+  skipped, the clear is applied;
 - render targets narrower than 1280 (pitch 160/320/800) are drawn into the 1280x720 logical
   target, at its top-left;
 - blend constants, alpha test functions other than >, >= and always;
@@ -151,21 +152,32 @@ pitch 800, 2x MSAA, window offset 0 / -640) with depth copies and a colour resol
 final resolve to 0x00DD8000.
 
 Open:
-- The post pass output is a flat colour: its vertex shader builds UVs from c254/c255, and c255
-  reads (0.451, 0, 0, 1) at that draw. At that draw SQ_VS_CONST is 0x000FF100 and
-  SQ_PS_CONST 0 (the title otherwise writes 0x000FF000 / 0x000FF100), i.e. the title moves the
-  vertex shader's constant window to 256. Honouring the base registers changes the post pass
-  but did not give a correct image yet; to be settled against Xenia / the Xenos constant
-  window semantics before it goes in.
-- The scene's surfaces look smeared; likely the missing cube/3D textures and depth resolves.
+- The scene draws but its lit surfaces are black: normal maps are DXN (texture format 49) and
+  the lighting reads 3D and cube textures (dimension 2/3), none of them supported yet, so every
+  lighting term samples black. The lighting passes also rely on stencil (shadow volumes, drawn
+  with RB_DEPTHCONTROL 1871C793 / E07C0793, then lights with stencil func EQUAL), not
+  implemented yet. The sky (VS 73AA465928D27FDD) samples a DXT1 texture and also comes out
+  black; to be checked once the above is in.
+- Depth resolves (copy source 4) still copy nothing; their clears are applied.
 
+Fixed in this milestone, both found with the debugging aids below:
+- VGT_INDX_OFFSET (0x2102) is added to every vertex index (Xenia's vertex_index_offset). The
+  post pass, the bloom passes, the sky and most of the level's meshes draw from shared vertex
+  pools at an offset; without it they fetched the pool's first vertices, which is what the
+  earlier "smeared surfaces" were (the sky drawn with wrong vertices across the screen).
+- tex_coord_denorm fetches (texel coordinates, the post and bloom passes) are divided by the
+  texture size (XenosRecomp fork). SQ_VS_CONST / SQ_PS_CONST are always 0x000FF000 /
+  0x000FF100 in this title, as Xenia assumes; the earlier note about a moved constant window
+  came from a logging bug.
 Debugging aids: `--trace-draws N@FIRST` (draw state and resolve rectangles of N frames from
 frame FIRST), `--show-resolve ADDR` (present one resolve target, e.g. 00A40000 for the scene),
-`--shader-dump DIR`.
+`--shader-dump DIR`, `--show-draw N` (present the logical render target as it is after draw N of
+each frame; with the trace's `tfN` lines and per-draw rendered/not rendered lines this finds the
+draw that breaks an image).
 
 ## Next
 
-1. The post pass constants above, then stencil, depth resolves and cube/3D textures.
+1. DXN, 3D and cube textures, stencil, then depth resolves.
 2. Texture cache (textures are re-uploaded once per frame in which they are used).
 3. A PSO and shader cache on disk built ahead of time (CLAUDE.md §5.3): today pipelines are
    created at first use.
