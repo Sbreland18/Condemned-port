@@ -40,6 +40,7 @@ if(CONDEMNED_RHI_D3D12)
     add_subdirectory(thirdparty/SDL EXCLUDE_FROM_ALL)
 
     add_library(CondemnedGpu STATIC
+        gpu/command_processor.cpp
         gpu/d3d12/d3d12_device.cpp
         gpu/presenter.cpp
     )

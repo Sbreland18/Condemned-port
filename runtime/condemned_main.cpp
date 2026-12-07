@@ -5,6 +5,7 @@
 //   --d3d12-debug   enable the D3D12 debug layer
 // Closing the window ends the process with exit code 0.
 
+#include "command_processor.h"
 #include "kernel_objects.h"
 #include "kernel_video.h"
 #include "log.h"
@@ -41,7 +42,13 @@ int main(int argc, char** argv)
     Presenter presenter;
     if (!presenter.Init(1280, 720, debug_layer))
         return 5;
-    Video::SetSwapHandler([&presenter](const Video::SwapInfo& swap) { presenter.OnSwap(swap); });
+    CommandProcessor command_processor;
+    command_processor.IndexImageShaders();
+    Video::SetCommandSink(&command_processor);
+    Video::SetSwapHandler([&](const Video::SwapInfo& swap) {
+        command_processor.EndFrame(swap.index);
+        presenter.OnSwap(swap);
+    });
 
     if (!Kernel::StartMainThread(entry))
         return 1;
