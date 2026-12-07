@@ -3,10 +3,11 @@
 // (kernel_video.cpp) keeps executing the packets with CPU-visible effects; this sink receives
 // the rest: constants, shader microcode loads and draws.
 //
-// Current stage (towards milestone 2): constants are written to the register file, loaded
-// shader microcode is identified (hash, and the shader container in the xex it came from),
-// each draw's shaders are translated (XenosRecomp) and compiled by the RHI device, and draws
-// are decoded and counted per frame. Nothing is rasterised yet.
+// Constants are written to the register file, loaded shader microcode is identified (hash,
+// and the shader container in the xex it came from), each draw's shaders are translated
+// (XenosRecomp) and compiled by the RHI device, and draws and resolves are executed through
+// the RHI (command_processor_draw.cpp) into one logical render target; the last resolved
+// texture is the frame to present.
 
 #include "kernel_video.h"
 #include "rhi.h"
@@ -14,7 +15,9 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -38,6 +41,9 @@ public:
     // End of a frame (the swap packet): logs a summary for the first frames and when the
     // frame's draw/shader mix changes, then resets the per-frame counters.
     void EndFrame(uint64_t swap_index);
+
+    // The texture the title last resolved its frame to (nullptr before the first resolve).
+    Rhi::Texture* FrontBuffer() const { return m_front; }
 
     struct Shader
     {
@@ -67,10 +73,32 @@ private:
     void LoadAluConstant(const uint32_t* data, uint32_t count);
     void Draw(uint32_t opcode, const uint32_t* data, uint32_t count);
 
+    // Draw execution (command_processor_draw.cpp).
+    void ExecuteDraw(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs,
+                     const CompiledShader& ps);
+    void RenderDraw(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs,
+                    const CompiledShader& ps);
+    void Resolve(const CompiledShader& vs);
+    bool ReadVertexBuffer(uint32_t fetch_constant, std::vector<uint8_t>& out);
+    uint32_t BindTexture(uint32_t fetch_constant, uint32_t& sampler); // bindless index of the texture
+    void LogOnce(const char* format, ...);
+
+    struct GuestTexture
+    {
+        std::unique_ptr<Rhi::Texture> texture;
+        uint64_t uploaded_frame = ~0ull;
+    };
+    struct ResolvedTexture
+    {
+        std::unique_ptr<Rhi::Texture> texture;
+        bool swap_rb = false; // RB_COPY_DEST_INFO swap: red and blue exchanged in memory
+    };
+
     struct FrameStats
     {
         uint32_t draws = 0;
         uint32_t indices = 0;
+        uint32_t rendered = 0, resolves = 0;
         std::map<uint32_t, uint32_t> prim_types;   // primitive type -> draws
         std::map<uint32_t, uint32_t> other_ops;    // opcode -> packets not yet interpreted
         std::map<std::pair<uint64_t, uint64_t>, uint32_t> shader_pairs; // (VS hash, PS hash) -> draws
@@ -89,4 +117,11 @@ private:
     FrameStats m_frame, m_last_logged;
     uint64_t m_frames = 0;
     uint32_t m_summaries = 0;
+
+    std::unique_ptr<Rhi::Texture> m_rt;                                   // logical eDRAM colour target
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, GuestTexture> m_guest_textures; // by base + fetch constant
+    std::map<uint32_t, ResolvedTexture> m_resolved;                       // by physical base
+    std::map<std::string, std::unique_ptr<Rhi::Pipeline>> m_pipelines;    // by pipeline description
+    std::set<std::string> m_logged_once;
+    Rhi::Texture* m_front = nullptr;
 };

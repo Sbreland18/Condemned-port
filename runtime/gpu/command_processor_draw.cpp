@@ -1,0 +1,788 @@
+// Draw execution of the command processor: guest draws and resolves translated to RHI calls
+// (Phase 2, milestone 2). Register and fetch constant layouts follow Xenia (registers.h,
+// xenos.h: PA_*, RB_*, SQ_*, xe_gpu_vertex_fetch_t, xe_gpu_texture_fetch_t) and are checked
+// against the title's own draws (docs/phase2-render.md, "Frame structure").
+//
+// eDRAM model (docs/phase2-render.md, "Logical render target"): the title renders 1280x720
+// with predicated tiling, i.e. the same commands once per eDRAM tile with a window offset.
+// The host keeps one logical render target and ignores the window offset (the logical
+// coordinates are the same for every tile), and a resolve copies its logical rectangle into
+// the host texture that stands for the destination guest texture.
+
+#include "command_processor.h"
+#include "guest_memory.h"
+#include "log.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+
+namespace
+{
+    constexpr uint32_t PM4_DRAW_INDX = 0x22;
+    constexpr uint32_t kRenderWidth = 1280, kRenderHeight = 720; // the title's back buffer
+
+    namespace Reg
+    {
+        constexpr uint32_t RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001;
+        constexpr uint32_t PA_SC_WINDOW_OFFSET = 0x2080, PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082;
+        constexpr uint32_t RB_COLOR_MASK = 0x2104;
+        constexpr uint32_t RB_ALPHA_REF = 0x210E;
+        constexpr uint32_t PA_CL_VPORT_XSCALE = 0x210F; // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
+        constexpr uint32_t RB_DEPTHCONTROL = 0x2200, RB_BLENDCONTROL0 = 0x2201, RB_COLORCONTROL = 0x2202;
+        constexpr uint32_t PA_SU_SC_MODE_CNTL = 0x2205, PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208;
+        constexpr uint32_t PA_SU_VTX_CNTL = 0x2302;
+        constexpr uint32_t RB_COPY_CONTROL = 0x2318, RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231A,
+                           RB_COPY_DEST_INFO = 0x231B;
+        constexpr uint32_t ALU_CONSTANTS_VS = 0x4000, ALU_CONSTANTS_PS = 0x4400; // 256 float4 each
+        constexpr uint32_t FETCH_CONSTANTS = 0x4800;
+    }
+
+    uint32_t R(uint32_t index) { return Video::ReadRegister(index); }
+
+    float RegFloat(uint32_t index)
+    {
+        const uint32_t v = R(index);
+        float f;
+        memcpy(&f, &v, sizeof(f));
+        return f;
+    }
+
+    // Sign-extended 15-bit field (PA_SC_WINDOW_OFFSET).
+    int32_t Signed15(uint32_t v) { return int32_t(v << 17) >> 17; }
+
+    // GPU endian swap (xenos.h Endian: 0 none, 1 8in16, 2 8in32, 3 16in32) as the XOR that
+    // takes a byte address within a 32-bit unit to the address of the byte that ends up there
+    // in the little-endian value the GPU sees.
+    uint32_t EndianXor(uint32_t endian)
+    {
+        switch (endian & 3)
+        {
+        case 1: return 1;
+        case 2: return 3;
+        case 3: return 2;
+        default: return 0;
+        }
+    }
+
+    // Host pointer to `size` bytes of guest physical memory, or nullptr if the range is not
+    // inside one allocation.
+    const uint8_t* PhysicalRange(uint32_t phys, uint32_t size)
+    {
+        phys &= 0x1FFFFFFF;
+        if (size == 0 || phys + uint64_t(size) > GuestMemory::kPhysicalSize)
+            return nullptr;
+        const uint32_t guest = GuestMemory::PhysicalToGuest(phys);
+        if (guest == 0 || GuestMemory::PhysicalToGuest(phys + size - 1) != guest + size - 1)
+            return nullptr;
+        return GuestMemory::GuestToHost<const uint8_t>(guest);
+    }
+
+    // Copy guest bytes with an endian swap. `phys` must be aligned to 4.
+    void CopySwapped(uint8_t* dst, const uint8_t* src, uint32_t size, uint32_t endian)
+    {
+        const uint32_t x = EndianXor(endian);
+        for (uint32_t i = 0; i < size; i++)
+            dst[i] = src[i ^ x];
+    }
+
+    // Xenia texture_address.h Tiled2D (BSD-3-Clause): byte offset of block (x, y) in a tiled
+    // 2D surface with a 32-aligned pitch in blocks. Valid for negative offsets too.
+    int32_t Tiled2D(int32_t x, int32_t y, uint32_t pitch_aligned, uint32_t bytes_per_block_log2)
+    {
+        const int32_t outer_blocks = ((y >> 5) * int32_t(pitch_aligned >> 5) + (x >> 5)) << 6;
+        const int32_t inner_blocks = (((y >> 1) & 7) << 3) | (x & 7);
+        const int32_t outer_inner_bytes = (outer_blocks | inner_blocks) << bytes_per_block_log2;
+        const uint32_t bank = (y >> 4) & 1;
+        const uint32_t pipe = ((x >> 3) & 3) ^ (((y >> 3) & 1) << 1);
+        return int32_t(((y & 1) << 4) | (pipe << 6) | (bank << 11)) | (outer_inner_bytes & 15) |
+               (((outer_inner_bytes >> 4) & 1) << 5) | (((outer_inner_bytes >> 5) & 7) << 8) | (outer_inner_bytes >> 8 << 12);
+    }
+
+    // Xenos vertex format (xenos.h VertexFormat) to an input-layout format; Unknown if not
+    // supported yet. Components are in the low bits of the swapped 32-bit word (Xenia's vfetch
+    // decoding), which is the host format's little-endian order.
+    Rhi::Format VertexFormat(const MicrocodeVertexFetch& f)
+    {
+        switch (f.format)
+        {
+        case 6: // k_8_8_8_8
+            if (f.isInteger)
+                return Rhi::Format::Unknown; // unnormalised integer: needs a float conversion in the shader
+            return f.isSigned ? Rhi::Format::R8G8B8A8_SNORM : Rhi::Format::R8G8B8A8_UNORM;
+        case 36: return Rhi::Format::R32_FLOAT;
+        case 37: return Rhi::Format::R32G32_FLOAT;
+        case 38: return Rhi::Format::R32G32B32A32_FLOAT;
+        case 57: return Rhi::Format::R32G32B32_FLOAT;
+        default: return Rhi::Format::Unknown;
+        }
+    }
+
+    bool IsFloatFormat(Rhi::Format f)
+    {
+        return f == Rhi::Format::R32_FLOAT || f == Rhi::Format::R32G32_FLOAT || f == Rhi::Format::R32G32B32_FLOAT ||
+               f == Rhi::Format::R32G32B32A32_FLOAT;
+    }
+
+    // RB_BLENDCONTROL factor (xenos.h BlendFactor). `constant`: set when a constant factor
+    // is used (the RHI pipeline has no blend constant yet).
+    Rhi::BlendFactor BlendFactor(uint32_t v, bool& constant)
+    {
+        using F = Rhi::BlendFactor;
+        switch (v)
+        {
+        case 0: return F::Zero;
+        case 1: return F::One;
+        case 4: return F::SrcColor;
+        case 5: return F::InvSrcColor;
+        case 6: return F::SrcAlpha;
+        case 7: return F::InvSrcAlpha;
+        case 8: return F::DestColor;
+        case 9: return F::InvDestColor;
+        case 10: return F::DestAlpha;
+        case 11: return F::InvDestAlpha;
+        case 12: case 14: constant = true; return F::Constant;
+        case 13: case 15: constant = true; return F::InvConstant;
+        case 16: return F::SrcAlphaSaturate;
+        default: constant = true; return F::One;
+        }
+    }
+
+    Rhi::BlendOp BlendOp(uint32_t v)
+    {
+        switch (v)
+        {
+        case 1: return Rhi::BlendOp::Subtract;
+        case 2: return Rhi::BlendOp::Min;
+        case 3: return Rhi::BlendOp::Max;
+        case 4: return Rhi::BlendOp::RevSubtract;
+        default: return Rhi::BlendOp::Add;
+        }
+    }
+
+    Rhi::AddressMode AddressMode(uint32_t clamp)
+    {
+        switch (clamp)
+        {
+        case 0: return Rhi::AddressMode::Wrap;
+        case 1: return Rhi::AddressMode::Mirror;
+        case 6: return Rhi::AddressMode::Border;
+        default: return Rhi::AddressMode::Clamp; // mirror-clamp and halfway modes: closest available
+        }
+    }
+
+    template <typename T>
+    void Append(std::string& key, const T& value)
+    {
+        key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    }
+}
+
+void CommandProcessor::LogOnce(const char* format, ...)
+{
+    char buf[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buf, sizeof(buf), format, args);
+    va_end(args);
+    if (m_logged_once.insert(buf).second)
+        LOG_GPU(WARN, "%s (logged once)", buf);
+}
+
+void CommandProcessor::ExecuteDraw(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator,
+                                   const CompiledShader& vs, const CompiledShader& ps)
+{
+    // RB_MODECONTROL.edram_mode (xenos.h ModeControl): 4 color + depth, 5 depth only, 6 copy.
+    const uint32_t mode = R(Reg::RB_MODECONTROL) & 7;
+    switch (mode)
+    {
+    case 4:
+        if (vs.ok && ps.ok)
+            RenderDraw(opcode, data, count, initiator, vs, ps);
+        break;
+    case 6:
+        if (vs.ok)
+            Resolve(vs);
+        break;
+    default:
+        LogOnce("Draws in eDRAM mode %u are not rendered yet", mode);
+        break;
+    }
+}
+
+bool CommandProcessor::ReadVertexBuffer(uint32_t fetch_constant, std::vector<uint8_t>& out)
+{
+    const uint32_t d0 = R(Reg::FETCH_CONSTANTS + 2 * fetch_constant), d1 = R(Reg::FETCH_CONSTANTS + 2 * fetch_constant + 1);
+    if ((d0 & 3) != 3) // xenos.h FetchConstantType::kVertex
+    {
+        LogOnce("Vertex fetch constant %u is not a vertex fetch constant (%08X %08X)", fetch_constant, d0, d1);
+        return false;
+    }
+    const uint32_t phys = d0 & ~3u, size = ((d1 >> 2) & 0xFFFFFF) * 4;
+    const uint8_t* src = PhysicalRange(phys, size);
+    if (src == nullptr)
+    {
+        LogOnce("Vertex fetch constant %u: buffer 0x%08X (%u bytes) is not in allocated physical memory", fetch_constant, phys,
+                size);
+        return false;
+    }
+    out.resize(size);
+    CopySwapped(out.data(), src, size, d1 & 3);
+    return true;
+}
+
+void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator,
+                                  const CompiledShader& vs, const CompiledShader& ps)
+{
+    using namespace Reg;
+    const uint32_t prim = initiator & 0x3F, source = (initiator >> 6) & 3, index_count = initiator >> 16;
+    if (index_count == 0)
+        return; // VERIFIED_NOOP: a draw of zero vertices draws nothing.
+
+    // Indices (VGT_DRAW_INITIATOR source: 0 DMA, 2 auto-generated).
+    std::vector<uint32_t> indices(index_count);
+    if (source == 2)
+        std::iota(indices.begin(), indices.end(), 0u);
+    else if (source == 0 && opcode == PM4_DRAW_INDX && count >= 4)
+    {
+        const bool index32 = ((initiator >> 11) & 1) != 0;
+        const uint32_t phys = data[2], endian = data[3] >> 30, bytes = index_count * (index32 ? 4 : 2);
+        const uint8_t* src = (phys & 3) == 0 ? PhysicalRange(phys, bytes) : nullptr;
+        if (src == nullptr)
+        {
+            LogOnce("Index buffer 0x%08X (%u bytes) is unaligned or not in allocated physical memory", phys, bytes);
+            return;
+        }
+        std::vector<uint8_t> swapped(bytes);
+        CopySwapped(swapped.data(), src, bytes, endian);
+        for (uint32_t i = 0; i < index_count; i++)
+        {
+            if (index32)
+                memcpy(&indices[i], swapped.data() + 4 * i, 4);
+            else
+            {
+                uint16_t v;
+                memcpy(&v, swapped.data() + 2 * i, 2);
+                indices[i] = v;
+            }
+        }
+    }
+    else
+    {
+        LogOnce("Draw packet %02X with index source %u is not supported yet", opcode, source);
+        return;
+    }
+
+    // Vertex streams: one per vertex fetch constant the shader reads.
+    struct Stream
+    {
+        uint32_t fetch_constant = 0, stride = 0;
+        std::vector<uint8_t> data;
+    };
+    std::vector<Stream> streams;
+    Rhi::PipelineDesc desc;
+    for (const auto& f : vs.translation.vertex_fetches)
+    {
+        const Rhi::Format format = VertexFormat(f);
+        if (format == Rhi::Format::Unknown)
+        {
+            LogOnce("Vertex format %u%s%s (VS %016llX) is not supported yet", f.format, f.isSigned ? " signed" : "",
+                    f.isInteger ? " integer" : "", static_cast<unsigned long long>(m_vs));
+            return;
+        }
+        auto it = std::find_if(streams.begin(), streams.end(), [&](const Stream& s) { return s.fetch_constant == f.fetchConstant; });
+        if (it == streams.end())
+        {
+            Stream s;
+            s.fetch_constant = f.fetchConstant;
+            s.stride = f.stride * 4;
+            if (!ReadVertexBuffer(f.fetchConstant, s.data))
+                return;
+            streams.push_back(std::move(s));
+            it = streams.end() - 1;
+        }
+        desc.elements.push_back({f.usageIndex, format, uint32_t(it - streams.begin()), f.offset * 4});
+    }
+
+    // Every vertex the indices reach must be inside its buffer.
+    const uint32_t max_index = *std::max_element(indices.begin(), indices.end());
+    for (const auto& e : desc.elements)
+    {
+        const Stream& s = streams[e.slot];
+        if (uint64_t(max_index) * s.stride + e.offset + Rhi::FormatBytes(e.format) > s.data.size())
+        {
+            LogOnce("Draw reads past vertex buffer %u (index %u, stride %u, %zu bytes)", s.fetch_constant, max_index, s.stride,
+                    s.data.size());
+            return;
+        }
+    }
+
+    // Primitive type (xenos.h PrimitiveType) to a host topology.
+    bool indexed = source != 2;
+    switch (prim)
+    {
+    case 0x01: desc.topology = Rhi::Topology::PointList; break;
+    case 0x02: desc.topology = Rhi::Topology::LineList; break;
+    case 0x03: desc.topology = Rhi::Topology::LineStrip; break;
+    case 0x04: desc.topology = Rhi::Topology::TriangleList; break;
+    case 0x06: desc.topology = Rhi::Topology::TriangleStrip; break;
+    case 0x05: // fan -> list
+    {
+        std::vector<uint32_t> list;
+        for (uint32_t i = 1; i + 1 < indices.size(); i++)
+            list.insert(list.end(), {indices[0], indices[i], indices[i + 1]});
+        indices = std::move(list);
+        indexed = true;
+        break;
+    }
+    case 0x0D: // quad list -> list
+    {
+        std::vector<uint32_t> list;
+        for (uint32_t i = 0; i + 3 < indices.size(); i += 4)
+            list.insert(list.end(), {indices[i], indices[i + 1], indices[i + 2], indices[i], indices[i + 2], indices[i + 3]});
+        indices = std::move(list);
+        indexed = true;
+        break;
+    }
+    case 0x08: // rectangle list: three corners per rectangle, the fourth derived (below)
+        break;
+    default:
+        LogOnce("Primitive type %u is not supported yet", prim);
+        return;
+    }
+    if (indices.empty())
+        return; // VERIFIED_NOOP: fewer vertices than one primitive draws nothing.
+
+    // Rectangle lists: each rectangle becomes two triangles. The diagonal is the longest edge
+    // of the triangle given by the first vertex element (the position the clear and resolve
+    // shaders pass through); the fourth corner of every float attribute is a + b - corner.
+    if (prim == 0x08)
+    {
+        const Rhi::VertexElement* position = nullptr;
+        for (const auto& e : desc.elements)
+            if (e.semantic_index == 0)
+                position = &e;
+        if (position == nullptr || !IsFloatFormat(position->format) || Rhi::FormatBytes(position->format) < 8)
+        {
+            LogOnce("Rectangle list without a float position in its first vertex element (VS %016llX)",
+                    static_cast<unsigned long long>(m_vs));
+            return;
+        }
+        const uint32_t rects = uint32_t(indices.size() / 3);
+        std::vector<std::vector<uint8_t>> expanded(streams.size());
+        for (uint32_t r = 0; r < rects; r++)
+        {
+            const uint32_t* v = &indices[3 * r];
+            auto xy = [&](uint32_t vertex, float out[2]) {
+                const Stream& s = streams[position->slot];
+                memcpy(out, s.data.data() + size_t(vertex) * s.stride + position->offset, 8);
+            };
+            float p[3][2];
+            for (int i = 0; i < 3; i++)
+                xy(v[i], p[i]);
+            auto dist = [&](int a, int b) {
+                const float dx = p[a][0] - p[b][0], dy = p[a][1] - p[b][1];
+                return dx * dx + dy * dy;
+            };
+            // corner k is the vertex opposite the longest edge (i, j)
+            int k = 2;
+            if (dist(1, 2) >= dist(0, 1) && dist(1, 2) >= dist(0, 2))
+                k = 0;
+            else if (dist(0, 2) >= dist(0, 1))
+                k = 1;
+            const int i = (k + 1) % 3, j = (k + 2) % 3;
+            for (size_t s = 0; s < streams.size(); s++)
+            {
+                const Stream& st = streams[s];
+                std::vector<uint8_t>& out = expanded[s];
+                const size_t stride = st.stride == 0 ? 0 : st.stride;
+                auto vertex = [&](uint32_t idx) { return st.data.data() + size_t(idx) * stride; };
+                for (uint32_t idx : {v[0], v[1], v[2], v[i], v[j]})
+                    out.insert(out.end(), vertex(idx), vertex(idx) + stride);
+                // fourth corner: start from the corner vertex, then derive the float elements
+                const size_t fourth = out.size();
+                out.insert(out.end(), vertex(v[k]), vertex(v[k]) + stride);
+                for (const auto& e : desc.elements)
+                {
+                    if (e.slot != s || !IsFloatFormat(e.format))
+                        continue;
+                    for (uint32_t c = 0; c < Rhi::FormatBytes(e.format) / 4; c++)
+                    {
+                        float a, b, corner;
+                        memcpy(&a, vertex(v[i]) + e.offset + 4 * c, 4);
+                        memcpy(&b, vertex(v[j]) + e.offset + 4 * c, 4);
+                        memcpy(&corner, vertex(v[k]) + e.offset + 4 * c, 4);
+                        const float d = a + b - corner;
+                        memcpy(out.data() + fourth + e.offset + 4 * c, &d, 4);
+                    }
+                }
+            }
+        }
+        for (size_t s = 0; s < streams.size(); s++)
+            streams[s].data = std::move(expanded[s]);
+        indices.resize(size_t(rects) * 6);
+        std::iota(indices.begin(), indices.end(), 0u);
+        indexed = false;
+        desc.topology = Rhi::Topology::TriangleList;
+    }
+
+    // Render target.
+    if (m_rt == nullptr)
+    {
+        Rhi::TextureDesc td;
+        td.width = kRenderWidth;
+        td.height = kRenderHeight;
+        td.format = Rhi::Format::R8G8B8A8_UNORM;
+        td.render_target = true;
+        td.name = "eDRAM colour (logical)";
+        m_rt = m_device->CreateTexture(td);
+        if (m_rt == nullptr)
+            return;
+        const float black[4] = {0, 0, 0, 1};
+        m_device->ClearTexture(*m_rt, black);
+    }
+    if (const uint32_t pitch = R(RB_SURFACE_INFO) & 0x3FFF; pitch != kRenderWidth)
+        LogOnce("Render target pitch %u drawn into the %ux%u logical target", pitch, kRenderWidth, kRenderHeight);
+    if (const uint32_t format = (R(RB_COLOR_INFO) >> 16) & 0xF; format > 1)
+        LogOnce("Render target format %u drawn as 8_8_8_8", format);
+    if ((R(RB_DEPTHCONTROL) & 0x6) != 0)
+        LogOnce("Depth test/write requested (RB_DEPTHCONTROL %08X): no depth buffer yet", R(RB_DEPTHCONTROL));
+
+    // Pipeline state: cull, blend, colour mask.
+    const uint32_t mode_cntl = R(PA_SU_SC_MODE_CNTL);
+    if ((mode_cntl & 3) == 3)
+        return; // VERIFIED_NOOP: both faces culled draws nothing.
+    if (prim != 0x08)
+        desc.cull = (mode_cntl & 1) != 0 ? Rhi::CullMode::Front : (mode_cntl & 2) != 0 ? Rhi::CullMode::Back : Rhi::CullMode::None;
+    desc.front_ccw = (mode_cntl & 4) == 0; // registers.h: face 0 = front is CCW
+    const uint32_t blend = R(RB_BLENDCONTROL0);
+    bool constant = false;
+    desc.src = BlendFactor(blend & 0x1F, constant);
+    desc.op = BlendOp((blend >> 5) & 7);
+    desc.dst = BlendFactor((blend >> 8) & 0x1F, constant);
+    desc.src_alpha = BlendFactor((blend >> 16) & 0x1F, constant);
+    desc.op_alpha = BlendOp((blend >> 21) & 7);
+    desc.dst_alpha = BlendFactor((blend >> 24) & 0x1F, constant);
+    desc.blend = !(desc.src == Rhi::BlendFactor::One && desc.dst == Rhi::BlendFactor::Zero && desc.op == Rhi::BlendOp::Add &&
+                   desc.src_alpha == Rhi::BlendFactor::One && desc.dst_alpha == Rhi::BlendFactor::Zero &&
+                   desc.op_alpha == Rhi::BlendOp::Add);
+    if (constant)
+        LogOnce("Blend control %08X uses constant factors: blend constant not implemented yet", blend);
+    desc.write_mask = uint8_t(R(RB_COLOR_MASK) & 0xF);
+    desc.vertex_shader = &vs.bytecode;
+    desc.pixel_shader = &ps.bytecode;
+    desc.color_format = Rhi::Format::R8G8B8A8_UNORM;
+
+    std::string key;
+    Append(key, desc.vertex_shader);
+    Append(key, desc.pixel_shader);
+    for (const auto& e : desc.elements)
+        Append(key, e);
+    Append(key, desc.topology);
+    Append(key, desc.cull);
+    Append(key, desc.front_ccw);
+    Append(key, desc.blend);
+    for (auto f : {desc.src, desc.dst, desc.src_alpha, desc.dst_alpha})
+        Append(key, f);
+    Append(key, desc.op);
+    Append(key, desc.op_alpha);
+    Append(key, desc.write_mask);
+    auto [pipeline_it, created] = m_pipelines.try_emplace(key);
+    if (created)
+        pipeline_it->second = m_device->CreatePipeline(desc);
+    if (pipeline_it->second == nullptr)
+        return; // creation failure logged by the device
+
+    // Shared constants: texture and sampler indices for s0-s15, then c16-c19
+    // (xenos_shader_common.h).
+    uint32_t shared[80] = {};
+    std::vector<uint32_t> fetches = vs.translation.texture_fetches;
+    fetches.insert(fetches.end(), ps.translation.texture_fetches.begin(), ps.translation.texture_fetches.end());
+    for (uint32_t n : fetches)
+    {
+        if (n >= 16)
+        {
+            LogOnce("Texture fetch constant %u: only 0-15 are bound", n);
+            continue;
+        }
+        shared[n] = BindTexture(n, shared[48 + n]);
+    }
+    // Alpha test (RB_COLORCONTROL alpha_func bits 0-2, enable bit 3; the translated shader
+    // clips alpha < threshold).
+    uint32_t spec = 0;
+    float alpha_threshold = 0.0f;
+    if (const uint32_t cc = R(RB_COLORCONTROL); (cc & 8) != 0)
+    {
+        const uint32_t func = cc & 7;
+        const float ref = RegFloat(RB_ALPHA_REF);
+        if (func == 0)
+            return; // VERIFIED_NOOP: alpha test "never" rejects every pixel.
+        if (func == 6 || func == 4)
+        {
+            spec |= 2; // SPEC_CONSTANT_ALPHA_TEST
+            alpha_threshold = func == 6 ? ref : std::nextafter(ref, 2.0f);
+        }
+        else if (func != 7)
+            LogOnce("Alpha test function %u is not supported yet (drawn without the test)", func);
+    }
+    memcpy(&shared[68], &alpha_threshold, 4); // c17.x
+    shared[69] = spec;                        // c17.y
+    // Viewport transform (PA_CL_VTE_CNTL enables, PA_CL_VPORT_*), folded into clip space for
+    // the logical target; PA_SU_VTX_CNTL.pix_center 0 (D3D) puts pixel centres on integers.
+    const uint32_t vte = R(PA_CL_VTE_CNTL);
+    float scale[3], offset[3];
+    for (uint32_t a = 0; a < 3; a++)
+    {
+        scale[a] = (vte & (1u << (2 * a))) != 0 ? RegFloat(PA_CL_VPORT_XSCALE + 2 * a) : 1.0f;
+        offset[a] = (vte & (2u << (2 * a))) != 0 ? RegFloat(PA_CL_VPORT_XSCALE + 2 * a + 1) : 0.0f;
+    }
+    const float half = (R(PA_SU_VTX_CNTL) & 1) == 0 ? 0.5f : 0.0f;
+    const float W = float(kRenderWidth), H = float(kRenderHeight);
+    shared[70] = ((vte >> 8) & 1) | (((vte >> 9) & 1) << 1) | (((vte >> 10) & 1) << 2); // c17.z
+    const float ndc_scale[4] = {2.0f * scale[0] / W, -2.0f * scale[1] / H, scale[2], 0.0f};
+    const float ndc_offset[4] = {2.0f * (offset[0] + half) / W - 1.0f, 1.0f - 2.0f * (offset[1] + half) / H, offset[2], 0.0f};
+    memcpy(&shared[72], ndc_scale, 16);  // c18
+    memcpy(&shared[76], ndc_offset, 16); // c19
+
+    uint32_t vs_constants[1024], ps_constants[1024];
+    for (uint32_t i = 0; i < 1024; i++)
+    {
+        vs_constants[i] = R(ALU_CONSTANTS_VS + i);
+        ps_constants[i] = R(ALU_CONSTANTS_PS + i);
+    }
+
+    // Scissor (logical coordinates; the window offset is not applied, see the file comment).
+    const uint32_t tl = R(PA_SC_WINDOW_SCISSOR_TL), br = R(PA_SC_WINDOW_SCISSOR_BR);
+    const int32_t left = int32_t(std::min(tl & 0x3FFF, kRenderWidth)), top = int32_t(std::min((tl >> 16) & 0x3FFF, kRenderHeight));
+    const int32_t right = int32_t(std::min(br & 0x3FFF, kRenderWidth)), bottom = int32_t(std::min((br >> 16) & 0x3FFF, kRenderHeight));
+    if (right <= left || bottom <= top)
+        return; // VERIFIED_NOOP: an empty scissor rectangle draws nothing.
+
+    char name[96];
+    snprintf(name, sizeof(name), "Draw %u: prim %u, %zu vertices, VS %04llX PS %04llX", m_draw_in_frame, prim, indices.size(),
+             static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
+    Rhi::ScopedMarker marker(*m_device, name);
+    m_device->SetRenderTarget(*m_rt);
+    m_device->SetViewport(0.0f, 0.0f, W, H);
+    m_device->SetScissor(left, top, right, bottom);
+    m_device->SetPipeline(*pipeline_it->second);
+    m_device->SetConstants(Rhi::ConstantBlock::Vertex, vs_constants, sizeof(vs_constants));
+    m_device->SetConstants(Rhi::ConstantBlock::Pixel, ps_constants, sizeof(ps_constants));
+    m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
+    for (uint32_t s = 0; s < streams.size(); s++)
+        m_device->SetVertexBuffer(s, streams[s].data.data(), uint32_t(streams[s].data.size()), streams[s].stride);
+    if (indexed)
+    {
+        m_device->SetIndexBuffer(indices.data(), uint32_t(indices.size() * 4), true);
+        m_device->DrawIndexed(uint32_t(indices.size()));
+    }
+    else
+        m_device->Draw(uint32_t(indices.size()));
+    m_frame.rendered++;
+}
+
+uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
+{
+    uint32_t d[6];
+    for (uint32_t k = 0; k < 6; k++)
+        d[k] = R(Reg::FETCH_CONSTANTS + 6 * n + k);
+    sampler = 0;
+    if ((d[0] & 3) != 2) // xenos.h FetchConstantType::kTexture
+    {
+        LogOnce("Texture fetch constant %u is not a texture fetch constant (%08X)", n, d[0]);
+        return 0;
+    }
+    if (const uint32_t dimension = (d[5] >> 9) & 3; dimension != 1)
+    {
+        LogOnce("Texture dimension %u is not supported yet", dimension);
+        return 0;
+    }
+    if ((d[0] >> 2) & 0xFF)
+        LogOnce("Signed texture components (fetch constant %08X) are sampled as unsigned", d[0]);
+
+    Rhi::SamplerDesc sd;
+    auto filter = [](uint32_t f) { return f == 0 ? Rhi::Filter::Point : Rhi::Filter::Linear; };
+    sd.mag = filter((d[3] >> 19) & 3);
+    sd.min = filter((d[3] >> 21) & 3);
+    sd.mip = Rhi::Filter::Point;
+    sd.u = AddressMode((d[0] >> 10) & 7);
+    sd.v = AddressMode((d[0] >> 13) & 7);
+    sd.w = AddressMode((d[0] >> 16) & 7);
+    sampler = m_device->SamplerIndex(sd);
+
+    const uint32_t format = d[1] & 0x3F, endian = (d[1] >> 6) & 3, base = d[1] & 0xFFFFF000;
+    const uint32_t width = (d[2] & 0x1FFF) + 1, height = ((d[2] >> 13) & 0x1FFF) + 1, pitch = ((d[0] >> 22) & 0x1FF) * 32;
+    const bool tiled = (d[0] >> 31) != 0;
+
+    // Components before the swizzle: single- and two-component formats replicate their last
+    // component into the rest (xenos.h TextureFormat notes); then the fetch constant swizzle
+    // (dword 3 bits 1-12: 0-3 component, 4 zero, 5 one).
+    uint32_t log2_bpp = 0;
+    Rhi::Format host_format = Rhi::Format::Unknown;
+    uint8_t components[4] = {0, 1, 2, 3};
+    switch (format)
+    {
+    case 2: host_format = Rhi::Format::R8_UNORM, log2_bpp = 0, components[1] = components[2] = components[3] = 0; break;
+    case 10: host_format = Rhi::Format::R8G8_UNORM, log2_bpp = 1, components[2] = components[3] = 1; break;
+    case 6: host_format = Rhi::Format::R8G8B8A8_UNORM, log2_bpp = 2; break;
+    default:
+        LogOnce("Texture format %u is not supported yet (sampled as black)", format);
+        return 0;
+    }
+
+    // A texture that a resolve wrote holds the render target's colours; a resolve with the
+    // red/blue swap stored them swapped in memory.
+    const auto resolved = m_resolved.find(base & 0x1FFFFFFF);
+    if (resolved != m_resolved.end() && format == 6)
+    {
+        if (resolved->second.swap_rb)
+            std::swap(components[0], components[2]);
+    }
+    Rhi::Swizzle swizzle;
+    for (uint32_t i = 0; i < 4; i++)
+    {
+        const uint32_t s = (d[3] >> (1 + 3 * i)) & 7;
+        swizzle.c[i] = s < 4 ? components[s] : s == 5 ? 5 : 4;
+    }
+    if (resolved != m_resolved.end() && format == 6)
+        return m_device->TextureIndex(*resolved->second.texture, swizzle);
+
+    GuestTexture& gt = m_guest_textures[{base, d[0], d[1], d[2]}];
+    if (gt.texture == nullptr)
+    {
+        Rhi::TextureDesc td;
+        td.width = width;
+        td.height = height;
+        td.format = host_format;
+        td.name = "guest texture";
+        gt.texture = m_device->CreateTexture(td);
+        if (gt.texture == nullptr)
+            return 0;
+    }
+    if (gt.uploaded_frame != m_frames)
+    {
+        const uint32_t bpp = 1u << log2_bpp, pitch_aligned = (std::max(pitch, width) + 31) & ~31u;
+        const uint32_t extent = tiled ? pitch_aligned * ((height + 31) & ~31u) * bpp : (pitch * (height - 1) + width) * bpp;
+        const uint8_t* src = PhysicalRange(base, extent);
+        if (src == nullptr)
+        {
+            LogOnce("Texture at 0x%08X (%ux%u, format %u) is not in allocated physical memory", base, width, height, format);
+            return 0;
+        }
+        const uint32_t x_or = EndianXor(endian);
+        std::vector<uint8_t> texels(size_t(width) * height * bpp);
+        for (uint32_t y = 0; y < height; y++)
+            for (uint32_t x = 0; x < width; x++)
+            {
+                const uint32_t offset = tiled ? uint32_t(Tiled2D(int32_t(x), int32_t(y), pitch_aligned, log2_bpp))
+                                              : (y * pitch + x) * bpp;
+                for (uint32_t b = 0; b < bpp; b++)
+                    texels[(size_t(y) * width + x) * bpp + b] = src[(offset + b) ^ x_or];
+            }
+        m_device->UploadTexture(*gt.texture, texels.data(), width * bpp);
+        gt.uploaded_frame = m_frames;
+    }
+    return m_device->TextureIndex(*gt.texture, swizzle);
+}
+
+// Resolve (eDRAM mode copy): the rectangle is the bounding box of the draw's rectangle-list
+// vertices. The destination texel of an eDRAM pixel has the same coordinates (Xenia
+// texture_address.h); D3D9 resolves a tile to its place in the texture by moving the
+// destination base, so the texture the whole frame lands in starts at
+// base + Tiled2D(eDRAM origin) - Tiled2D(logical origin).
+void CommandProcessor::Resolve(const CompiledShader& vs)
+{
+    using namespace Reg;
+    const uint32_t copy_control = R(RB_COPY_CONTROL), dest_info = R(RB_COPY_DEST_INFO), dest_pitch = R(RB_COPY_DEST_PITCH);
+    if ((copy_control & 7) != 0)
+    {
+        LogOnce("Resolve from source %u (depth or another colour target) is not supported yet", copy_control & 7);
+        return;
+    }
+    if (const uint32_t command = (copy_control >> 20) & 3; command != 1)
+    {
+        LogOnce("Resolve copy command %u is not supported yet", command);
+        return;
+    }
+    if (const uint32_t format = (dest_info >> 7) & 0x3F; format != 6)
+    {
+        LogOnce("Resolve to format %u is not supported yet", format);
+        return;
+    }
+    if ((copy_control & 0x300) != 0)
+        LogOnce("Clear on resolve (RB_COPY_CONTROL %08X) not implemented: RB_COLOR_CLEAR layout unverified", copy_control);
+    if (m_rt == nullptr)
+        return; // VERIFIED_NOOP: nothing was rendered yet, so the logical target is undefined.
+
+    if (vs.translation.vertex_fetches.empty())
+    {
+        LogOnce("Resolve vertex shader %016llX fetches no vertices", static_cast<unsigned long long>(m_vs));
+        return;
+    }
+    const auto& f = vs.translation.vertex_fetches[0];
+    std::vector<uint8_t> vertices;
+    if ((f.format != 37 && f.format != 38 && f.format != 57) || !ReadVertexBuffer(f.fetchConstant, vertices) ||
+        vertices.size() < size_t(f.stride) * 8 + f.offset * 4 + 8)
+    {
+        LogOnce("Resolve rectangle (vertex format %u) could not be read", f.format);
+        return;
+    }
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (uint32_t v = 0; v < 3; v++)
+    {
+        float p[2];
+        memcpy(p, vertices.data() + size_t(v) * f.stride * 4 + f.offset * 4, 8);
+        x0 = std::min(x0, p[0]), y0 = std::min(y0, p[1]);
+        x1 = std::max(x1, p[0]), y1 = std::max(y1, p[1]);
+    }
+    // Vertices are logical when the window offset is applied to them (PA_SU_SC_MODE_CNTL
+    // bit 16), eDRAM coordinates otherwise.
+    const uint32_t window = R(PA_SC_WINDOW_OFFSET);
+    const int32_t wx = Signed15(window), wy = Signed15(window >> 16);
+    const bool logical_vertices = ((R(PA_SU_SC_MODE_CNTL) >> 16) & 1) != 0;
+    int32_t lx0 = int32_t(x0), ly0 = int32_t(y0), lx1 = int32_t(x1), ly1 = int32_t(y1);
+    if (!logical_vertices)
+        lx0 -= wx, lx1 -= wx, ly0 -= wy, ly1 -= wy;
+    lx0 = std::clamp(lx0, 0, int32_t(kRenderWidth)), lx1 = std::clamp(lx1, 0, int32_t(kRenderWidth));
+    ly0 = std::clamp(ly0, 0, int32_t(kRenderHeight)), ly1 = std::clamp(ly1, 0, int32_t(kRenderHeight));
+    if (lx1 <= lx0 || ly1 <= ly0)
+        return; // VERIFIED_NOOP: an empty resolve rectangle copies nothing.
+
+    const uint32_t pitch = dest_pitch & 0x3FFF, height = (dest_pitch >> 16) & 0x3FFF, pitch_aligned = (pitch + 31) & ~31u;
+    if (pitch == 0 || height == 0)
+        return; // VERIFIED_NOOP: an empty destination receives nothing.
+    const int32_t ex0 = lx0 + wx, ey0 = ly0 + wy;
+    const uint32_t base = (R(RB_COPY_DEST_BASE) + uint32_t(Tiled2D(ex0, ey0, pitch_aligned, 2) - Tiled2D(lx0, ly0, pitch_aligned, 2))) &
+                          0x1FFFFFFF;
+
+    ResolvedTexture& rt = m_resolved[base];
+    if (rt.texture == nullptr || rt.texture->Width() != pitch || rt.texture->Height() != height)
+    {
+        Rhi::TextureDesc td;
+        td.width = pitch;
+        td.height = height;
+        td.format = Rhi::Format::R8G8B8A8_UNORM;
+        td.render_target = true;
+        td.name = "resolved texture";
+        rt.texture = m_device->CreateTexture(td);
+        if (rt.texture == nullptr)
+        {
+            m_resolved.erase(base);
+            return;
+        }
+        const float black[4] = {0, 0, 0, 1};
+        m_device->ClearTexture(*rt.texture, black);
+        LOG_GPU(INFO, "Resolve target 0x%08X: %ux%u (copy base 0x%08X, window offset %d,%d)", base, pitch, height,
+                R(RB_COPY_DEST_BASE), wx, wy);
+    }
+    rt.swap_rb = ((dest_info >> 24) & 1) != 0;
+    char name[96];
+    snprintf(name, sizeof(name), "Resolve (%d,%d)-(%d,%d) to 0x%08X", lx0, ly0, lx1, ly1, base);
+    Rhi::ScopedMarker marker(*m_device, name);
+    m_device->CopyTexture(*rt.texture, uint32_t(lx0), uint32_t(ly0), *m_rt, uint32_t(lx0), uint32_t(ly0), uint32_t(lx1 - lx0),
+                          uint32_t(ly1 - ly0));
+    m_front = rt.texture.get();
+    m_frame.resolves++;
+}

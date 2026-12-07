@@ -65,7 +65,7 @@ int main(int argc, char** argv)
     Video::SetCommandSink(&command_processor);
     Video::SetSwapHandler([&](const Video::SwapInfo& swap) {
         command_processor.EndFrame(swap.index);
-        presenter.OnSwap(swap, nullptr);
+        presenter.OnSwap(swap, command_processor.FrontBuffer());
     });
 
     if (!Kernel::StartMainThread(entry))

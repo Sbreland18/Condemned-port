@@ -78,6 +78,7 @@ if(CONDEMNED_RHI_D3D12)
     # API-neutral renderer: RHI backend selection, command processor, presenter.
     add_library(CondemnedGpu STATIC
         gpu/command_processor.cpp
+        gpu/command_processor_draw.cpp
         gpu/presenter.cpp
         gpu/rhi.cpp
         gpu/xenos_shader.cpp

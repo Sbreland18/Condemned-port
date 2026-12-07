@@ -219,16 +219,19 @@ void CommandProcessor::Draw(uint32_t opcode, const uint32_t* data, uint32_t coun
     // both minus one; param_gen bit 18 with SQ_CONTEXT_MISC.param_gen_pos (bits 8-15) gives
     // the pixel shader register that receives the pixel position.
     const CompiledShader* vs = nullptr;
+    const CompiledShader* ps = nullptr;
     if (m_device != nullptr && m_vs != 0 && m_ps != 0)
     {
         const uint32_t program = Video::ReadRegister(Reg::SQ_PROGRAM_CNTL);
         const uint32_t interpolators = std::min({((program >> 20) & 0xF) + 1, ((program >> 8) & 0x3F) + 1, 16u});
         const uint32_t sv_pos = (program & (1u << 18)) != 0 ? (Video::ReadRegister(Reg::SQ_CONTEXT_MISC) >> 8) & 0xFF : 0xFF;
         vs = &GetCompiledShader(false, m_vs, 0, 0xFF);
-        GetCompiledShader(true, m_ps, interpolators, sv_pos);
+        ps = &GetCompiledShader(true, m_ps, interpolators, sv_pos);
     }
     if (m_frames < m_trace_frames)
         TraceDraw(opcode, data, count, initiator, vs);
+    if (vs != nullptr && ps != nullptr)
+        ExecuteDraw(opcode, data, count, initiator, *vs, *ps);
     m_draw_in_frame++;
 }
 
@@ -346,9 +349,9 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
                      static_cast<unsigned long long>(pair.second >> 48), n);
             pairs += buf;
         }
-        LOG_GPU(INFO, "Frame (VdSwap #%llu): %u draws, %u indices; prim types%s; shader pairs (VS/PS hash top 16 bits)%s; uninterpreted ops%s",
-                static_cast<unsigned long long>(swap_index), m_frame.draws, m_frame.indices, prims.c_str(), pairs.c_str(),
-                ops.c_str());
+        LOG_GPU(INFO, "Frame (VdSwap #%llu): %u draws (%u rendered, %u resolves), %u indices; prim types%s; shader pairs (VS/PS hash top 16 bits)%s; uninterpreted ops%s",
+                static_cast<unsigned long long>(swap_index), m_frame.draws, m_frame.rendered, m_frame.resolves, m_frame.indices,
+                prims.c_str(), pairs.c_str(), ops.c_str());
         m_last_logged = m_frame;
     }
     m_frame = {};
