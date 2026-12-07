@@ -20,6 +20,9 @@
 #include <cstring>
 #include <numeric>
 
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+
 namespace
 {
     constexpr uint32_t PM4_DRAW_INDX = 0x22;
@@ -236,14 +239,260 @@ bool CommandProcessor::ReadVertexBuffer(uint32_t fetch_constant, std::vector<uin
     return true;
 }
 
-void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator,
-                                  const CompiledShader& vs, const CompiledShader& ps)
+// Guest buffer cache: a GPU copy of guest bytes, endian-swapped, refreshed when the bytes'
+// hash changes. Small buffers (dynamic geometry) are rehashed on every use; large ones once
+// per frame. Returns false if the bytes are not in allocated physical memory.
+bool CommandProcessor::RefreshGuestBuffer(GuestBuffer& e, const uint8_t* src, uint32_t size, const char* name,
+                                          const std::function<void(std::vector<uint8_t>&)>& build)
 {
-    using namespace Reg;
-    const uint32_t prim = initiator & 0x3F, source = (initiator >> 6) & 3, index_count = initiator >> 16;
-    if (index_count == 0)
-        return; // VERIFIED_NOOP: a draw of zero vertices draws nothing.
+    constexpr uint32_t kRehashEveryUse = 64 * 1024;
+    if (e.buffer != nullptr && e.checked_frame == m_frames && size > kRehashEveryUse)
+        return true;
+    const uint64_t hash = XXH3_64bits(src, size);
+    e.checked_frame = m_frames;
+    if (e.buffer != nullptr && hash == e.hash)
+        return true;
+    std::vector<uint8_t> bytes;
+    build(bytes);
+    if (e.buffer == nullptr || e.buffer->Size() != bytes.size())
+        e.buffer = m_device->CreateBuffer(uint32_t(bytes.size()), name);
+    if (e.buffer == nullptr)
+        return false;
+    m_device->UploadBuffer(*e.buffer, 0, bytes.data(), uint32_t(bytes.size()));
+    e.hash = hash;
+    e.version++;
+    m_frame.buffer_uploads++;
+    return true;
+}
 
+// Components of one vertex element converted to float4 (formats the input layout cannot
+// read directly). Components are in the low bits first, as in VertexFormat().
+bool CommandProcessor::ConvertVertexElement(const MicrocodeVertexFetch& f, const uint8_t* src, uint32_t endian, float out[4])
+{
+    const uint32_t x_or = EndianXor(endian);
+    auto word = [&](uint32_t i) {
+        uint32_t v = 0;
+        for (uint32_t b = 0; b < 4; b++)
+            v |= uint32_t(src[(4 * i + b) ^ x_or]) << (8 * b);
+        return v;
+    };
+    auto field = [&](uint32_t v, uint32_t shift, uint32_t bits) {
+        const uint32_t raw = (v >> shift) & ((1u << bits) - 1);
+        if (f.isSigned)
+        {
+            const int32_t s = int32_t(raw << (32 - bits)) >> (32 - bits);
+            if (f.isInteger)
+                return float(s);
+            return std::max(float(s) / float((1u << (bits - 1)) - 1), -1.0f);
+        }
+        return f.isInteger ? float(raw) : float(raw) / float((1u << bits) - 1);
+    };
+    auto half = [](uint32_t h) {
+        const uint32_t sign = (h >> 15) & 1, e = (h >> 10) & 0x1F, m = h & 0x3FF;
+        float v = e == 0 ? std::ldexp(float(m), -24) : std::ldexp(1.0f + float(m) / 1024.0f, int(e) - 15);
+        return sign ? -v : v;
+    };
+    out[0] = out[1] = out[2] = 0.0f;
+    out[3] = 1.0f;
+    switch (f.format)
+    {
+    case 6: // k_8_8_8_8 (integer)
+        for (uint32_t c = 0; c < 4; c++)
+            out[c] = field(word(0), 8 * c, 8);
+        break;
+    case 7: // k_2_10_10_10
+        out[0] = field(word(0), 0, 10), out[1] = field(word(0), 10, 10), out[2] = field(word(0), 20, 10);
+        out[3] = field(word(0), 30, 2);
+        break;
+    case 25: // k_16_16
+        out[0] = field(word(0), 0, 16), out[1] = field(word(0), 16, 16);
+        break;
+    case 26: // k_16_16_16_16
+        out[0] = field(word(0), 0, 16), out[1] = field(word(0), 16, 16), out[2] = field(word(1), 0, 16), out[3] = field(word(1), 16, 16);
+        break;
+    case 31: // k_16_16_FLOAT
+        out[0] = half(word(0) & 0xFFFF), out[1] = half(word(0) >> 16);
+        break;
+    case 32: // k_16_16_16_16_FLOAT
+        out[0] = half(word(0) & 0xFFFF), out[1] = half(word(0) >> 16), out[2] = half(word(1) & 0xFFFF), out[3] = half(word(1) >> 16);
+        break;
+    default:
+        return false;
+    }
+    if (f.expAdjust != 0)
+        for (uint32_t c = 0; c < 4; c++)
+            out[c] = std::ldexp(out[c], f.expAdjust);
+    return true;
+}
+
+uint32_t CommandProcessor::VertexElementBytes(uint32_t format)
+{
+    switch (format)
+    {
+    case 6: case 7: case 25: case 31: case 36: return 4;
+    case 26: case 32: case 37: return 8;
+    case 57: return 12;
+    case 38: return 16;
+    default: return 0;
+    }
+}
+
+// Geometry drawn from cached GPU buffers: point/line/triangle lists and strips.
+bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator,
+                                   const CompiledShader& vs, Geometry& g)
+{
+    const uint32_t prim = initiator & 0x3F, source = (initiator >> 6) & 3, index_count = initiator >> 16;
+    g.gpu = true;
+    g.count = index_count;
+    switch (prim)
+    {
+    case 0x01: g.desc.topology = Rhi::Topology::PointList; break;
+    case 0x02: g.desc.topology = Rhi::Topology::LineList; break;
+    case 0x03: g.desc.topology = Rhi::Topology::LineStrip; break;
+    case 0x04: g.desc.topology = Rhi::Topology::TriangleList; break;
+    case 0x06: g.desc.topology = Rhi::Topology::TriangleStrip; break;
+    default:
+        LogOnce("Primitive type %u is not supported yet", prim);
+        return false;
+    }
+
+    // Indices: auto-generated (0..n-1) or a cached DMA index buffer.
+    uint32_t max_index = index_count - 1;
+    if (source == 0 && opcode == PM4_DRAW_INDX && count >= 4)
+    {
+        const bool index32 = ((initiator >> 11) & 1) != 0;
+        const uint32_t phys = data[2] & 0x1FFFFFFF, endian = data[3] >> 30, bytes = index_count * (index32 ? 4 : 2);
+        // The endian swap works on 32-bit units of memory: read from the unit that holds the
+        // first index (16-bit index buffers are only 2-byte aligned).
+        const uint32_t lead = phys & 3, span = (lead + bytes + 3) & ~3u;
+        const uint8_t* src = PhysicalRange(phys - lead, span);
+        if (src == nullptr)
+        {
+            LogOnce("Index buffer 0x%08X (%u bytes) is not in allocated physical memory", phys, bytes);
+            return false;
+        }
+        GuestBuffer& e = m_guest_buffers[{0, phys, index_count, (index32 ? 4u : 0u) | endian, 0}];
+        uint32_t new_max = e.max_index;
+        if (!RefreshGuestBuffer(e, src, span, "guest index buffer", [&](std::vector<uint8_t>& out) {
+                std::vector<uint8_t> swapped(span);
+                CopySwapped(swapped.data(), src, span, endian);
+                out.assign(swapped.begin() + lead, swapped.begin() + lead + bytes);
+                new_max = 0;
+                for (uint32_t i = 0; i < index_count; i++)
+                {
+                    uint32_t v = 0;
+                    memcpy(&v, out.data() + i * (index32 ? 4 : 2), index32 ? 4 : 2);
+                    new_max = std::max(new_max, v);
+                }
+            }))
+            return false;
+        e.max_index = new_max;
+        max_index = e.max_index;
+        g.gpu_index = e.buffer.get();
+        g.gpu_index32 = index32;
+        g.indexed = true;
+    }
+    else if (source != 2)
+    {
+        LogOnce("Draw packet %02X with index source %u is not supported yet", opcode, source);
+        return false;
+    }
+
+    // Vertex streams: one cached buffer per fetch constant for formats the input layout reads,
+    // and one converted float4 stream per element for the others.
+    struct Source
+    {
+        uint32_t fetch_constant, phys, size, endian;
+        GuestBuffer* entry;
+        const uint8_t* src;
+    };
+    std::vector<Source> sources;
+    auto source_for = [&](uint32_t fc) -> Source* {
+        for (auto& s : sources)
+            if (s.fetch_constant == fc)
+                return &s;
+        const uint32_t d0 = R(Reg::FETCH_CONSTANTS + 2 * fc), d1 = R(Reg::FETCH_CONSTANTS + 2 * fc + 1);
+        if ((d0 & 3) != 3) // xenos.h FetchConstantType::kVertex
+        {
+            LogOnce("Vertex fetch constant %u is not a vertex fetch constant (%08X %08X)", fc, d0, d1);
+            return nullptr;
+        }
+        const uint32_t phys = (d0 & ~3u) & 0x1FFFFFFF, size = ((d1 >> 2) & 0xFFFFFF) * 4;
+        const uint8_t* src = PhysicalRange(phys, size);
+        if (src == nullptr)
+        {
+            LogOnce("Vertex fetch constant %u: buffer 0x%08X (%u bytes) is not in allocated physical memory", fc, phys, size);
+            return nullptr;
+        }
+        sources.push_back({fc, phys, size, d1 & 3, nullptr, src});
+        return &sources.back();
+    };
+    for (const auto& f : vs.translation.vertex_fetches)
+    {
+        Source* s = source_for(f.fetchConstant);
+        if (s == nullptr)
+            return false;
+        const uint32_t stride = f.stride * 4, offset = f.offset * 4, element_bytes = VertexElementBytes(f.format);
+        if (element_bytes == 0)
+        {
+            LogOnce("Vertex format %u%s%s (VS %016llX) is not supported yet", f.format, f.isSigned ? " signed" : "",
+                    f.isInteger ? " integer" : "", static_cast<unsigned long long>(m_vs));
+            return false;
+        }
+        if (uint64_t(max_index) * stride + offset + element_bytes > s->size)
+        {
+            LogOnce("Draw reads past vertex buffer %u (index %u, stride %u, %u bytes)", s->fetch_constant, max_index, stride, s->size);
+            return false;
+        }
+        const Rhi::Format direct = f.expAdjust == 0 ? VertexFormat(f) : Rhi::Format::Unknown;
+        if (direct != Rhi::Format::Unknown)
+        {
+            GuestBuffer& e = m_guest_buffers[{1, s->phys, s->size, s->endian, 0}];
+            if (!RefreshGuestBuffer(e, s->src, s->size, "guest vertex buffer", [&](std::vector<uint8_t>& out) {
+                    out.resize(s->size);
+                    CopySwapped(out.data(), s->src, s->size, s->endian);
+                }))
+                return false;
+            // one slot per (buffer, stride)
+            uint32_t slot = 0;
+            for (; slot < g.gpu_streams.size(); slot++)
+                if (g.gpu_streams[slot].buffer == e.buffer.get() && g.gpu_streams[slot].stride == stride)
+                    break;
+            if (slot == g.gpu_streams.size())
+                g.gpu_streams.push_back({e.buffer.get(), stride});
+            g.desc.elements.push_back({f.usageIndex, direct, slot, offset});
+            continue;
+        }
+        // Converted stream: float4 per vertex 0..(buffer size / stride).
+        const uint32_t vertices = stride == 0 ? 1 : (s->size - offset - element_bytes) / stride + 1;
+        const uint32_t key = f.format | (f.isSigned ? 0x100 : 0) | (f.isInteger ? 0x200 : 0) | (uint32_t(f.expAdjust & 0x3F) << 10);
+        GuestBuffer& e = m_guest_buffers[{2, s->phys, s->size, s->endian | (key << 2), stride | (offset << 16)}];
+        bool converted = true;
+        if (!RefreshGuestBuffer(e, s->src, s->size, "converted vertex stream", [&](std::vector<uint8_t>& out) {
+                out.resize(size_t(vertices) * 16);
+                for (uint32_t v = 0; v < vertices; v++)
+                {
+                    float c[4];
+                    converted &= ConvertVertexElement(f, s->src + size_t(v) * stride + offset, s->endian, c);
+                    memcpy(out.data() + size_t(v) * 16, c, 16);
+                }
+            }))
+            return false;
+        if (!converted)
+        {
+            LogOnce("Vertex format %u could not be converted", f.format);
+            return false;
+        }
+        g.desc.elements.push_back({f.usageIndex, Rhi::Format::R32G32B32A32_FLOAT, uint32_t(g.gpu_streams.size()), 0});
+        g.gpu_streams.push_back({e.buffer.get(), 16});
+    }
+    return true;
+}
+// Geometry rebuilt on the CPU: vertex data read and expanded per draw.
+bool CommandProcessor::CpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator,
+                                   const CompiledShader& vs, Geometry& g)
+{
+    const uint32_t prim = initiator & 0x3F, source = (initiator >> 6) & 3, index_count = initiator >> 16;
     // Indices (VGT_DRAW_INITIATOR source: 0 DMA, 2 auto-generated).
     std::vector<uint32_t> indices(index_count);
     if (source == 2)
@@ -259,7 +508,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         if (src == nullptr)
         {
             LogOnce("Index buffer 0x%08X (%u bytes) is not in allocated physical memory", phys, bytes);
-            return;
+            return false;
         }
         std::vector<uint8_t> swapped(span);
         CopySwapped(swapped.data(), src, span, endian);
@@ -279,7 +528,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     else
     {
         LogOnce("Draw packet %02X with index source %u is not supported yet", opcode, source);
-        return;
+        return false;
     }
 
     // Vertex streams: one per vertex fetch constant the shader reads.
@@ -289,7 +538,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         std::vector<uint8_t> data;
     };
     std::vector<Stream> streams;
-    Rhi::PipelineDesc desc;
+    Rhi::PipelineDesc& desc = g.desc;
     for (const auto& f : vs.translation.vertex_fetches)
     {
         const Rhi::Format format = VertexFormat(f);
@@ -297,7 +546,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         {
             LogOnce("Vertex format %u%s%s (VS %016llX) is not supported yet", f.format, f.isSigned ? " signed" : "",
                     f.isInteger ? " integer" : "", static_cast<unsigned long long>(m_vs));
-            return;
+            return false;
         }
         auto it = std::find_if(streams.begin(), streams.end(), [&](const Stream& s) { return s.fetch_constant == f.fetchConstant; });
         if (it == streams.end())
@@ -306,7 +555,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
             s.fetch_constant = f.fetchConstant;
             s.stride = f.stride * 4;
             if (!ReadVertexBuffer(f.fetchConstant, s.data))
-                return;
+                return false;
             streams.push_back(std::move(s));
             it = streams.end() - 1;
         }
@@ -322,7 +571,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         {
             LogOnce("Draw reads past vertex buffer %u (index %u, stride %u, %zu bytes)", s.fetch_constant, max_index, s.stride,
                     s.data.size());
-            return;
+            return false;
         }
     }
 
@@ -357,10 +606,10 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         break;
     default:
         LogOnce("Primitive type %u is not supported yet", prim);
-        return;
+        return false;
     }
     if (indices.empty())
-        return; // VERIFIED_NOOP: fewer vertices than one primitive draws nothing.
+        return false; // VERIFIED_NOOP: fewer vertices than one primitive draws nothing.
 
     // Rectangle lists: each rectangle becomes two triangles. The diagonal is the longest edge
     // of the triangle given by the first vertex element (the position the clear and resolve
@@ -375,7 +624,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         {
             LogOnce("Rectangle list without a float position in its first vertex element (VS %016llX)",
                     static_cast<unsigned long long>(m_vs));
-            return;
+            return false;
         }
         const uint32_t rects = uint32_t(indices.size() / 3);
         std::vector<std::vector<uint8_t>> expanded(streams.size());
@@ -435,6 +684,32 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         desc.topology = Rhi::Topology::TriangleList;
     }
 
+    g.gpu = false;
+    g.indexed = indexed;
+    g.count = uint32_t(indices.size());
+    g.cpu_indices = std::move(indices);
+    for (auto& s : streams)
+    {
+        g.cpu_streams.push_back(std::move(s.data));
+        g.cpu_strides.push_back(s.stride);
+    }
+    return true;
+}
+void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator,
+                                  const CompiledShader& vs, const CompiledShader& ps)
+{
+    using namespace Reg;
+    const uint32_t prim = initiator & 0x3F, source = (initiator >> 6) & 3, index_count = initiator >> 16;
+    if (index_count == 0)
+        return; // VERIFIED_NOOP: a draw of zero vertices draws nothing.
+
+    // Geometry: fans, quads and rectangle lists are rebuilt on the CPU; everything else draws
+    // straight from cached GPU copies of the guest's vertex and index buffers.
+    Geometry g;
+    const bool cpu_path = prim == 0x05 || prim == 0x08 || prim == 0x0D;
+    if (!(cpu_path ? CpuGeometry(opcode, data, count, initiator, vs, g) : GpuGeometry(opcode, data, count, initiator, vs, g)))
+        return;
+    Rhi::PipelineDesc& desc = g.desc;
     if (!EnsureTargets())
         return;
     if (const uint32_t pitch = R(RB_SURFACE_INFO) & 0x3FFF; pitch != kRenderWidth)
@@ -565,7 +840,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         return; // VERIFIED_NOOP: an empty scissor rectangle draws nothing.
 
     char name[96];
-    snprintf(name, sizeof(name), "Draw %u: prim %u, %zu vertices, VS %04llX PS %04llX", m_draw_in_frame, prim, indices.size(),
+    snprintf(name, sizeof(name), "Draw %u: prim %u, %u vertices, VS %04llX PS %04llX", m_draw_in_frame, prim, g.count,
              static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
     Rhi::ScopedMarker marker(*m_device, name);
     m_device->SetRenderTarget(*m_rt, m_depth.get());
@@ -575,15 +850,24 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     m_device->SetConstants(Rhi::ConstantBlock::Vertex, vs_constants, sizeof(vs_constants));
     m_device->SetConstants(Rhi::ConstantBlock::Pixel, ps_constants, sizeof(ps_constants));
     m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
-    for (uint32_t s = 0; s < streams.size(); s++)
-        m_device->SetVertexBuffer(s, streams[s].data.data(), uint32_t(streams[s].data.size()), streams[s].stride);
-    if (indexed)
+    if (g.gpu)
     {
-        m_device->SetIndexBuffer(indices.data(), uint32_t(indices.size() * 4), true);
-        m_device->DrawIndexed(uint32_t(indices.size()));
+        for (uint32_t s = 0; s < g.gpu_streams.size(); s++)
+            m_device->SetVertexBuffer(s, *g.gpu_streams[s].buffer, 0, g.gpu_streams[s].buffer->Size(), g.gpu_streams[s].stride);
+        if (g.gpu_index != nullptr)
+            m_device->SetIndexBuffer(*g.gpu_index, 0, g.gpu_index->Size(), g.gpu_index32);
     }
     else
-        m_device->Draw(uint32_t(indices.size()));
+    {
+        for (uint32_t s = 0; s < g.cpu_streams.size(); s++)
+            m_device->SetVertexBuffer(s, g.cpu_streams[s].data(), uint32_t(g.cpu_streams[s].size()), g.cpu_strides[s]);
+        if (g.indexed)
+            m_device->SetIndexBuffer(g.cpu_indices.data(), uint32_t(g.cpu_indices.size() * 4), true);
+    }
+    if (g.indexed)
+        m_device->DrawIndexed(g.count);
+    else
+        m_device->Draw(g.count);
     m_frame.rendered++;
 }
 

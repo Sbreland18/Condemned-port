@@ -14,6 +14,7 @@
 #include "xenos_shader.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -84,6 +85,40 @@ private:
     uint32_t BindTexture(uint32_t fetch_constant, uint32_t& sampler); // bindless index of the texture
     void LogOnce(const char* format, ...);
 
+    struct GuestBuffer
+    {
+        std::unique_ptr<Rhi::Buffer> buffer;
+        uint64_t hash = 0;
+        uint64_t checked_frame = ~0ull;
+        uint32_t version = 0;
+        uint32_t max_index = 0; // index buffers
+    };
+    struct Geometry
+    {
+        Rhi::PipelineDesc desc; // elements and topology
+        bool gpu = false, indexed = false;
+        uint32_t count = 0;     // vertices or indices to draw
+        // gpu: cached buffers
+        struct Stream
+        {
+            Rhi::Buffer* buffer;
+            uint32_t stride;
+        };
+        std::vector<Stream> gpu_streams;
+        Rhi::Buffer* gpu_index = nullptr;
+        bool gpu_index32 = false;
+        // cpu: per-draw data
+        std::vector<std::vector<uint8_t>> cpu_streams;
+        std::vector<uint32_t> cpu_strides;
+        std::vector<uint32_t> cpu_indices;
+    };
+    bool CpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs, Geometry& g);
+    bool GpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs, Geometry& g);
+    bool RefreshGuestBuffer(GuestBuffer& e, const uint8_t* src, uint32_t size, const char* name,
+                            const std::function<void(std::vector<uint8_t>&)>& build);
+    static bool ConvertVertexElement(const MicrocodeVertexFetch& f, const uint8_t* src, uint32_t endian, float out[4]);
+    static uint32_t VertexElementBytes(uint32_t format);
+
     struct GuestTexture
     {
         std::unique_ptr<Rhi::Texture> texture;
@@ -99,7 +134,7 @@ private:
     {
         uint32_t draws = 0;
         uint32_t indices = 0;
-        uint32_t rendered = 0, resolves = 0;
+        uint32_t rendered = 0, resolves = 0, buffer_uploads = 0, texture_uploads = 0;
         std::map<uint32_t, uint32_t> prim_types;   // primitive type -> draws
         std::map<uint32_t, uint32_t> other_ops;    // opcode -> packets not yet interpreted
         std::map<std::pair<uint64_t, uint64_t>, uint32_t> shader_pairs; // (VS hash, PS hash) -> draws
@@ -123,6 +158,7 @@ private:
     std::unique_ptr<Rhi::Texture> m_depth;                                // logical eDRAM depth-stencil target
     bool EnsureTargets();
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, GuestTexture> m_guest_textures; // by base + fetch constant
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, GuestBuffer> m_guest_buffers; // kind, phys, size/count, flags, layout
     std::map<uint32_t, ResolvedTexture> m_resolved;                       // by physical base
     std::map<std::string, std::unique_ptr<Rhi::Pipeline>> m_pipelines;    // by pipeline description
     std::set<std::string> m_logged_once;

@@ -85,6 +85,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/xenos_shader.cpp
     )
     target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    target_include_directories(CondemnedGpu SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
     target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuD3D12)
 
     add_executable(Condemned condemned_main.cpp)

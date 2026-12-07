@@ -223,6 +223,16 @@ float4 main(V i) : SV_Target
         std::vector<std::pair<Rhi::Swizzle, uint32_t>> views; // bindless SRV indices
     };
 
+    class D3D12Buffer final : public Rhi::Buffer
+    {
+    public:
+        uint32_t Size() const override { return size; }
+
+        ComPtr<ID3D12Resource> resource;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+        uint32_t size = 0;
+    };
+
     class D3D12Pipeline final : public Rhi::Pipeline
     {
     public:
@@ -547,6 +557,53 @@ float4 main(V i) : SV_Target
             return index;
         }
 
+        std::unique_ptr<Rhi::Buffer> CreateBuffer(uint32_t size, const char* name) override
+        {
+            auto b = std::make_unique<D3D12Buffer>();
+            b->size = size;
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            const D3D12_RESOURCE_DESC rd = BufferDesc(std::max<uint32_t>(size, 4));
+            if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                         IID_PPV_ARGS(&b->resource)),
+                       "CreateCommittedResource (buffer)"))
+                return nullptr;
+            b->resource->SetName(Widen(name).c_str());
+            return b;
+        }
+
+        void UploadBuffer(Rhi::Buffer& buffer, uint32_t offset, const void* data, uint32_t size) override
+        {
+            auto& b = static_cast<D3D12Buffer&>(buffer);
+            Upload u;
+            if (size == 0 || offset + uint64_t(size) > b.size || !EnsureOpen() || !Allocate(size, 16, u))
+                return;
+            memcpy(u.cpu, data, size);
+            Use(b, D3D12_RESOURCE_STATE_COPY_DEST);
+            m_list->CopyBufferRegion(b.resource.Get(), offset, u.resource, u.offset, size);
+        }
+
+        void SetVertexBuffer(uint32_t slot, Rhi::Buffer& buffer, uint32_t offset, uint32_t size, uint32_t stride) override
+        {
+            auto& b = static_cast<D3D12Buffer&>(buffer);
+            if (!EnsureOpen())
+                return;
+            Use(b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+            const D3D12_VERTEX_BUFFER_VIEW view{b.resource->GetGPUVirtualAddress() + offset, size, stride};
+            m_list->IASetVertexBuffers(slot, 1, &view);
+        }
+
+        void SetIndexBuffer(Rhi::Buffer& buffer, uint32_t offset, uint32_t size, bool index32) override
+        {
+            auto& b = static_cast<D3D12Buffer&>(buffer);
+            if (!EnsureOpen())
+                return;
+            Use(b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+            const D3D12_INDEX_BUFFER_VIEW view{b.resource->GetGPUVirtualAddress() + offset, size,
+                                               index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
+            m_list->IASetIndexBuffer(&view);
+        }
+
         std::unique_ptr<Rhi::Pipeline> CreatePipeline(const Rhi::PipelineDesc& desc) override
         {
             auto p = std::make_unique<D3D12Pipeline>();
@@ -723,6 +780,7 @@ float4 main(V i) : SV_Target
             D3D12_GPU_VIRTUAL_ADDRESS upload_gpu = 0;
             uint64_t upload_used = 0;
             uint64_t fence_value = 0;
+            std::vector<ComPtr<ID3D12Resource>> overflow; // upload buffers beyond the ring
         };
 
         struct Upload
@@ -752,6 +810,27 @@ float4 main(V i) : SV_Target
             b.Transition.StateBefore = before;
             b.Transition.StateAfter = after;
             m_list->ResourceBarrier(1, &b);
+        }
+
+        void Use(D3D12Buffer& b, D3D12_RESOURCE_STATES state)
+        {
+            if (b.state == state)
+                return;
+            Barrier(b.resource.Get(), b.state, state);
+            b.state = state;
+        }
+
+        static D3D12_RESOURCE_DESC BufferDesc(uint64_t size)
+        {
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = size;
+            rd.Height = 1;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            return rd;
         }
 
         void Use(D3D12Texture& t, D3D12_RESOURCE_STATES state)
@@ -805,6 +884,7 @@ float4 main(V i) : SV_Target
                 !Check(m_list->Reset(f.allocator.Get(), nullptr), "CommandList::Reset"))
                 return false;
             f.upload_used = 0;
+            f.overflow.clear();
             m_open = true;
             PIXBeginEvent(m_list.Get(), "Frame");
             ID3D12DescriptorHeap* heaps[] = {m_srv_heap.Get(), m_sampler_heap.Get()};
@@ -827,11 +907,27 @@ float4 main(V i) : SV_Target
             const uint64_t offset = (f.upload_used + alignment - 1) & ~(alignment - 1);
             if (offset + size > kUploadRingSize)
             {
+                // Ring full: a dedicated upload buffer that lives until this frame slot is reused.
                 if (!m_ring_full_logged)
-                    LOG_GPU(ERROR, "D3D12: frame upload memory (%llu MB) exhausted; dropping uploads",
+                    LOG_GPU(INFO, "D3D12: frame upload ring (%llu MB) full; using extra upload buffers this frame",
                             static_cast<unsigned long long>(kUploadRingSize >> 20));
                 m_ring_full_logged = true;
-                return false;
+                D3D12_HEAP_PROPERTIES heap{};
+                heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+                const D3D12_RESOURCE_DESC rd = BufferDesc(std::max<uint64_t>(size, 4));
+                ComPtr<ID3D12Resource> resource;
+                void* cpu = nullptr;
+                if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                             nullptr, IID_PPV_ARGS(&resource)),
+                           "CreateCommittedResource (overflow upload)") ||
+                    !Check(resource->Map(0, nullptr, &cpu), "Map (overflow upload)"))
+                    return false;
+                out.cpu = static_cast<uint8_t*>(cpu);
+                out.gpu = resource->GetGPUVirtualAddress();
+                out.resource = resource.Get();
+                out.offset = 0;
+                f.overflow.push_back(std::move(resource));
+                return true;
             }
             f.upload_used = offset + size;
             out.cpu = f.upload_cpu + offset;

@@ -72,6 +72,14 @@ namespace Rhi
         virtual Format GetFormat() const = 0;
     };
 
+    // GPU buffer for vertex and index data that stays valid across frames.
+    class Buffer
+    {
+    public:
+        virtual ~Buffer() = default;
+        virtual uint32_t Size() const = 0;
+    };
+
     enum class Filter : uint8_t { Point, Linear };
     enum class AddressMode : uint8_t { Wrap, Mirror, Clamp, Border };
     struct SamplerDesc
@@ -162,6 +170,10 @@ namespace Rhi
         virtual void UploadTexture(Texture& texture, const void* data, uint32_t row_pitch) = 0;
         virtual uint32_t TextureIndex(Texture& texture, const Swizzle& swizzle) = 0;
         virtual uint32_t SamplerIndex(const SamplerDesc& desc) = 0;
+        virtual std::unique_ptr<Buffer> CreateBuffer(uint32_t size, const char* name) = 0;
+        // Replace size bytes at offset (copied through the frame's upload memory, ordered with
+        // the draws recorded around it).
+        virtual void UploadBuffer(Buffer& buffer, uint32_t offset, const void* data, uint32_t size) = 0;
         virtual std::unique_ptr<Pipeline> CreatePipeline(const PipelineDesc& desc) = 0;
 
         // Render target operations.
@@ -179,6 +191,8 @@ namespace Rhi
         virtual void SetConstants(ConstantBlock block, const void* data, uint32_t size) = 0;
         virtual void SetVertexBuffer(uint32_t slot, const void* data, uint32_t size, uint32_t stride) = 0;
         virtual void SetIndexBuffer(const void* data, uint32_t size, bool index32) = 0;
+        virtual void SetVertexBuffer(uint32_t slot, Buffer& buffer, uint32_t offset, uint32_t size, uint32_t stride) = 0;
+        virtual void SetIndexBuffer(Buffer& buffer, uint32_t offset, uint32_t size, bool index32) = 0;
         virtual void Draw(uint32_t vertex_count) = 0;
         virtual void DrawIndexed(uint32_t index_count) = 0;
     };
