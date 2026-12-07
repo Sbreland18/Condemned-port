@@ -39,12 +39,40 @@ if(CONDEMNED_RHI_D3D12)
     set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
     add_subdirectory(thirdparty/SDL EXCLUDE_FROM_ALL)
 
+    # Shader translator: the XenosRecomp fork's recompiler (submodule tools/XenosRecomp,
+    # branch condemned), built from its sources as a third-party library (its own warning
+    # settings are not ours: -w). Its precompiled header pch.h pulls in fmt and the headers
+    # of its other dependencies; only fmt is linked.
+    set(XENOS_RECOMP_DIR "${PROJECT_SOURCE_DIR}/tools/XenosRecomp")
+    if(NOT TARGET fmt::fmt)
+        add_subdirectory("${XENOS_RECOMP_DIR}/thirdparty/fmt" "${CMAKE_BINARY_DIR}/thirdparty/fmt" EXCLUDE_FROM_ALL)
+    endif()
+    add_library(CondemnedXenosRecomp STATIC
+        "${XENOS_RECOMP_DIR}/XenosRecomp/microcode_container.cpp"
+        "${XENOS_RECOMP_DIR}/XenosRecomp/shader_recompiler.cpp"
+    )
+    target_include_directories(CondemnedXenosRecomp SYSTEM PUBLIC
+        "${XENOS_RECOMP_DIR}/XenosRecomp"
+        "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
+        "${XENOS_RECOMP_DIR}/thirdparty/smol-v/source"
+        "${XENOS_RECOMP_DIR}/thirdparty/xxHash"
+        "${XENOS_RECOMP_DIR}/thirdparty/zstd/lib")
+    target_link_libraries(CondemnedXenosRecomp PUBLIC fmt::fmt)
+    target_compile_definitions(CondemnedXenosRecomp PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    target_precompile_headers(CondemnedXenosRecomp PRIVATE "${XENOS_RECOMP_DIR}/XenosRecomp/pch.h")
+    target_compile_options(CondemnedXenosRecomp PRIVATE -w)
+    if(TARGET fmt)
+        target_compile_options(fmt PRIVATE -w)
+    endif()
+
     # D3D12 RHI backend: the only target that includes D3D12/DXGI headers or links their
     # libraries (CLAUDE.md §2, RHI boundary). A Vulkan backend would be a sibling target.
     add_library(CondemnedGpuD3D12 STATIC
         gpu/d3d12/d3d12_device.cpp
+        gpu/d3d12/d3d12_shader_compiler.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc")
     target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel d3d12 dxgi dxguid)
 
     # API-neutral renderer: RHI backend selection, command processor, presenter.
@@ -52,12 +80,20 @@ if(CONDEMNED_RHI_D3D12)
         gpu/command_processor.cpp
         gpu/presenter.cpp
         gpu/rhi.cpp
+        gpu/xenos_shader.cpp
     )
     target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
-    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel SDL3::SDL3-static PRIVATE CondemnedGpuD3D12)
+    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuD3D12)
 
     add_executable(Condemned condemned_main.cpp)
     target_link_libraries(Condemned PRIVATE CondemnedGpu)
+    # The DirectX Shader Compiler (Microsoft-signed binaries from the XenosRecomp submodule)
+    # is loaded at run time from the executable's folder.
+    add_custom_command(TARGET Condemned POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxcompiler.dll"
+            "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxil.dll"
+            "$<TARGET_FILE_DIR:Condemned>")
 endif()
 
 # Boot tests (Phase 1 definition of done). They run the real title, so they need the local

@@ -3,6 +3,8 @@
 // on the GPU command-processor thread when it reaches each VdSwap. Options and exit codes as
 // in runtime/kernel/runner.cpp (no watchdog unless --timeout is given), plus:
 //   --gpu-validation   enable the RHI backend's debug/validation layer (D3D12 debug layer)
+//   --trace-draws N    log every draw's GPU state for the first N frames
+//   --shader-dump DIR  write each translated shader's HLSL to DIR
 // Closing the window ends the process with exit code 0.
 
 #include "command_processor.h"
@@ -16,6 +18,7 @@
 #include <SDL3/SDL_main.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 #define WIN32_LEAN_AND_MEAN
@@ -24,15 +27,28 @@
 
 int main(int argc, char** argv)
 {
+    // Options of the windowed runner only: removed before Runner::Load parses the rest.
     bool gpu_validation = false;
-    for (int i = 1; i < argc; i++)
+    uint32_t trace_draw_frames = 0;
+    const char* shader_dump_dir = "";
+    for (int i = 1; i < argc;)
+    {
+        int consumed = 0;
         if (strcmp(argv[i], "--gpu-validation") == 0)
+            gpu_validation = true, consumed = 1;
+        else if (strcmp(argv[i], "--trace-draws") == 0 && i + 1 < argc)
+            trace_draw_frames = uint32_t(strtoul(argv[i + 1], nullptr, 10)), consumed = 2;
+        else if (strcmp(argv[i], "--shader-dump") == 0 && i + 1 < argc)
+            shader_dump_dir = argv[i + 1], consumed = 2;
+        if (consumed == 0)
         {
-            gpu_validation = true;
-            argv[i] = argv[argc - 1]; // remove it before Runner::Load parses the rest
-            argc--;
-            i--;
+            i++;
+            continue;
         }
+        for (int k = i; k + consumed < argc; k++)
+            argv[k] = argv[k + consumed];
+        argc -= consumed;
+    }
 
     uint32_t entry = 0;
     if (const int code = Runner::Load(argc, argv, "Condemned (windowed)", 0, &entry); code != 0)
@@ -42,7 +58,9 @@ int main(int argc, char** argv)
     Presenter presenter;
     if (!presenter.Init(1280, 720, gpu_validation))
         return 5;
-    CommandProcessor command_processor;
+    CommandProcessor command_processor(&presenter.GetDevice());
+    command_processor.SetDrawTrace(trace_draw_frames);
+    command_processor.SetShaderDumpDir(shader_dump_dir);
     command_processor.IndexImageShaders();
     Video::SetCommandSink(&command_processor);
     Video::SetSwapHandler([&](const Video::SwapInfo& swap) {

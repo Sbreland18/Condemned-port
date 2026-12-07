@@ -1,0 +1,96 @@
+// HLSL -> DXIL for the D3D12 backend, with the DirectX Shader Compiler that XenosRecomp ships
+// (tools/XenosRecomp/thirdparty/dxc-bin, Microsoft-signed dxcompiler.dll and dxil.dll, copied
+// next to the executable at build time). dxil.dll signs the output, which D3D12 requires.
+// Options as XenosRecomp's own DXIL build (dxc_compiler.cpp), minus the library target.
+
+#include "d3d12_backend.h"
+#include "log.h"
+
+#include <mutex>
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define NOGDI
+#include <windows.h>
+#include <objidl.h> // IStream, excluded by WIN32_LEAN_AND_MEAN
+#include <dxcapi.h>
+#include <wrl/client.h>
+
+using Microsoft::WRL::ComPtr;
+
+namespace
+{
+    std::mutex g_mutex;
+    bool g_tried = false;
+    ComPtr<IDxcCompiler3> g_compiler;
+
+    bool LoadCompiler()
+    {
+        if (g_tried)
+            return g_compiler != nullptr;
+        g_tried = true;
+        HMODULE module = LoadLibraryExW(L"dxcompiler.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+        if (module == nullptr)
+        {
+            LOG_GPU(ERROR, "dxcompiler.dll not found next to the executable: shaders cannot be compiled");
+            return false;
+        }
+        auto create = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
+        if (create == nullptr || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&g_compiler))))
+        {
+            LOG_GPU(ERROR, "DxcCreateInstance failed: shaders cannot be compiled");
+            g_compiler.Reset();
+            return false;
+        }
+        return true;
+    }
+}
+
+bool Rhi::CompileD3D12Shader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error)
+{
+    std::lock_guard lock(g_mutex);
+    bytecode.clear();
+    if (!LoadCompiler())
+    {
+        error = "no shader compiler";
+        return false;
+    }
+    DxcBuffer source{};
+    source.Ptr = hlsl.data();
+    source.Size = hlsl.size();
+    source.Encoding = DXC_CP_UTF8;
+    const wchar_t* args[] = {
+        pixel ? L"-T ps_6_0" : L"-T vs_6_0",
+        L"-HV 2021",
+        L"-all-resources-bound",
+        L"-Wno-ignored-attributes",
+        L"-Qstrip_reflect",
+        L"-Qstrip_debug",
+    };
+    ComPtr<IDxcResult> result;
+    if (FAILED(g_compiler->Compile(&source, args, UINT(std::size(args)), nullptr, IID_PPV_ARGS(&result))))
+    {
+        error = "IDxcCompiler3::Compile failed";
+        return false;
+    }
+    HRESULT status = E_FAIL;
+    result->GetStatus(&status);
+    if (FAILED(status))
+    {
+        ComPtr<IDxcBlobUtf8> errors;
+        if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr)) && errors != nullptr)
+            error.assign(errors->GetStringPointer(), errors->GetStringLength());
+        else
+            error = "compilation failed";
+        return false;
+    }
+    ComPtr<IDxcBlob> object;
+    if (FAILED(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr)) || object == nullptr)
+    {
+        error = "no DXIL output";
+        return false;
+    }
+    const auto* p = static_cast<const uint8_t*>(object->GetBufferPointer());
+    bytecode.assign(p, p + object->GetBufferSize());
+    return true;
+}

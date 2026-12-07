@@ -28,6 +28,9 @@ public:
     // Present the frame for one swap. Called on the GPU command-processor thread.
     void OnSwap(const Video::SwapInfo& swap);
 
+    // The device (valid after a successful Init).
+    Rhi::Device& GetDevice() { return *m_device; }
+
 private:
     SDL_Window* m_window = nullptr;
     std::unique_ptr<Rhi::Device> m_device;

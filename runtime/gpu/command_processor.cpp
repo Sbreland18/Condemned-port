@@ -9,7 +9,12 @@
 
 #include <ppc_config.h>
 
+#include <algorithm>
+
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace
@@ -33,6 +38,30 @@ namespace
         case 4: return 0x2000; // registers
         default: return 0xFFFFFFFF;
         }
+    }
+
+    // Xenos registers read per draw (indices as in Xenia's register_table.inc).
+    namespace Reg
+    {
+        constexpr uint32_t RB_SURFACE_INFO = 0x2000, RB_COLOR_INFO = 0x2001, RB_DEPTH_INFO = 0x2002;
+        constexpr uint32_t PA_SC_WINDOW_OFFSET = 0x2080, PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082;
+        constexpr uint32_t RB_COLOR_MASK = 0x2104;
+        constexpr uint32_t PA_CL_VPORT_XSCALE = 0x210F; // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
+        constexpr uint32_t SQ_PROGRAM_CNTL = 0x2180, SQ_CONTEXT_MISC = 0x2181;
+        constexpr uint32_t RB_DEPTHCONTROL = 0x2200, RB_BLENDCONTROL0 = 0x2201, RB_COLORCONTROL = 0x2202;
+        constexpr uint32_t PA_SU_SC_MODE_CNTL = 0x2205, PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208;
+        constexpr uint32_t PA_SU_VTX_CNTL = 0x2302;
+        constexpr uint32_t RB_COPY_CONTROL = 0x2318, RB_COPY_DEST_BASE = 0x2319, RB_COPY_DEST_PITCH = 0x231A,
+                           RB_COPY_DEST_INFO = 0x231B;
+        constexpr uint32_t FETCH_CONSTANTS = 0x4800; // 32 x 6 dwords; vertex fetch constant n at +2n
+    }
+
+    float RegFloat(uint32_t index)
+    {
+        const uint32_t v = Video::ReadRegister(index);
+        float f;
+        memcpy(&f, &v, sizeof(f));
+        return f;
     }
 
     uint64_t HashDwords(const uint32_t* dwords, uint32_t count)
@@ -185,6 +214,114 @@ void CommandProcessor::Draw(uint32_t opcode, const uint32_t* data, uint32_t coun
     m_frame.indices += initiator >> 16;
     m_frame.prim_types[initiator & 0x3F]++;
     m_frame.shader_pairs[{m_vs, m_ps}]++;
+
+    // SQ_PROGRAM_CNTL (Xenia registers.h): vs_export_count bits 20-23 and ps_num_reg bits 8-13,
+    // both minus one; param_gen bit 18 with SQ_CONTEXT_MISC.param_gen_pos (bits 8-15) gives
+    // the pixel shader register that receives the pixel position.
+    const CompiledShader* vs = nullptr;
+    if (m_device != nullptr && m_vs != 0 && m_ps != 0)
+    {
+        const uint32_t program = Video::ReadRegister(Reg::SQ_PROGRAM_CNTL);
+        const uint32_t interpolators = std::min({((program >> 20) & 0xF) + 1, ((program >> 8) & 0x3F) + 1, 16u});
+        const uint32_t sv_pos = (program & (1u << 18)) != 0 ? (Video::ReadRegister(Reg::SQ_CONTEXT_MISC) >> 8) & 0xFF : 0xFF;
+        vs = &GetCompiledShader(false, m_vs, 0, 0xFF);
+        GetCompiledShader(true, m_ps, interpolators, sv_pos);
+    }
+    if (m_frames < m_trace_frames)
+        TraceDraw(opcode, data, count, initiator, vs);
+    m_draw_in_frame++;
+}
+
+const CommandProcessor::CompiledShader& CommandProcessor::GetCompiledShader(bool pixel, uint64_t hash, uint32_t interpolators,
+                                                                            uint32_t sv_pos)
+{
+    auto [it, inserted] = m_compiled.try_emplace({pixel, hash, interpolators, sv_pos});
+    CompiledShader& c = it->second;
+    if (!inserted)
+        return c;
+    const auto shader = m_shaders.find(hash);
+    if (shader == m_shaders.end())
+        return c;
+    const auto& microcode = shader->second.microcode;
+    std::string error;
+    if (!XenosShader::Translate(microcode.data(), uint32_t(microcode.size()), pixel, interpolators, sv_pos, c.translation, error))
+    {
+        m_compiled_failed++;
+        LOG_GPU(ERROR, "%s shader %016llX: translation failed: %s", pixel ? "Pixel" : "Vertex",
+                static_cast<unsigned long long>(hash), error.c_str());
+        return c;
+    }
+    if (!m_shader_dump_dir.empty())
+    {
+        char name[64];
+        snprintf(name, sizeof(name), "%016llX_%s_i%u_p%u.hlsl", static_cast<unsigned long long>(hash), pixel ? "ps" : "vs",
+                 interpolators, sv_pos);
+        std::error_code ec;
+        std::filesystem::create_directories(m_shader_dump_dir, ec);
+        std::ofstream(std::filesystem::path(m_shader_dump_dir) / name, std::ios::binary) << c.translation.hlsl;
+    }
+    if (!m_device->CompileShader(c.translation.hlsl, pixel, c.bytecode, error))
+    {
+        m_compiled_failed++;
+        LOG_GPU(ERROR, "%s shader %016llX: HLSL compilation failed:\n%s", pixel ? "Pixel" : "Vertex",
+                static_cast<unsigned long long>(hash), error.c_str());
+        return c;
+    }
+    c.ok = true;
+    m_compiled_ok++;
+    LOG_GPU(INFO, "%s shader %016llX compiled (%u interpolators, position register %u): %zu bytes; %u compiled, %u failed",
+            pixel ? "Pixel" : "Vertex", static_cast<unsigned long long>(hash), interpolators, sv_pos, c.bytecode.size(),
+            m_compiled_ok, m_compiled_failed);
+    return c;
+}
+
+void CommandProcessor::TraceDraw(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader* vs)
+{
+    using namespace Reg;
+    auto r = [](uint32_t index) { return Video::ReadRegister(index); };
+    std::string line;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "Draw %llu.%u: op %02X prim %u src %u idx32 %u count %u", static_cast<unsigned long long>(m_frames + 1),
+             m_draw_in_frame, opcode, initiator & 0x3F, (initiator >> 6) & 3, (initiator >> 11) & 1, initiator >> 16);
+    line += buf;
+    if (opcode == PM4_DRAW_INDX && ((initiator >> 6) & 3) == 0 && count >= 4)
+    {
+        snprintf(buf, sizeof(buf), " ib %08X size %u endian %u", data[2], data[3] & 0xFFFFFF, data[3] >> 30);
+        line += buf;
+    }
+    snprintf(buf, sizeof(buf), " | VS %016llX PS %016llX prog %08X misc %08X",
+             static_cast<unsigned long long>(m_vs), static_cast<unsigned long long>(m_ps), r(SQ_PROGRAM_CNTL), r(SQ_CONTEXT_MISC));
+    line += buf;
+    snprintf(buf, sizeof(buf), " | mode %X surf %08X color %08X depth %08X mask %08X blend %08X zctl %08X cctl %08X sc %08X",
+             r(RB_MODECONTROL), r(RB_SURFACE_INFO), r(RB_COLOR_INFO), r(RB_DEPTH_INFO), r(RB_COLOR_MASK), r(RB_BLENDCONTROL0),
+             r(RB_DEPTHCONTROL), r(RB_COLORCONTROL), r(PA_SU_SC_MODE_CNTL));
+    line += buf;
+    snprintf(buf, sizeof(buf), " | vte %08X vtx %08X vport %g %g %g %g %g %g win %08X %08X %08X", r(PA_CL_VTE_CNTL), r(PA_SU_VTX_CNTL),
+             RegFloat(PA_CL_VPORT_XSCALE), RegFloat(PA_CL_VPORT_XSCALE + 1), RegFloat(PA_CL_VPORT_XSCALE + 2),
+             RegFloat(PA_CL_VPORT_XSCALE + 3), RegFloat(PA_CL_VPORT_XSCALE + 4), RegFloat(PA_CL_VPORT_XSCALE + 5),
+             r(PA_SC_WINDOW_OFFSET), r(PA_SC_WINDOW_SCISSOR_TL), r(PA_SC_WINDOW_SCISSOR_BR));
+    line += buf;
+    snprintf(buf, sizeof(buf), " | copy %08X base %08X pitch %08X info %08X", r(RB_COPY_CONTROL), r(RB_COPY_DEST_BASE),
+             r(RB_COPY_DEST_PITCH), r(RB_COPY_DEST_INFO));
+    line += buf;
+    if (vs != nullptr)
+        for (const auto& f : vs->translation.vertex_fetches)
+        {
+            snprintf(buf, sizeof(buf), " | vf%u c%u %08X %08X fmt %u off %u stride %u%s%s%s", f.usageIndex, f.fetchConstant,
+                     r(FETCH_CONSTANTS + 2 * f.fetchConstant), r(FETCH_CONSTANTS + 2 * f.fetchConstant + 1), f.format, f.offset,
+                     f.stride, f.isSigned ? " signed" : "", f.isInteger ? " int" : "", f.isMini ? " mini" : "");
+            line += buf;
+        }
+    for (uint32_t t = 0; t < 4; t++)
+    {
+        const uint32_t base = FETCH_CONSTANTS + 6 * t;
+        if ((r(base) & 3) != 2) // fetch constant type 2 = texture
+            continue;
+        snprintf(buf, sizeof(buf), " | tf%u %08X %08X %08X %08X %08X %08X", t, r(base), r(base + 1), r(base + 2), r(base + 3),
+                 r(base + 4), r(base + 5));
+        line += buf;
+    }
+    LOG_GPU(INFO, "%s", line.c_str());
 }
 
 void CommandProcessor::EndFrame(uint64_t swap_index)
@@ -215,4 +352,5 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         m_last_logged = m_frame;
     }
     m_frame = {};
+    m_draw_in_frame = 0;
 }

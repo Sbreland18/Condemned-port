@@ -247,6 +247,11 @@ namespace
             return true;
         }
 
+        bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error) override
+        {
+            return Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error);
+        }
+
     private:
         struct Frame
         {

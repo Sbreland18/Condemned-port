@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace Rhi
 {
@@ -36,6 +37,11 @@ namespace Rhi
 
         // Resize the back buffers (outside BeginFrame/EndFrame). False on failure (logged).
         virtual bool Resize(uint32_t width, uint32_t height) = 0;
+
+        // Compile HLSL (XenosRecomp output with xenos_shader_common.h) to this backend's
+        // bytecode. Thread-safe. False with the compiler's messages in error.
+        virtual bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode,
+                                   std::string& error) = 0;
     };
 
     // RAII debug marker: the RHI-level PIXScopedEvent.

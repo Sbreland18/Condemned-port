@@ -1,0 +1,26 @@
+#pragma once
+// Translation of Xenos shader microcode to HLSL with the XenosRecomp fork
+// (tools/XenosRecomp, branch condemned). The command processor only sees microcode, so the
+// shader goes through XenosRecomp's synthesised-container path, which gives every shader the
+// generic interface described in xenos_shader_common.h. API-neutral: compiling the HLSL is
+// the RHI backend's job.
+
+#include <microcode_container.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace XenosShader
+{
+    struct Translation
+    {
+        std::string hlsl;
+        std::vector<MicrocodeVertexFetch> vertex_fetches; // vertex shaders: TEXCOORDn inputs
+    };
+
+    // interpolator_count: pixel shaders only (registers r0..r[n-1] receive TEXCOORD0..n-1).
+    // sv_pos_register: pixel shader register that receives the pixel position, 0xFF for none.
+    bool Translate(const uint32_t* microcode, uint32_t dwords, bool pixel, uint32_t interpolator_count,
+                   uint32_t sv_pos_register, Translation& out, std::string& error);
+}
