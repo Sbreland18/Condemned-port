@@ -136,6 +136,7 @@ namespace
     std::unordered_map<uint32_t, std::shared_ptr<Thread>> g_threads;   // thread id -> thread
     uint32_t g_next_handle = Kernel::kFirstObjectHandle;
     std::atomic<uint32_t> g_next_thread_id{1};
+    HANDLE g_main_thread_host = nullptr; // host thread of the title's first guest thread
 
     thread_local Thread* t_thread = nullptr;
 
@@ -378,15 +379,26 @@ namespace Kernel
         return g_handles.erase(handle) != 0;
     }
 
-    bool RunMainThread(uint32_t entry, uint32_t timeout_ms)
+    bool StartMainThread(uint32_t entry)
     {
         auto t = CreateThreadObject(entry, 0, 0, 1024 * 1024, false, kMainHostStackSize);
         if (t == nullptr)
-            return true;
+            return false;
         AddHandle(t);
+        g_main_thread_host = t->host;
         LOG_KERNEL(INFO, "Main thread %u: entry 0x%08X, stack 0x%08X-0x%08X, r13 placeholder 0x%08X (zeroed)", t->id,
                    entry, t->stack, t->stack + t->stack_size, t->pcr);
-        return WaitForSingleObject(t->host, timeout_ms) != WAIT_TIMEOUT;
+        return true;
+    }
+
+    bool WaitMainThread(uint32_t timeout_ms)
+    {
+        return g_main_thread_host == nullptr || WaitForSingleObject(g_main_thread_host, timeout_ms) != WAIT_TIMEOUT;
+    }
+
+    bool RunMainThread(uint32_t entry, uint32_t timeout_ms)
+    {
+        return !StartMainThread(entry) || WaitMainThread(timeout_ms);
     }
 
     void LogAllThreads()

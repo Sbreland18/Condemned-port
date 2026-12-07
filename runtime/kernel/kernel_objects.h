@@ -35,6 +35,11 @@ namespace Kernel
     // Start the title: runs `entry` (no arguments) as the first guest thread and returns
     // when it exits or after `timeout_ms` (returns false on timeout).
     bool RunMainThread(uint32_t entry, uint32_t timeout_ms);
+    // The same in two steps, for runners whose host main thread has other work (the windowed
+    // runner pumps window events): StartMainThread returns false if the thread could not be
+    // created; WaitMainThread returns true once the guest main thread has exited.
+    bool StartMainThread(uint32_t entry);
+    bool WaitMainThread(uint32_t timeout_ms);
 
     // Start a runtime-driven guest thread: a host function that runs with its own guest
     // context, stack and r13 block (e.g. to deliver GPU interrupts into guest callbacks).

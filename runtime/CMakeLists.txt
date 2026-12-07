@@ -13,6 +13,7 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_io.cpp
     kernel/kernel_objects.cpp
     kernel/kernel_video.cpp
+    kernel/runner.cpp
     kernel/vfs.cpp
 )
 target_include_directories(CondemnedKernel PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/kernel")

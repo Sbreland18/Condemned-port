@@ -26,6 +26,7 @@
 //   bit 0 of the register at guest 0x7FC86544 is set.
 // - The GPU hang check sub_826DEB98 fails after 2000 ms without read-pointer progress.
 
+#include "kernel_video.h"
 #include "guest_memory.h"
 #include "imports.h"
 #include "kernel_objects.h"
@@ -86,6 +87,11 @@ namespace
     constexpr uint32_t PM4_EVENT_WRITE_SHD = 0x58;
     constexpr uint32_t PM4_MEM_WRITE = 0x3D;
     constexpr uint32_t PM4_INTERRUPT = 0x54;
+    // Runtime-private type-3 opcode for the swap packet that VdSwap writes (not a hardware
+    // opcode; Xenia uses the same value, PM4_XE_SWAP, for the same purpose). Its first data
+    // dword is kSwapMagic, so a stray 0x64 packet is not mistaken for a swap.
+    constexpr uint32_t PM4_RUNTIME_SWAP = 0x64;
+    constexpr uint32_t kSwapMagic = 0x53574150; // 'SWAP'
 
     std::mutex g_mutex;
     uint32_t g_callback = 0, g_callback_user = 0;
@@ -94,6 +100,7 @@ namespace
     std::atomic<bool> g_gpu_running{false};
     std::atomic<uint64_t> g_vblanks{0};
     std::atomic<uint64_t> g_fences{0};
+    Video::SwapHandler g_swap_handler; // set before the title starts, read-only afterwards
 
     struct NullGpu
     {
@@ -313,6 +320,10 @@ namespace
             case PM4_WAIT_REG_MEM:
                 WaitRegMem(rd(at + 1), rd(at + 2), rd(at + 3), rd(at + 4));
                 break;
+            case PM4_RUNTIME_SWAP:
+                if (rd(at + 1) == kSwapMagic && g_swap_handler)
+                    g_swap_handler(Video::SwapInfo{rd(at + 2)});
+                break;
             case PM4_ME_INIT:
             case PM4_NOP:
                 break;
@@ -501,24 +512,35 @@ PPC_FUNC(__imp__VdIsHSIOTrainingSucceeded)
 // and afterwards moves the cursor to cursor + 256. Command writes are pre-incremented
 // (stwu rX,4(cursor), e.g. 0x826CD444), so the cursor is the last written dword and the
 // kernel owns the 64 dwords cursor + 4 ... cursor + 256 that the GPU will execute. The real
-// kernel writes its swap packet there; this runtime has no display, so it fills the space
-// with one PM4 NOP packet (type 3, opcode 0x10, 63 data dwords). A packet one dword short
-// leaves the last dword stale; boot 20 executed such a dword (0x10000042) as a 4097-register
-// type-0 write that overwrote SCRATCH_UMSK/ADDR and stalled the GPU callback handshake.
+// kernel writes its swap packet there. This runtime writes its own swap packet
+// (PM4_RUNTIME_SWAP: magic, swap number), which the command processor turns into a
+// Video::SwapHandler call in GPU order, and fills the rest with type-2 (one-dword) NOPs. All
+// 64 dwords must be written: boot 20 executed a stale 64th dword (0x10000042) as a
+// 4097-register type-0 write that overwrote SCRATCH_UMSK/ADDR and stalled the GPU callback
+// handshake.
 PPC_FUNC(__imp__VdSwap)
 {
     (void)base;
     IMPORT_ENTER(VdSwap);
     constexpr uint32_t kSwapDwords = 64;
+    constexpr uint32_t kType2Nop = 0x80000000;
     const uint32_t buffer = ctx.r3.u32;
-    GuestMemory::Write32(buffer, 0xC0000000u | ((kSwapDwords - 2) << 16) | (PM4_NOP << 8));
-    for (uint32_t i = 1; i < kSwapDwords; i++)
-        GuestMemory::Write32(buffer + 4 * i, 0);
     static std::atomic<uint64_t> swaps{0};
     const uint64_t n = swaps.fetch_add(1) + 1;
+    // Type-3 header: count field = data dwords - 1, so 2 data dwords -> 1.
+    GuestMemory::Write32(buffer, 0xC0000000u | (1u << 16) | (PM4_RUNTIME_SWAP << 8));
+    GuestMemory::Write32(buffer + 4, kSwapMagic);
+    GuestMemory::Write32(buffer + 8, uint32_t(n));
+    for (uint32_t i = 3; i < kSwapDwords; i++)
+        GuestMemory::Write32(buffer + 4 * i, kType2Nop);
     if (n <= 4 || n % 600 == 0)
         LOG_GPU(INFO, "VdSwap #%llu: buffer 0x%08X, r4=%08X r5=%08X (lr=%08X)", static_cast<unsigned long long>(n), buffer,
                 ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
     Kernel::NoteSwap(n);
     ctx.r3.u64 = 0;
+}
+
+void Video::SetSwapHandler(SwapHandler handler)
+{
+    g_swap_handler = std::move(handler);
 }
