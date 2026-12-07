@@ -239,29 +239,58 @@ bool CommandProcessor::ReadVertexBuffer(uint32_t fetch_constant, std::vector<uin
     return true;
 }
 
-// Guest buffer cache: a GPU copy of guest bytes, endian-swapped, refreshed when the bytes'
-// hash changes. Small buffers (dynamic geometry) are rehashed on every use; large ones once
-// per frame. Returns false if the bytes are not in allocated physical memory.
-bool CommandProcessor::RefreshGuestBuffer(GuestBuffer& e, const uint8_t* src, uint32_t size, const char* name,
-                                          const std::function<void(std::vector<uint8_t>&)>& build)
+// Guest buffer cache: a GPU copy of guest bytes (endian-swapped or converted), kept in chunks.
+// A draw checks the chunks it reads (first..last) against the hash of the guest bytes each was
+// uploaded from, and re-uploads the changed ones (consecutive ones in one copy). A chunk is
+// rehashed once per frame until it is seen to change, then on every use: the title rewrites
+// dynamic vertex rings between draws of one frame (the post-process passes draw from a 512 KB
+// ring), while its meshes share large static buffers.
+bool CommandProcessor::RefreshGuestChunks(GuestBuffer& e, uint32_t buffer_size, uint32_t chunks, uint32_t first, uint32_t last,
+                                          const char* name, const std::function<ChunkSource(uint32_t)>& source,
+                                          const std::function<void(uint32_t, std::vector<uint8_t>&)>& build)
 {
-    constexpr uint32_t kRehashEveryUse = 64 * 1024;
-    if (e.buffer != nullptr && e.checked_frame == m_frames && size > kRehashEveryUse)
-        return true;
-    const uint64_t hash = XXH3_64bits(src, size);
-    e.checked_frame = m_frames;
-    if (e.buffer != nullptr && hash == e.hash)
-        return true;
-    std::vector<uint8_t> bytes;
-    build(bytes);
-    if (e.buffer == nullptr || e.buffer->Size() != bytes.size())
-        e.buffer = m_device->CreateBuffer(uint32_t(bytes.size()), name);
-    if (e.buffer == nullptr)
-        return false;
-    m_device->UploadBuffer(*e.buffer, 0, bytes.data(), uint32_t(bytes.size()));
-    e.hash = hash;
-    e.version++;
-    m_frame.buffer_uploads++;
+    if (e.buffer == nullptr || e.buffer->Size() != buffer_size)
+    {
+        e.buffer = m_device->CreateBuffer(buffer_size, name);
+        e.chunks.assign(chunks, {});
+        if (e.buffer == nullptr)
+            return false;
+    }
+    last = std::min(last, chunks - 1);
+    std::vector<uint8_t> run, bytes;
+    uint32_t run_offset = 0;
+    auto flush = [&] {
+        if (!run.empty())
+            m_device->UploadBuffer(*e.buffer, run_offset, run.data(), uint32_t(run.size()));
+        run.clear();
+    };
+    for (uint32_t c = first; c <= last; c++)
+    {
+        GuestBuffer::Chunk& k = e.chunks[c];
+        if (k.uploaded && !k.dynamic && k.checked_frame == m_frames)
+        {
+            flush();
+            continue;
+        }
+        const ChunkSource src = source(c);
+        const uint64_t hash = XXH3_64bits(src.data, src.bytes);
+        k.checked_frame = m_frames;
+        if (k.uploaded && hash == k.hash)
+        {
+            flush();
+            continue;
+        }
+        k.dynamic |= k.uploaded;
+        k.uploaded = true;
+        k.hash = hash;
+        bytes.clear();
+        build(c, bytes);
+        if (run.empty())
+            run_offset = src.dst_offset;
+        run.insert(run.end(), bytes.begin(), bytes.end());
+        m_frame.buffer_uploads++;
+    }
+    flush();
     return true;
 }
 
@@ -357,7 +386,7 @@ bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32
     }
 
     // Indices: auto-generated (0..n-1) or a cached DMA index buffer.
-    uint32_t max_index = index_count - 1;
+    uint32_t min_index = 0, max_index = index_count - 1;
     if (source == 0 && opcode == PM4_DRAW_INDX && count >= 4)
     {
         const bool index32 = ((initiator >> 11) & 1) != 0;
@@ -371,22 +400,25 @@ bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32
             LogOnce("Index buffer 0x%08X (%u bytes) is not in allocated physical memory", phys, bytes);
             return false;
         }
+        // One chunk, checked on every use (index buffers are keyed by the exact bytes a draw reads).
         GuestBuffer& e = m_guest_buffers[{0, phys, index_count, (index32 ? 4u : 0u) | endian, 0}];
-        uint32_t new_max = e.max_index;
-        if (!RefreshGuestBuffer(e, src, span, "guest index buffer", [&](std::vector<uint8_t>& out) {
-                std::vector<uint8_t> swapped(span);
-                CopySwapped(swapped.data(), src, span, endian);
-                out.assign(swapped.begin() + lead, swapped.begin() + lead + bytes);
-                new_max = 0;
-                for (uint32_t i = 0; i < index_count; i++)
-                {
-                    uint32_t v = 0;
-                    memcpy(&v, out.data() + i * (index32 ? 4 : 2), index32 ? 4 : 2);
-                    new_max = std::max(new_max, v);
-                }
-            }))
+        if (!e.chunks.empty())
+            e.chunks[0].dynamic = true;
+        if (!RefreshGuestChunks(e, bytes, 1, 0, 0, "guest index buffer", [&](uint32_t) { return ChunkSource{src, span, 0}; },
+                                [&](uint32_t, std::vector<uint8_t>& out) {
+                                    std::vector<uint8_t> swapped(span);
+                                    CopySwapped(swapped.data(), src, span, endian);
+                                    out.assign(swapped.begin() + lead, swapped.begin() + lead + bytes);
+                                    e.min_index = ~0u, e.max_index = 0;
+                                    for (uint32_t i = 0; i < index_count; i++)
+                                    {
+                                        uint32_t v = 0;
+                                        memcpy(&v, out.data() + i * (index32 ? 4 : 2), index32 ? 4 : 2);
+                                        e.min_index = std::min(e.min_index, v), e.max_index = std::max(e.max_index, v);
+                                    }
+                                }))
             return false;
-        e.max_index = new_max;
+        min_index = e.min_index;
         max_index = e.max_index;
         g.gpu_index = e.buffer.get();
         g.gpu_index32 = index32;
@@ -403,7 +435,7 @@ bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32
     struct Source
     {
         uint32_t fetch_constant, phys, size, endian;
-        GuestBuffer* entry;
+        uint32_t begin, end; // bytes this draw reads (direct formats)
         const uint8_t* src;
     };
     std::vector<Source> sources;
@@ -424,9 +456,10 @@ bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32
             LogOnce("Vertex fetch constant %u: buffer 0x%08X (%u bytes) is not in allocated physical memory", fc, phys, size);
             return nullptr;
         }
-        sources.push_back({fc, phys, size, d1 & 3, nullptr, src});
+        sources.push_back({fc, phys, size, d1 & 3, ~0u, 0, src});
         return &sources.back();
     };
+    // First pass: check every element and find how much of each buffer the draw reads.
     for (const auto& f : vs.translation.vertex_fetches)
     {
         Source* s = source_for(f.fetchConstant);
@@ -439,19 +472,38 @@ bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32
                     f.isInteger ? " integer" : "", static_cast<unsigned long long>(m_vs));
             return false;
         }
-        if (uint64_t(max_index) * stride + offset + element_bytes > s->size)
+        const uint64_t end = uint64_t(max_index) * stride + offset + element_bytes;
+        if (end > s->size)
         {
             LogOnce("Draw reads past vertex buffer %u (index %u, stride %u, %u bytes)", s->fetch_constant, max_index, stride, s->size);
             return false;
         }
+        if (f.expAdjust == 0 && VertexFormat(f) != Rhi::Format::Unknown)
+        {
+            s->begin = std::min(s->begin, uint32_t(std::min<uint64_t>(uint64_t(min_index) * stride + offset, s->size)));
+            s->end = std::max(s->end, std::min(uint32_t((end + 3) & ~3ull), s->size));
+        }
+    }
+    for (const auto& f : vs.translation.vertex_fetches)
+    {
+        Source* s = source_for(f.fetchConstant);
+        const uint32_t stride = f.stride * 4, offset = f.offset * 4, element_bytes = VertexElementBytes(f.format);
         const Rhi::Format direct = f.expAdjust == 0 ? VertexFormat(f) : Rhi::Format::Unknown;
         if (direct != Rhi::Format::Unknown)
         {
             GuestBuffer& e = m_guest_buffers[{1, s->phys, s->size, s->endian, 0}];
-            if (!RefreshGuestBuffer(e, s->src, s->size, "guest vertex buffer", [&](std::vector<uint8_t>& out) {
-                    out.resize(s->size);
-                    CopySwapped(out.data(), s->src, s->size, s->endian);
-                }))
+            constexpr uint32_t kChunk = 4096;
+            const uint32_t chunks = (s->size + kChunk - 1) / kChunk;
+            auto chunk_source = [&](uint32_t c) {
+                const uint32_t at = c * kChunk;
+                return ChunkSource{s->src + at, std::min(kChunk, s->size - at), at};
+            };
+            if (!RefreshGuestChunks(e, s->size, chunks, s->begin / kChunk, (s->end - 1) / kChunk, "guest vertex buffer", chunk_source,
+                                    [&](uint32_t c, std::vector<uint8_t>& out) {
+                                        const ChunkSource cs = chunk_source(c);
+                                        out.resize(cs.bytes);
+                                        CopySwapped(out.data(), cs.data, cs.bytes, s->endian);
+                                    }))
                 return false;
             // one slot per (buffer, stride)
             uint32_t slot = 0;
@@ -463,20 +515,30 @@ bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32
             g.desc.elements.push_back({f.usageIndex, direct, slot, offset});
             continue;
         }
-        // Converted stream: float4 per vertex 0..(buffer size / stride).
-        const uint32_t vertices = stride == 0 ? 1 : (s->size - offset - element_bytes) / stride + 1;
+        // Converted stream: float4 per vertex for every vertex the guest buffer has room for,
+        // in chunks of 256 vertices.
+        constexpr uint32_t kChunkVertices = 256;
+        const uint32_t capacity = stride == 0 ? 1 : (s->size - offset - element_bytes) / stride + 1;
+        const uint32_t chunks = (capacity + kChunkVertices - 1) / kChunkVertices;
         const uint32_t key = f.format | (f.isSigned ? 0x100 : 0) | (f.isInteger ? 0x200 : 0) | (uint32_t(f.expAdjust & 0x3F) << 10);
         GuestBuffer& e = m_guest_buffers[{2, s->phys, s->size, s->endian | (key << 2), stride | (offset << 16)}];
+        auto chunk_source = [&](uint32_t c) {
+            const uint32_t v0 = c * kChunkVertices, v1 = std::min(v0 + kChunkVertices, capacity);
+            const uint32_t at = v0 * stride + offset, end = (v1 - 1) * stride + offset + element_bytes;
+            return ChunkSource{s->src + at, end - at, v0 * 16};
+        };
         bool converted = true;
-        if (!RefreshGuestBuffer(e, s->src, s->size, "converted vertex stream", [&](std::vector<uint8_t>& out) {
-                out.resize(size_t(vertices) * 16);
-                for (uint32_t v = 0; v < vertices; v++)
-                {
-                    float c[4];
-                    converted &= ConvertVertexElement(f, s->src + size_t(v) * stride + offset, s->endian, c);
-                    memcpy(out.data() + size_t(v) * 16, c, 16);
-                }
-            }))
+        if (!RefreshGuestChunks(e, capacity * 16, chunks, min_index / kChunkVertices, max_index / kChunkVertices,
+                                "converted vertex stream", chunk_source, [&](uint32_t c, std::vector<uint8_t>& out) {
+                                    const uint32_t v0 = c * kChunkVertices, v1 = std::min(v0 + kChunkVertices, capacity);
+                                    out.resize(size_t(v1 - v0) * 16);
+                                    for (uint32_t v = v0; v < v1; v++)
+                                    {
+                                        float value[4];
+                                        converted &= ConvertVertexElement(f, s->src + size_t(v) * stride + offset, s->endian, value);
+                                        memcpy(out.data() + size_t(v - v0) * 16, value, 16);
+                                    }
+                                }))
             return false;
         if (!converted)
         {
@@ -488,6 +550,7 @@ bool CommandProcessor::GpuGeometry(uint32_t opcode, const uint32_t* data, uint32
     }
     return true;
 }
+
 // Geometry rebuilt on the CPU: vertex data read and expanded per draw.
 bool CommandProcessor::CpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator,
                                    const CompiledShader& vs, Geometry& g)
@@ -770,7 +833,12 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     Append(key, desc.depth_func);
     auto [pipeline_it, created] = m_pipelines.try_emplace(key);
     if (created)
+    {
         pipeline_it->second = m_device->CreatePipeline(desc);
+        if (pipeline_it->second == nullptr)
+            LOG_GPU(ERROR, "  for VS %016llX PS %016llX", static_cast<unsigned long long>(m_vs),
+                    static_cast<unsigned long long>(m_ps));
+    }
     if (pipeline_it->second == nullptr)
         return; // creation failure logged by the device
 
@@ -997,6 +1065,8 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     if ((copy_control & 7) != 0)
     {
         LogOnce("Resolve from source %u (depth or another colour target) is not supported yet", copy_control & 7);
+        if (Tracing())
+            LOG_GPU(INFO, "  resolve from source %u skipped", copy_control & 7);
         return;
     }
     if (const uint32_t command = (copy_control >> 20) & 3; command != 1)
@@ -1044,6 +1114,14 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     int32_t lx1 = int32_t(std::floor(x1 + 0.5f)), ly1 = int32_t(std::floor(y1 + 0.5f));
     if (!logical_vertices)
         lx0 -= wx, lx1 -= wx, ly0 -= wy, ly1 -= wy;
+    // A resolve copies eDRAM, i.e. only the current tile: clip to the eDRAM surface (x in
+    // [0, RB_SURFACE_INFO pitch), y >= 0 in eDRAM coordinates). The title's full-screen post
+    // passes resolve (-0.5,-0.5)-(1279.5,719.5) in both tiles; without the clip the second
+    // tile would also copy the first tile's half, which its clear-after-resolve has blanked.
+    const int32_t surface_pitch = int32_t(R(RB_SURFACE_INFO) & 0x3FFF);
+    if (surface_pitch != 0)
+        lx0 = std::max(lx0, -wx), lx1 = std::min(lx1, surface_pitch - wx);
+    ly0 = std::max(ly0, -wy);
     lx0 = std::clamp(lx0, 0, int32_t(kRenderWidth)), lx1 = std::clamp(lx1, 0, int32_t(kRenderWidth));
     ly0 = std::clamp(ly0, 0, int32_t(kRenderHeight)), ly1 = std::clamp(ly1, 0, int32_t(kRenderHeight));
     if (lx1 <= lx0 || ly1 <= ly0)
@@ -1077,12 +1155,16 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
                 R(RB_COPY_DEST_BASE), wx, wy);
     }
     rt.swap_rb = ((dest_info >> 24) & 1) != 0;
+    if (Tracing())
+        LOG_GPU(INFO, "  resolve (%d,%d)-(%d,%d) to 0x%08X %ux%u, copy %08X, vertices (%.1f,%.1f)-(%.1f,%.1f) logical %d", lx0, ly0, lx1, ly1, base,
+                pitch, height, copy_control, x0, y0, x1, y1, int(logical_vertices));
     char name[96];
     snprintf(name, sizeof(name), "Resolve (%d,%d)-(%d,%d) to 0x%08X", lx0, ly0, lx1, ly1, base);
     Rhi::ScopedMarker marker(*m_device, name);
     m_device->CopyTexture(*rt.texture, uint32_t(lx0), uint32_t(ly0), *m_rt, uint32_t(lx0), uint32_t(ly0), uint32_t(lx1 - lx0),
                           uint32_t(ly1 - ly0));
-    m_front = rt.texture.get();
+    if (m_show_resolve == 0 || base == m_show_resolve)
+        m_front = rt.texture.get();
     m_frame.resolves++;
     ClearAfterResolve(copy_control, Rhi::Rect{lx0, ly0, lx1, ly1});
 }

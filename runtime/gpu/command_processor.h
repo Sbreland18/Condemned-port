@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <unordered_map>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,7 +32,11 @@ public:
 
     // Debugging aids. Log every draw's state for the first rames frames; write each
     // translated shader's HLSL to dump_dir (empty: none).
-    void SetDrawTrace(uint32_t frames) { m_trace_frames = frames; }
+    // Log every draw of frames [first, first + frames).
+    void SetDrawTrace(uint32_t frames, uint32_t first = 0) { m_trace_frames = frames, m_trace_first = first; }
+    // Debugging: present the resolve target at this guest address instead of the last one.
+    void SetShowResolve(uint32_t address) { m_show_resolve = address & 0x1FFFFFFF; }
+    bool Tracing() const { return m_frames >= m_trace_first && m_frames - m_trace_first < m_trace_frames; }
     void SetShaderDumpDir(std::string dir) { m_shader_dump_dir = std::move(dir); }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
@@ -87,11 +92,15 @@ private:
 
     struct GuestBuffer
     {
+        struct Chunk
+        {
+            uint64_t hash = 0;           // of the guest bytes last uploaded
+            uint64_t checked_frame = ~0ull;
+            bool uploaded = false, dynamic = false; // dynamic: seen to change, checked on every use
+        };
         std::unique_ptr<Rhi::Buffer> buffer;
-        uint64_t hash = 0;
-        uint64_t checked_frame = ~0ull;
-        uint32_t version = 0;
-        uint32_t max_index = 0; // index buffers
+        std::vector<Chunk> chunks;
+        uint32_t min_index = 0, max_index = 0; // index buffers
     };
     struct Geometry
     {
@@ -114,8 +123,15 @@ private:
     };
     bool CpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs, Geometry& g);
     bool GpuGeometry(uint32_t opcode, const uint32_t* data, uint32_t count, uint32_t initiator, const CompiledShader& vs, Geometry& g);
-    bool RefreshGuestBuffer(GuestBuffer& e, const uint8_t* src, uint32_t size, const char* name,
-                            const std::function<void(std::vector<uint8_t>&)>& build);
+    struct ChunkSource
+    {
+        const uint8_t* data; // guest bytes the chunk is built from
+        uint32_t bytes;
+        uint32_t dst_offset; // where the built chunk goes in the GPU buffer
+    };
+    bool RefreshGuestChunks(GuestBuffer& e, uint32_t buffer_size, uint32_t chunks, uint32_t first, uint32_t last, const char* name,
+                            const std::function<ChunkSource(uint32_t)>& source,
+                            const std::function<void(uint32_t, std::vector<uint8_t>&)>& build);
     static bool ConvertVertexElement(const MicrocodeVertexFetch& f, const uint8_t* src, uint32_t endian, float out[4]);
     static uint32_t VertexElementBytes(uint32_t format);
 
@@ -142,7 +158,8 @@ private:
     };
 
     Rhi::Device* m_device = nullptr;
-    uint32_t m_trace_frames = 0;
+    uint32_t m_trace_frames = 0, m_trace_first = 0;
+    uint32_t m_show_resolve = 0;
     std::string m_shader_dump_dir;
     uint32_t m_draw_in_frame = 0;
     std::map<std::tuple<bool, uint64_t, uint32_t, uint32_t>, CompiledShader> m_compiled;

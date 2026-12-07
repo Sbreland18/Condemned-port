@@ -147,6 +147,23 @@ namespace
         return D3D12_BLEND_ONE;
     }
 
+    // Alpha-channel blend factor: D3D12 rejects the *_COLOR factors there (E_INVALIDARG), but
+    // for the alpha channel they mean the same as the *_ALPHA ones (as in Xenia's
+    // kBlendFactorAlphaMap).
+    D3D12_BLEND ToD3DAlpha(Rhi::BlendFactor f)
+    {
+        switch (f)
+        {
+        case Rhi::BlendFactor::SrcColor: return D3D12_BLEND_SRC_ALPHA;
+        case Rhi::BlendFactor::InvSrcColor: return D3D12_BLEND_INV_SRC_ALPHA;
+        case Rhi::BlendFactor::DestColor: return D3D12_BLEND_DEST_ALPHA;
+        case Rhi::BlendFactor::InvDestColor: return D3D12_BLEND_INV_DEST_ALPHA;
+        case Rhi::BlendFactor::Constant: return D3D12_BLEND_ALPHA_FACTOR;
+        case Rhi::BlendFactor::InvConstant: return D3D12_BLEND_INV_ALPHA_FACTOR;
+        default: return ToD3D(f);
+        }
+    }
+
     D3D12_BLEND_OP ToD3D(Rhi::BlendOp op)
     {
         switch (op)
@@ -291,6 +308,8 @@ float4 main(V i) : SV_Target
                 LOG_GPU(ERROR, "D3D12: no hardware adapter with feature level 12.0");
                 return false;
             }
+            if (debug_layer)
+                m_device.As(&m_info_queue); // debug layer messages, logged by DrainDebugMessages
 
             D3D12_COMMAND_QUEUE_DESC queue_desc{};
             queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -604,6 +623,24 @@ float4 main(V i) : SV_Target
             m_list->IASetIndexBuffer(&view);
         }
 
+        // Debug layer messages (--gpu-validation) since the last drain, to the log.
+        void DrainDebugMessages()
+        {
+            if (m_info_queue == nullptr)
+                return;
+            const UINT64 count = m_info_queue->GetNumStoredMessages();
+            for (UINT64 i = 0; i < count; i++)
+            {
+                SIZE_T size = 0;
+                m_info_queue->GetMessage(i, nullptr, &size);
+                std::vector<uint8_t> storage(size);
+                auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+                if (SUCCEEDED(m_info_queue->GetMessage(i, message, &size)))
+                    LOG_GPU(ERROR, "  D3D12 debug layer: %s", message->pDescription);
+            }
+            m_info_queue->ClearStoredMessages();
+        }
+
         std::unique_ptr<Rhi::Pipeline> CreatePipeline(const Rhi::PipelineDesc& desc) override
         {
             auto p = std::make_unique<D3D12Pipeline>();
@@ -620,8 +657,8 @@ float4 main(V i) : SV_Target
             rt.SrcBlend = ToD3D(desc.src);
             rt.DestBlend = ToD3D(desc.dst);
             rt.BlendOp = ToD3D(desc.op);
-            rt.SrcBlendAlpha = ToD3D(desc.src_alpha);
-            rt.DestBlendAlpha = ToD3D(desc.dst_alpha);
+            rt.SrcBlendAlpha = ToD3DAlpha(desc.src_alpha);
+            rt.DestBlendAlpha = ToD3DAlpha(desc.dst_alpha);
             rt.BlendOpAlpha = ToD3D(desc.op_alpha);
             rt.LogicOp = D3D12_LOGIC_OP_NOOP;
             rt.RenderTargetWriteMask = desc.write_mask & 0xF;
@@ -640,7 +677,8 @@ float4 main(V i) : SV_Target
                 pd.DepthStencilState.DepthFunc =
                     desc.depth_test ? D3D12_COMPARISON_FUNC(D3D12_COMPARISON_FUNC_NEVER + uint32_t(desc.depth_func))
                                     : D3D12_COMPARISON_FUNC_ALWAYS;
-            }            pd.InputLayout = {elements.data(), UINT(elements.size())};
+            }
+            pd.InputLayout = {elements.data(), UINT(elements.size())};
             pd.NumRenderTargets = 1;
             pd.RTVFormats[0] = ToDxgi(desc.color_format);
             pd.SampleDesc.Count = 1;
@@ -664,7 +702,18 @@ float4 main(V i) : SV_Target
                 break;
             }
             if (!Check(m_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&p->state)), "CreateGraphicsPipelineState"))
+            {
+                std::string layout;
+                for (const auto& e : desc.elements)
+                    layout += " TEXCOORD" + std::to_string(e.semantic_index) + ":fmt" + std::to_string(int(e.format)) + "@" +
+                              std::to_string(e.slot) + "+" + std::to_string(e.offset);
+                LOG_GPU(ERROR, "  pipeline: blend %d %d/%d/%d %d/%d/%d, VS %zu bytes, PS %zu bytes, colour fmt %d, depth fmt %d, topology %d, layout:%s",
+                        int(desc.blend), int(desc.src), int(desc.dst), int(desc.op), int(desc.src_alpha), int(desc.dst_alpha), int(desc.op_alpha),
+                        desc.vertex_shader->size(), desc.pixel_shader->size(), int(desc.color_format), int(desc.depth_format),
+                        int(desc.topology), layout.c_str());
+                DrainDebugMessages();
                 return nullptr;
+            }
             return p;
         }
 
@@ -1101,6 +1150,7 @@ float4 main(V i) : SV_Target
         HWND m_hwnd = nullptr;
         ComPtr<IDXGIFactory6> m_factory;
         ComPtr<ID3D12Device> m_device;
+        ComPtr<ID3D12InfoQueue> m_info_queue;
         ComPtr<ID3D12CommandQueue> m_queue;
         ComPtr<IDXGISwapChain3> m_swap_chain;
         std::array<ComPtr<ID3D12Resource>, kBackBufferCount> m_back_buffers;

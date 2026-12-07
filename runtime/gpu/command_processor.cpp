@@ -228,7 +228,7 @@ void CommandProcessor::Draw(uint32_t opcode, const uint32_t* data, uint32_t coun
         vs = &GetCompiledShader(false, m_vs, 0, 0xFF);
         ps = &GetCompiledShader(true, m_ps, interpolators, sv_pos);
     }
-    if (m_frames < m_trace_frames)
+    if (Tracing())
         TraceDraw(opcode, data, count, initiator, vs);
     if (vs != nullptr && ps != nullptr)
         ExecuteDraw(opcode, data, count, initiator, *vs, *ps);
