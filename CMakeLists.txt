@@ -21,5 +21,5 @@ endif()
 # Recompiled game code (recomp/generated, local only) -> CondemnedRecomp static library
 add_subdirectory(recomp)
 
-# TODO(phase 1): runtime libraries
-# add_subdirectory(runtime)   # kernel, gpu (RHI: D3D12 first), rt, audio, input
+# Runtime: kernel shims + headless runner (phase 1). gpu/rt/audio/input come in later phases.
+add_subdirectory(runtime)

@@ -19,8 +19,9 @@ add_library(CondemnedRecomp STATIC
     "${CONDEMNED_PPC_DIR}/ppc_func_mapping.cpp"
 )
 
-target_include_directories(CondemnedRecomp PUBLIC "${CONDEMNED_PPC_DIR}")
-target_include_directories(CondemnedRecomp PRIVATE
+# simde is PUBLIC: ppc_context.h includes it, and the runtime includes ppc_context.h.
+target_include_directories(CondemnedRecomp PUBLIC
+    "${CONDEMNED_PPC_DIR}"
     "${PROJECT_SOURCE_DIR}/tools/XenonRecomp/thirdparty/simde")
 
 target_compile_options(CondemnedRecomp PRIVATE -fno-strict-aliasing)
