@@ -22,8 +22,7 @@
 
 ## Milestone 1: clear/present loop driven by VdSwap (done)
 
-Each swap presents one frame. The frame is cleared to a hue that moves 2° per swap, so a
-stalled title shows a frozen colour. The window title shows the frames presented and the
+Each swap presented one frame, cleared to a hue that moved 2° per swap (replaced in milestone 2 by the\ntitle's own frame). The window title shows the frames presented and the
 rate.
 
 Verification on an RTX 3080 Ti, with `Condemned.exe source\default_unpacked.xex --log build\win1.log --timeout 25`:
@@ -70,14 +69,76 @@ No containers appear as plain bytes in `Layer0/1.Arch00`. The game's own shaders
 therefore stored in the archives in some other form, probably compressed. Extracting them
 needs the archive format.
 
-## Next: milestone 2 (movie / front-end frames)
+## Milestone 2: the title's own frames (done)
 
-1. Command processor: replace the null GPU's skip of draw and state packets.
-   - Keep a register file.
-   - Decode SET_CONSTANT, LOAD_ALU_CONSTANT, IM_LOAD / IM_LOAD_IMMEDIATE (shader microcode) and DRAW_INDX / DRAW_INDX_2.
-   - Keep the null GPU selectable for the headless tests.
-2. Shaders: read the 0x102A0E container header.
-   - Map the microcode that the title loads (IM_LOAD) to its container, by microcode hash.
-   - Translate it with XenosRecomp to HLSL, then to DXIL.
-3. Render targets and resolves (eDRAM model), the textures the movie player uploads (YUV
-   planes), and the front buffer that VdSwap presents.
+The front end renders and presents through the RHI at the title's rate (about 32 fps on an
+RTX 3080 Ti): the title screen with its background movie, logo and "Press START to Begin".
+
+### Shader path at run time
+
+The command processor only sees microcode (IM_LOAD / IM_LOAD_IMMEDIATE), and most draws use
+shaders that have no container in the xex. The XenosRecomp fork therefore builds a container
+around bare microcode (microcode_container.cpp) with a fixed interface:
+
+- one float4 array of 256 constants per stage;
+- samplers s0-s15, one per texture fetch constant;
+- one TEXCOORDn vertex input per vertex fetch instruction;
+- interpolators TEXCOORD0-15.
+
+untime/gpu/xenos_shader.cpp translates the microcode to HLSL with xenos_shader_common.h
+prepended. The RHI then compiles the HLSL with DXC (dxcompiler.dll, copied next to the
+exe): about 8 ms per shader, cached per microcode hash, interpolator count and position
+register. Literal constants are already in the constant file. The viewport transform is
+applied in a vertex shader epilogue (XENOS_VS_EPILOGUE) from the shared constants.
+
+### Frame structure (from --trace-draws)
+
+- 1280x720, 2xMSAA, predicated tiling with two tiles. Tile 1 uses window offset x = -640 and
+  tx_window_offset_enable.
+- Per tile:
+  - a clear draw (a rectangle list);
+  - the frame's draws: the movie is 6 auto-indexed vertices whose pixel shader samples linear
+    k_8 Y/U/V planes; the front end uses quad lists with DXT textures;
+  - a resolve: eDRAM mode 6, a rectangle list, k_8_8_8_8 with the red/blue swap. Tile 1's
+    destination base is moved by Tiled2D(640, 0) = 0x14000.
+
+### Logical render target
+
+- **One target.** The host keeps one 1280x720 RGBA8 colour target and ignores the window
+  offset. Every tile's commands then draw the same logical pixels, and the scissor keeps each
+  tile to its half.
+- **Resolve.** A resolve copies the logical rectangle (the bounding box of its vertices) into
+  the host texture at the frame's true base:
+  RB_COPY_DEST_BASE + Tiled2D(eDRAM origin) - Tiled2D(logical origin).
+  Both tiles therefore land in one texture.
+- **Sampling.** When a texture fetch hits a resolved base, the shader samples the host copy.
+  The red/blue swap is folded into the view's swizzle.
+- **Present.** VdSwap presents the last resolved texture, scaled into the window with its
+  aspect ratio kept.
+
+### Not implemented yet (each is logged once when the title hits it)
+
+- depth/stencil, eDRAM modes other than colour and copy, and render target formats other than
+  8_8_8_8;
+- MSAA;
+- clear-on-resolve, because the RB_COLOR_CLEAR layout is unverified (the title's own clear
+  draws cover the front end);
+- blend constants;
+- alpha test functions other than >, >= and always;
+- vertex formats other than 32-bit float and 8_8_8_8;
+- texture formats other than k_8, k_8_8, k_8_8_8_8 and DXT1/3/5;
+- non-2D textures, mips and signed texture components;
+- fetch constants 16-31;
+- immediate indices.
+
+Every draw re-reads its whole vertex buffer, and every texture is re-uploaded once per frame
+in which it is used. This is fine for the front end; a cache with write tracking comes with
+the first level.
+
+## Next
+
+1. Depth buffer and the first level's render passes. They will show which of the gaps above
+   matter first.
+2. A PSO and shader cache on disk built ahead of time (CLAUDE.md §5.3): today pipelines are
+   created at first use.
+3. Input (Phase 3) to get past "Press START".
