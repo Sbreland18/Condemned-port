@@ -1,3 +1,5 @@
 # runtime/rt
 
-Core runtime: the 4 GB guest address space (image at 0x82000000), the PPC context, thread and TLS emulation (64 TLS slots), and the entry point (0x821740A8).
+Ray tracing / path tracing pipeline: BLAS/TLAS, G-buffer, ReSTIR, NRD / DLSS RR denoising,
+PBR material overrides. It must stay decoupled from the baseline rasterizer in `runtime/gpu/`
+(CLAUDE.md §2), so the game can always fall back to plain rasterization.

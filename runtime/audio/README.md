@@ -1,3 +1,3 @@
 # runtime/audio
 
-Audio: XAudio/XACT/X3DAudio front end and XMA decoding.
+XAudio/XACT interception, XMA/XMA2 decoding, native output with surround/HRTF.

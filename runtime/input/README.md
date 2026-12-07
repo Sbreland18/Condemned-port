@@ -1,3 +1,3 @@
 # runtime/input
 
-Controller input through XInput, plus keyboard/mouse mapping.
+SDL3 input abstraction: controllers (replacing XInput), raw mouse aiming, keybinding, dynamic glyphs.
