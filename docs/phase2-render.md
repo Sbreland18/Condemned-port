@@ -156,6 +156,11 @@ Open:
   float depth is not resolved yet (cleared only).
 
 Fixed in this milestone, found with the debugging aids below:
+- On-disk caches (D3D12 backend, folder `shader_cache` next to the executable, i.e. in the
+  build output): DXIL per translated shader keyed by an XXH3 of its HLSL, and an
+  ID3D12PipelineLibrary (`pipelines.d3d12lib`) of every pipeline, saved at most every 300
+  frames and at shutdown, rebuilt when the driver or adapter changes. A second run to the
+  level loads every pipeline from it (211 KB, 86 shaders) and creates none.
 - ctest `title_screen_renders`: `--check-frame 300` reads back the frame presented at VdSwap 300
   (RHI ReadTexture) and exits 0 only if it has at least 5000 distinct colours and 20% lit pixels
   (the title screen: about 41000 and 53%; a blank frame: 2 and 0%, exit 6).

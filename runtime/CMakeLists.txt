@@ -73,7 +73,8 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_shader_compiler.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
-    target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc")
+    target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
+                                                        "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
     target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel d3d12 dxgi dxguid)
 
     # API-neutral renderer: RHI backend selection, command processor, presenter.

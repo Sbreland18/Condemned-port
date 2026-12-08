@@ -8,8 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -265,6 +270,7 @@ float4 main(V i) : SV_Target
         ~D3D12Device() override
         {
             WaitIdle();
+            SavePipelineLibrary();
             if (m_fence_event != nullptr)
                 CloseHandle(m_fence_event);
         }
@@ -411,6 +417,9 @@ float4 main(V i) : SV_Target
             f.fence_value = ++m_fence_counter;
             m_queue->Signal(m_fence.Get(), f.fence_value);
             m_frame_slot = (m_frame_slot + 1) % kFramesInFlight;
+            // New pipelines are written to the disk cache at most every 300 frames (and at exit).
+            if (m_library_dirty && ++m_frames_since_save >= 300)
+                SavePipelineLibrary(), m_frames_since_save = 0;
             if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)
             {
                 LOG_GPU(ERROR, "D3D12: device lost on Present (reason 0x%08lX)",
@@ -498,9 +507,93 @@ float4 main(V i) : SV_Target
             return true;
         }
 
+        // On-disk caches in dir: compiled DXIL per translated shader (shaders/<hash>.dxil, keyed
+        // by the HLSL) and an ID3D12PipelineLibrary of every pipeline created
+        // (pipelines.d3d12lib, rebuilt when the driver or adapter changes), so a later run
+        // neither recompiles shaders nor rebuilds pipeline state objects (CLAUDE.md §5.3).
+        void OpenDiskCache(const std::string& dir)
+        {
+            if (dir.empty())
+                return;
+            std::error_code ec;
+            m_cache_dir = std::filesystem::path(std::u8string(dir.begin(), dir.end())); // UTF-8 (SDL_GetBasePath)
+            std::filesystem::create_directories(m_cache_dir / "shaders", ec);
+            if (ec)
+            {
+                LOG_GPU(WARN, "D3D12: shader cache folder %s could not be created (%s); no disk cache", dir.c_str(), ec.message().c_str());
+                m_cache_dir.clear();
+                return;
+            }
+            ComPtr<ID3D12Device1> device1;
+            if (FAILED(m_device.As(&device1)))
+            {
+                LOG_GPU(WARN, "D3D12: ID3D12Device1 not available; pipelines are not cached on disk");
+                return;
+            }
+            std::ifstream in(m_cache_dir / "pipelines.d3d12lib", std::ios::binary);
+            m_library_blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            HRESULT hr = E_FAIL;
+            if (!m_library_blob.empty())
+            {
+                hr = device1->CreatePipelineLibrary(m_library_blob.data(), m_library_blob.size(), IID_PPV_ARGS(&m_library));
+                if (FAILED(hr))
+                    LOG_GPU(INFO, "D3D12: pipeline cache not usable (0x%08lX: driver or adapter changed?); rebuilding it",
+                            static_cast<unsigned long>(hr));
+            }
+            if (FAILED(hr))
+            {
+                m_library_blob.clear();
+                if (!Check(device1->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&m_library)), "CreatePipelineLibrary"))
+                    m_library.Reset();
+            }
+            LOG_GPU(INFO, "D3D12: disk cache in %s (pipeline library %zu bytes loaded)", dir.c_str(), m_library_blob.size());
+        }
+
+        void SavePipelineLibrary()
+        {
+            if (m_library == nullptr || !m_library_dirty)
+                return;
+            std::vector<uint8_t> data(m_library->GetSerializedSize());
+            if (!Check(m_library->Serialize(data.data(), data.size()), "PipelineLibrary::Serialize"))
+                return;
+            const auto path = m_cache_dir / "pipelines.d3d12lib", temp = m_cache_dir / "pipelines.d3d12lib.tmp";
+            {
+                std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+                if (!out)
+                {
+                    LOG_GPU(WARN, "D3D12: pipeline cache could not be written");
+                    return;
+                }
+            }
+            std::error_code ec;
+            std::filesystem::rename(temp, path, ec);
+            if (ec)
+                LOG_GPU(WARN, "D3D12: pipeline cache could not be replaced (%s)", ec.message().c_str());
+            m_library_dirty = false;
+            LOG_GPU(INFO, "D3D12: pipeline cache saved (%zu bytes; this run: %u loaded, %u created)", data.size(), m_library_hits,
+                    m_library_misses);
+        }
+
         bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error) override
         {
-            return Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error);
+            if (m_cache_dir.empty())
+                return Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error);
+            char name[48];
+            snprintf(name, sizeof(name), "%016llx_%s.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())),
+                     pixel ? "ps" : "vs");
+            const auto path = m_cache_dir / "shaders" / name;
+            if (std::ifstream in(path, std::ios::binary); in)
+            {
+                bytecode.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                if (!bytecode.empty())
+                    return true;
+            }
+            if (!Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error))
+                return false;
+            std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytecode.data()),
+                                                                          std::streamsize(bytecode.size()));
+            return true;
         }
 
         std::unique_ptr<Rhi::Texture> CreateTexture(const Rhi::TextureDesc& desc) override
@@ -795,6 +888,37 @@ float4 main(V i) : SV_Target
                                                                            : D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
                 break;
             }
+            // Pipeline library name: a hash of the shaders and every state field (the input
+            // layout's semantic name pointers excluded: always "TEXCOORD").
+            wchar_t library_name[24] = {};
+            if (m_library != nullptr)
+            {
+                XXH3_state_t* state = XXH3_createState();
+                XXH3_64bits_reset(state);
+                XXH3_64bits_update(state, desc.vertex_shader->data(), desc.vertex_shader->size());
+                XXH3_64bits_update(state, desc.pixel_shader->data(), desc.pixel_shader->size());
+                for (const auto& e : elements)
+                {
+                    const uint32_t fields[5] = {e.SemanticIndex, uint32_t(e.Format), e.InputSlot, e.AlignedByteOffset, uint32_t(e.InputSlotClass)};
+                    XXH3_64bits_update(state, fields, sizeof(fields));
+                }
+                XXH3_64bits_update(state, &pd.BlendState, sizeof(pd.BlendState));
+                XXH3_64bits_update(state, &pd.SampleMask, sizeof(pd.SampleMask));
+                XXH3_64bits_update(state, &pd.RasterizerState, sizeof(pd.RasterizerState));
+                XXH3_64bits_update(state, &pd.DepthStencilState, sizeof(pd.DepthStencilState));
+                XXH3_64bits_update(state, &pd.PrimitiveTopologyType, sizeof(pd.PrimitiveTopologyType));
+                XXH3_64bits_update(state, &pd.NumRenderTargets, sizeof(pd.NumRenderTargets));
+                XXH3_64bits_update(state, pd.RTVFormats, sizeof(pd.RTVFormats));
+                XXH3_64bits_update(state, &pd.DSVFormat, sizeof(pd.DSVFormat));
+                XXH3_64bits_update(state, &pd.SampleDesc, sizeof(pd.SampleDesc));
+                swprintf(library_name, 24, L"%016llx", static_cast<unsigned long long>(XXH3_64bits_digest(state)));
+                XXH3_freeState(state);
+                if (SUCCEEDED(m_library->LoadGraphicsPipeline(library_name, &pd, IID_PPV_ARGS(&p->state))))
+                {
+                    m_library_hits++;
+                    return p;
+                }
+            }
             if (!Check(m_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&p->state)), "CreateGraphicsPipelineState"))
             {
                 std::string layout;
@@ -808,6 +932,8 @@ float4 main(V i) : SV_Target
                 DrainDebugMessages();
                 return nullptr;
             }
+            if (m_library != nullptr && SUCCEEDED(m_library->StorePipeline(library_name, p->state.Get())))
+                m_library_misses++, m_library_dirty = true;
             return p;
         }
 
@@ -1245,6 +1371,11 @@ float4 main(V i) : SV_Target
         }
 
         HWND m_hwnd = nullptr;
+        std::filesystem::path m_cache_dir;          // empty: no disk cache
+        ComPtr<ID3D12PipelineLibrary> m_library;
+        std::vector<uint8_t> m_library_blob;       // backs m_library while it lives
+        bool m_library_dirty = false;
+        uint32_t m_library_hits = 0, m_library_misses = 0, m_frames_since_save = 0;
         ComPtr<IDXGIFactory6> m_factory;
         ComPtr<ID3D12Device> m_device;
         ComPtr<ID3D12InfoQueue> m_info_queue;
@@ -1285,5 +1416,6 @@ std::unique_ptr<Rhi::Device> Rhi::CreateD3D12Device(const DeviceDesc& desc)
     auto device = std::make_unique<D3D12Device>();
     if (!device->Init(desc.window, desc.width, desc.height, desc.validation))
         return nullptr;
+    device->OpenDiskCache(desc.cache_dir);
     return device;
 }

@@ -245,6 +245,9 @@ namespace Rhi
         NativeWindow window;
         uint32_t width = 0, height = 0;
         bool validation = false; // backend debug/validation layer (D3D12 debug layer)
+        // Folder for the backend's on-disk shader and pipeline caches (created if missing);
+        // empty: no disk cache.
+        std::string cache_dir;
     };
 
     // Create a device of the given backend (rhi.cpp). Returns nullptr on failure (logged).
