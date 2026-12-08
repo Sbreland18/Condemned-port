@@ -152,12 +152,13 @@ pitch 800, 2x MSAA, window offset 0 / -640) with depth copies and a colour resol
 final resolve to 0x00DD8000.
 
 Open:
-- Stencil is not implemented: the shadow volumes (RB_DEPTHCONTROL 1871C793 / E07C0793) and
-  the lights drawn with stencil func EQUAL (00700223) run without it, so lights are not masked
-  by shadows.
 - Depth resolves (copy source 4) still copy nothing; their clears are applied.
 
 Fixed in this milestone, found with the debugging aids below:
+- Stencil: RB_DEPTHCONTROL front/back stencil functions and ops (back only with
+  backface_enable) and RB_STENCILREFMASK ref/read/write masks, as in Xenia's registers.h. D3D12
+  has one reference and one mask pair for both faces, so the front's are used and a differing
+  RB_STENCILREFMASK_BF is logged. The shadow volumes and stencil-tested lights now run with it.
 - The 3D scene was black: PA_CL_VTE_CNTL.vtx_w0_fmt was read backwards. Set, it means the
   shader wrote W itself (Xenia's kSysFlag_WNotReciprocal); clear, it wrote 1/W. Flat 2D passes
   write W = 1, so only perspective geometry was affected. The level now renders (opening

@@ -34,7 +34,7 @@ namespace
         constexpr uint32_t PA_SC_WINDOW_OFFSET = 0x2080, PA_SC_WINDOW_SCISSOR_TL = 0x2081, PA_SC_WINDOW_SCISSOR_BR = 0x2082;
         constexpr uint32_t VGT_MAX_VTX_INDX = 0x2100, VGT_MIN_VTX_INDX = 0x2101, VGT_INDX_OFFSET = 0x2102;
         constexpr uint32_t RB_COLOR_MASK = 0x2104;
-        constexpr uint32_t RB_ALPHA_REF = 0x210E;
+        constexpr uint32_t RB_STENCILREFMASK_BF = 0x210C, RB_STENCILREFMASK = 0x210D, RB_ALPHA_REF = 0x210E;
         constexpr uint32_t PA_CL_VPORT_XSCALE = 0x210F; // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
         constexpr uint32_t RB_DEPTHCONTROL = 0x2200, RB_BLENDCONTROL0 = 0x2201, RB_COLORCONTROL = 0x2202;
         constexpr uint32_t PA_SU_SC_MODE_CNTL = 0x2205, PA_CL_VTE_CNTL = 0x2206, RB_MODECONTROL = 0x2208;
@@ -825,8 +825,28 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     desc.depth_test = (depth_control & 2) != 0;
     desc.depth_write = desc.depth_test && (depth_control & 4) != 0;
     desc.depth_func = Rhi::CompareFunc((depth_control >> 4) & 7);
-    if ((depth_control & 1) != 0)
-        LogOnce("Stencil test requested (RB_DEPTHCONTROL %08X): not implemented yet", depth_control);
+    // Stencil (registers.h): backface_enable 7; front stencilfunc 8-10, stencilfail 11-13,
+    // stencilzpass 14-16, stencilzfail 17-19; the back-face set at 20-31 in the same order,
+    // used only with backface_enable. RB_STENCILREFMASK (0x210D; _BF 0x210C): ref 0-7,
+    // mask 8-15, write mask 16-23.
+    uint8_t stencil_ref = 0;
+    desc.stencil_test = (depth_control & 1) != 0;
+    if (desc.stencil_test)
+    {
+        auto face = [](uint32_t bits) {
+            return Rhi::StencilFace{Rhi::CompareFunc(bits & 7), Rhi::StencilOp((bits >> 3) & 7), Rhi::StencilOp((bits >> 9) & 7),
+                                    Rhi::StencilOp((bits >> 6) & 7)};
+        };
+        desc.front = face(depth_control >> 8);
+        desc.back = (depth_control & 0x80) != 0 ? face(depth_control >> 20) : desc.front;
+        const uint32_t refmask = R(RB_STENCILREFMASK);
+        stencil_ref = uint8_t(refmask);
+        desc.stencil_read_mask = uint8_t(refmask >> 8);
+        desc.stencil_write_mask = uint8_t(refmask >> 16);
+        if ((depth_control & 0x80) != 0 && (R(RB_STENCILREFMASK_BF) & 0xFFFFFF) != (refmask & 0xFFFFFF))
+            LogOnce("Back-face stencil reference/masks %08X differ from the front's %08X: the front's are used for both",
+                    R(RB_STENCILREFMASK_BF), refmask);
+    }
 
     // Pipeline state: cull, blend, colour mask.
     const uint32_t mode_cntl = R(PA_SU_SC_MODE_CNTL);
@@ -874,6 +894,14 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     Append(key, desc.depth_test);
     Append(key, desc.depth_write);
     Append(key, desc.depth_func);
+    Append(key, desc.stencil_test);
+    if (desc.stencil_test)
+    {
+        Append(key, desc.front);
+        Append(key, desc.back);
+        Append(key, desc.stencil_read_mask);
+        Append(key, desc.stencil_write_mask);
+    }
     auto [pipeline_it, created] = m_pipelines.try_emplace(key);
     if (created)
     {
@@ -978,6 +1006,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     m_device->SetViewport(0.0f, 0.0f, W, H);
     m_device->SetScissor(left, top, right, bottom);
     m_device->SetPipeline(*pipeline_it->second);
+    m_device->SetStencilRef(stencil_ref);
     m_device->SetConstants(Rhi::ConstantBlock::Vertex, vs_constants, sizeof(vs_constants));
     m_device->SetConstants(Rhi::ConstantBlock::Pixel, ps_constants, sizeof(ps_constants));
     m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));

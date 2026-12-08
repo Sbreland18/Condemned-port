@@ -103,6 +103,14 @@ namespace Rhi
     };
     enum class BlendOp : uint8_t { Add, Subtract, RevSubtract, Min, Max };
     enum class CompareFunc : uint8_t { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
+    // Xenos order (xenos.h StencilOp).
+    enum class StencilOp : uint8_t { Keep, Zero, Replace, IncrementClamp, DecrementClamp, Invert, IncrementWrap, DecrementWrap };
+
+    struct StencilFace
+    {
+        CompareFunc func = CompareFunc::Always;
+        StencilOp fail = StencilOp::Keep, depth_fail = StencilOp::Keep, pass = StencilOp::Keep;
+    };
 
     struct Rect
     {
@@ -135,6 +143,9 @@ namespace Rhi
         Format depth_format = Format::Unknown; // Unknown: no depth-stencil target
         bool depth_test = false, depth_write = false;
         CompareFunc depth_func = CompareFunc::Always;
+        bool stencil_test = false;
+        StencilFace front, back;
+        uint8_t stencil_read_mask = 0xFF, stencil_write_mask = 0xFF;
     };
 
     class Pipeline
@@ -194,6 +205,7 @@ namespace Rhi
         virtual void SetViewport(float x, float y, float width, float height) = 0;
         virtual void SetScissor(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0;
         virtual void SetPipeline(Pipeline& pipeline) = 0;
+        virtual void SetStencilRef(uint8_t ref) = 0;
         virtual void SetConstants(ConstantBlock block, const void* data, uint32_t size) = 0;
         virtual void SetVertexBuffer(uint32_t slot, const void* data, uint32_t size, uint32_t stride) = 0;
         virtual void SetIndexBuffer(const void* data, uint32_t size, bool index32) = 0;

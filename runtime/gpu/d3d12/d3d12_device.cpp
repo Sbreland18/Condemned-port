@@ -701,6 +701,19 @@ float4 main(V i) : SV_Target
                 pd.DepthStencilState.DepthFunc =
                     desc.depth_test ? D3D12_COMPARISON_FUNC(D3D12_COMPARISON_FUNC_NEVER + uint32_t(desc.depth_func))
                                     : D3D12_COMPARISON_FUNC_ALWAYS;
+                auto& ds = pd.DepthStencilState;
+                ds.StencilEnable = desc.stencil_test ? TRUE : FALSE;
+                ds.StencilReadMask = desc.stencil_read_mask;
+                ds.StencilWriteMask = desc.stencil_write_mask;
+                // Rhi::StencilOp and CompareFunc follow the D3D12 enums' order, offset by one.
+                auto face = [](const Rhi::StencilFace& f) {
+                    return D3D12_DEPTH_STENCILOP_DESC{D3D12_STENCIL_OP(D3D12_STENCIL_OP_KEEP + uint32_t(f.fail)),
+                                                      D3D12_STENCIL_OP(D3D12_STENCIL_OP_KEEP + uint32_t(f.depth_fail)),
+                                                      D3D12_STENCIL_OP(D3D12_STENCIL_OP_KEEP + uint32_t(f.pass)),
+                                                      D3D12_COMPARISON_FUNC(D3D12_COMPARISON_FUNC_NEVER + uint32_t(f.func))};
+                };
+                ds.FrontFace = face(desc.front);
+                ds.BackFace = face(desc.back);
             }
             pd.InputLayout = {elements.data(), UINT(elements.size())};
             pd.NumRenderTargets = 1;
@@ -802,6 +815,8 @@ float4 main(V i) : SV_Target
         }
 
         void SetPipeline(Rhi::Pipeline& pipeline) override { m_current_pipeline = &static_cast<D3D12Pipeline&>(pipeline); }
+
+        void SetStencilRef(uint8_t ref) override { m_stencil_ref = ref; }
 
         void SetConstants(Rhi::ConstantBlock block, const void* data, uint32_t size) override
         {
@@ -940,6 +955,7 @@ float4 main(V i) : SV_Target
                 m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
             m_list->RSSetViewports(1, &m_viewport);
             m_list->RSSetScissorRects(1, &m_scissor);
+            m_list->OMSetStencilRef(m_stencil_ref);
             m_list->SetPipelineState(m_current_pipeline->state.Get());
             m_list->IASetPrimitiveTopology(m_current_pipeline->topology);
             return true;
@@ -1201,6 +1217,7 @@ float4 main(V i) : SV_Target
         std::vector<D3D12Texture*> m_pending_srv;
         D3D12_VIEWPORT m_viewport{};
         D3D12_RECT m_scissor{};
+        uint8_t m_stencil_ref = 0;
         uint32_t m_width = 0, m_height = 0;
         std::string m_adapter_name;
     };
