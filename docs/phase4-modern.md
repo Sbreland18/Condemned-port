@@ -89,8 +89,8 @@ Known issues (left for a follow-up):
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `HDR` | `on` | HDR10 output when Windows HDR is on for the display that holds the window; `off` always presents SDR. |
-| `PaperWhite` | `200` | Nits for the game's SDR white (80 to 10000). |
-| `PeakBrightness` | `auto` | Nits that the brightest highlights are expanded to; `auto` uses the display's reported peak (DXGI `MaxLuminance`). |
+| `PaperWhite` | `auto` | Nits for the game's SDR white (80 to 10000). `auto` uses the "SDR content brightness" set in Windows (Settings > Display > HDR) for that display, so the game's white matches the desktop's; 200 if it cannot be read. |
+| `PeakBrightness` | `auto` | Nits that the brightest highlights are expanded to. `auto` uses the display's reported peak (DXGI `MaxLuminance`), at most 4x paper white. |
 
 How it works (`runtime/gpu/d3d12/d3d12_device.cpp`):
 
@@ -98,7 +98,9 @@ How it works (`runtime/gpu/d3d12/d3d12_device.cpp`):
   reads `IDXGIOutput6::GetDesc1`. If its colour space is `RGB_FULL_G2084_NONE_P2020` (Windows
   HDR on), the swap chain is `R10G10B10A2_UNORM` with colour space G2084/P2020 (checked with
   `CheckColorSpaceSupport`) and HDR10 metadata (Rec.2020 primaries, D65, max luminance = peak,
-  MaxCLL = peak, MaxFALL = paper white). Otherwise it stays `R8G8B8A8_UNORM` SDR, as before,
+  MaxCLL = peak, MaxFALL = paper white). Paper white `auto` is read with
+  `DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL)` for the same
+  display (`runtime/gpu/d3d12/display_info.cpp`; 1000 = 80 nits). Otherwise it stays `R8G8B8A8_UNORM` SDR, as before,
   and the log says why.
 - The game's frame is SDR (8-bit, BT.709, gamma 2.2; the title's own `VdGetCurrentDisplayGamma`
   is 2.22). The HDR present shader decodes it to linear light and puts SDR white at
@@ -117,7 +119,65 @@ Verification:
 - On the development PC (3440x1440 display, Windows HDR off) the log reads: display
   `\.\DISPLAY1: SDR mode (Windows HDR off), 418 nits peak`, then "presenting SDR"; the SDR
   path is unchanged (title_screen_renders passes).
-- Not yet seen on screen with Windows HDR on.
+- With Windows HDR on (2026-12-08, same display): see "HDR10 verification" below.
 
 Moving the window to a display in another mode, or switching Windows HDR while the game runs,
 keeps the mode chosen at start-up (restart the game).
+
+### HDR10 verification
+
+`--capture-output PREFIX@S1,S2,...` writes the swap chain's back buffer, exactly as sent to the
+display, to `PREFIX-S.bbuf` at S seconds after the window opens. `py -I tools/bbuf.py FILE
+[OUT]` decodes PQ / Rec.2020 to nits, prints luminance statistics, and writes a preview PNG
+(the display's peak as PNG white) and a false-colour zone PNG (grey below paper white, green
+up to 80% of peak, yellow to 98%, red at the peak, magenta above it). Screenshots taken with
+GDI in HDR mode show Windows' SDR rendition, not the signal, so the captures are the evidence.
+
+Run on the development PC (RTX 3080 Ti, 3440x1440 display reporting 418 nits peak and full
+frame, Windows HDR on, SDR content brightness 240 nits):
+
+```
+Condemned.exe source\default_unpacked.xex --mute --capture-output build\hdrcap\d@34,60,170,190,205
+```
+
+with scripted Enter/Space presses through the intros, menu and the opening of level 1.
+The log reads:
+
+```
+D3D12: display \\.\DISPLAY1: HDR mode, 418 nits peak, 418 nits full-frame
+D3D12: paper white auto: 240 nits (Windows SDR content brightness)
+D3D12: peak brightness auto: 418 nits (display 418, at most 4x paper white)
+D3D12: HDR10 output: colour space G2084/P2020 (ST.2084, Rec.2020), format R10G10B10A2_UNORM,
+       paper white 240 nits, peak 418 nits; metadata MaxMasteringLuminance 417, MaxCLL 417, MaxFALL 240
+```
+
+| Capture | Scene | Mean | 99th pct | Max | Above paper white | At peak | Above peak |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 34 s | title screen ("Press START") | 3.4 | 28.5 | 416 | 0.15% | 0.03% | 0 |
+| 60 s | main menu | 18.2 | 119 | 416 | 0.37% | 0.15% | 0 |
+| 170 s | level 1 cutscene, alley | 4.2 | 25.2 | 116 | 0 | 0 | 0 |
+| 190 s | level 1 cutscene, car | 7.2 | 42.3 | 412 | 0.01% | 0 | 0 |
+| 205 s | level 1 gameplay, HUD and subtitle | 8.1 | 105 | 416 | 0.02% | 0.003% | 0 |
+
+(Luminance in nits, Rec.2020 weights.) Findings:
+
+- No pixel is encoded above the display's peak, so nothing is clipped by the display, and no
+  colour falls outside Rec.709 after the conversion (no gamut excursions).
+- The HUD (objective note, health bar), subtitles and menu text sit below paper white (grey
+  zone): they are not pushed to the peak and are not washed out. Only near-white
+  content reaches the expansion: lamps, the title logo's white, intro title-card text and
+  light bars. On this 418-nit display that is at most 1.7x paper white.
+- Blacks stay at 0 nits (the present shader uses gamma 2.2, not the sRGB curve Windows applies
+  to SDR desktop content, so shadows are not lifted).
+
+Defaults tuned from this run: paper white is now `auto` (Windows' SDR content brightness, here
+240 nits, instead of a fixed 200, so the game matches the desktop), and the automatic peak is
+capped at 4x paper white. That cap does not change anything on this display, but it keeps
+SDR-mastered white text and title cards from going to 1000+ nits on brighter displays. An
+earlier run with paper white 200 had the intro's white title card (2.3% of the screen) at the
+418-nit peak, which looks right here but would be glaring at four times that.
+
+The keys were scripted, but Spencer was at the PC during the session and could have pressed
+keys too; the two runs reached the menu at different times (the 60 s capture shows credits in
+one run and the main menu in the other). The luminance results do not depend on the input.
+

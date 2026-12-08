@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
 struct SDL_Window;
 union SDL_Event;
@@ -36,6 +38,10 @@ public:
     // The device (valid after a successful Init).
     Rhi::Device& GetDevice() { return *m_device; }
 
+    // --capture-output PREFIX@S1,S2,...: write the presented back buffer (Rhi::Device::
+    // CaptureNextPresent) to PREFIX-S.bbuf at each S seconds after Init.
+    void SetCaptures(const std::string& prefix, std::vector<double> seconds);
+
 private:
     SDL_Window* m_window = nullptr;
     std::unique_ptr<Rhi::Device> m_device;
@@ -43,4 +49,7 @@ private:
     std::atomic<uint64_t> m_presented{0};
     uint64_t m_title_presented = 0;     // main thread: frames at the last title update
     uint64_t m_title_time_ns = 0;
+    std::string m_capture_prefix;       // GPU thread
+    std::vector<double> m_capture_seconds;
+    uint64_t m_init_time_ns = 0;
 };

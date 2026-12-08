@@ -85,6 +85,7 @@ if(CONDEMNED_RHI_D3D12)
     # libraries (CLAUDE.md §2, RHI boundary). A Vulkan backend would be a sibling target.
     add_library(CondemnedGpuD3D12 STATIC
         gpu/d3d12/d3d12_device.cpp
+        gpu/d3d12/display_info.cpp
         gpu/d3d12/d3d12_shader_compiler.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")

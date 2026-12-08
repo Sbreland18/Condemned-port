@@ -9,6 +9,8 @@
 //   --show-draw N      present the logical render target as it is after draw N of each frame
 //   --check-frame N    at VdSwap N read back the presented frame and exit: 0 if it looks rendered
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
+//   --capture-output PREFIX@S1,S2,...  write the back buffer as presented (HDR10: PQ / Rec.2020)
+//                      to PREFIX-S.bbuf at S seconds after the window opens (tools/bbuf.py reads it)
 // Closing the window ends the process with exit code 0.
 
 #include "audio_sink.h"
@@ -27,6 +29,7 @@
 #include <SDL3/SDL_main.h>
 
 #include <chrono>
+#include <string>
 #include <unordered_set>
 #include <vector>
 #include <cstdlib>
@@ -78,6 +81,8 @@ int main(int argc, char** argv)
     const char* shader_dump_dir = "";
     uint32_t show_resolve = 0, show_draw = 0;
     uint64_t check_frame = 0;
+    std::string capture_prefix;
+    std::vector<double> capture_seconds;
     bool mute = false;
     for (int i = 1; i < argc;)
     {
@@ -100,6 +105,21 @@ int main(int argc, char** argv)
             show_draw = uint32_t(strtoul(argv[i + 1], nullptr, 10)), consumed = 2;
         else if (strcmp(argv[i], "--mute") == 0)
             mute = true, consumed = 1;
+        else if (strcmp(argv[i], "--capture-output") == 0 && i + 1 < argc)
+        {
+            const std::string arg = argv[i + 1];
+            const size_t at = arg.rfind('@');
+            capture_prefix = arg.substr(0, at);
+            for (const char* p = at == std::string::npos ? "" : arg.c_str() + at + 1; *p != 0;)
+            {
+                char* end = nullptr;
+                capture_seconds.push_back(strtod(p, &end));
+                if (end == p)
+                    break;
+                p = *end == ',' ? end + 1 : end;
+            }
+            consumed = 2;
+        }
         else if (strcmp(argv[i], "--check-frame") == 0 && i + 1 < argc)
             check_frame = strtoull(argv[i + 1], nullptr, 10), consumed = 2;
         if (consumed == 0)
@@ -132,6 +152,8 @@ int main(int argc, char** argv)
     Presenter presenter;
     if (!presenter.Init(Port::Config::Get().render_width, Port::Config::Get().render_height, gpu_validation))
         return 5;
+    if (!capture_seconds.empty())
+        presenter.SetCaptures(capture_prefix, capture_seconds);
     HostInput input;
     {
         const char* base = SDL_GetBasePath(); // next to the executable, like the shader cache

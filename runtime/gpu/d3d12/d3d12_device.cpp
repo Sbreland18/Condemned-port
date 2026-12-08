@@ -454,7 +454,14 @@ float4 main(V i) : SV_Target
                     SetConstants(Rhi::ConstantBlock::Shared, &constants, sizeof(constants));
                     m_list->DrawInstanced(3, 1, 0, 0);
                 }
-                Barrier(back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+                if (!m_capture_path.empty())
+                {
+                    Barrier(back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    RecordBackBufferCopy(back_buffer);
+                    Barrier(back_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+                }
+                else
+                    Barrier(back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
             }
             PIXEndEvent(m_list.Get()); // "Frame"
             if (!Check(m_list->Close(), "CommandList::Close"))
@@ -468,6 +475,8 @@ float4 main(V i) : SV_Target
             f.fence_value = ++m_fence_counter;
             m_queue->Signal(m_fence.Get(), f.fence_value);
             m_frame_slot = (m_frame_slot + 1) % kFramesInFlight;
+            if (m_capture_buffer)
+                WriteBackBufferCapture(f.fence_value);
             // New pipelines are written to the disk cache at most every 300 frames (and at exit).
             if (m_library_dirty && ++m_frames_since_save >= 300)
                 SavePipelineLibrary(), m_frames_since_save = 0;
@@ -526,6 +535,67 @@ float4 main(V i) : SV_Target
                        size_t(t.width) * 4);
             buffer->Unmap(0, nullptr);
             return true;
+        }
+
+        void CaptureNextPresent(const std::string& path) override
+        {
+            m_capture_path = path;
+        }
+
+        // Present with a capture requested: copy the back buffer (COPY_SOURCE) to a readback buffer.
+        void RecordBackBufferCopy(ID3D12Resource* back_buffer)
+        {
+            const D3D12_RESOURCE_DESC rd = back_buffer->GetDesc();
+            UINT64 bytes = 0;
+            m_device->GetCopyableFootprints(&rd, 0, 1, 0, &m_capture_footprint, nullptr, nullptr, &bytes);
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = bytes;
+            bd.Height = 1;
+            bd.DepthOrArraySize = 1;
+            bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&m_capture_buffer)),
+                       "CreateCommittedResource (capture)"))
+            {
+                m_capture_path.clear();
+                return;
+            }
+            D3D12_TEXTURE_COPY_LOCATION dst{m_capture_buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            dst.PlacedFootprint = m_capture_footprint;
+            D3D12_TEXTURE_COPY_LOCATION src{back_buffer, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            src.SubresourceIndex = 0;
+            m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
+
+        // After that frame's submit: wait for it and write the file (format in rhi.h).
+        void WriteBackBufferCapture(uint64_t fence_value)
+        {
+            WaitForFence(fence_value);
+            const std::string path = std::move(m_capture_path);
+            m_capture_path.clear();
+            ComPtr<ID3D12Resource> buffer = std::move(m_capture_buffer);
+            void* mapped = nullptr;
+            if (!Check(buffer->Map(0, nullptr, &mapped), "Map (capture)"))
+                return;
+            const auto& fp = m_capture_footprint.Footprint;
+            std::ofstream out(path, std::ios::binary);
+            const uint32_t header[5] = {0x46554242u /* "BBUF" */, fp.Width, fp.Height, uint32_t(fp.Format), m_hdr ? 1u : 0u};
+            const float levels[2] = {m_paper_white, m_peak};
+            out.write(reinterpret_cast<const char*>(header), sizeof(header));
+            out.write(reinterpret_cast<const char*>(levels), sizeof(levels));
+            for (uint32_t y = 0; y < fp.Height; y++)
+                out.write(static_cast<const char*>(mapped) + m_capture_footprint.Offset + size_t(y) * fp.RowPitch, std::streamsize(fp.Width) * 4);
+            buffer->Unmap(0, nullptr);
+            if (out)
+                LOG_GPU(INFO, "D3D12: back buffer %ux%u (format %u, %s) written to %s", fp.Width, fp.Height, unsigned(fp.Format),
+                        m_hdr ? "HDR10" : "SDR", path.c_str());
+            else
+                LOG_GPU(ERROR, "D3D12: back buffer capture %s could not be written", path.c_str());
         }
 
         void PushMarker(const char* name) override
@@ -1413,13 +1483,17 @@ float4 main(V i) : SV_Target
         {
             m_hdr_requested = hdr;
             m_peak = peak_nits;
-            m_paper_white = paper_white_nits > 0.0f ? paper_white_nits : 200.0f;
+            m_paper_white = paper_white_nits; // 0: Windows' SDR content brightness (ChooseOutputFormat)
         }
 
     private:
         // HDR10 when requested and the display that holds the window is in HDR mode
-        // (IDXGIOutput6 colour space G2084 / P2020, i.e. Windows HDR on). Peak 0 = the display's
-        // reported MaxLuminance. Logs the choice.
+        // (IDXGIOutput6 colour space G2084 / P2020, i.e. Windows HDR on). Paper white 0 = the
+        // SDR content brightness set in Windows for that display (so the game's white matches
+        // the desktop's; 200 if unreadable). Peak 0 = the display's reported MaxLuminance, at
+        // most kAutoPeakRatio x paper white: the picture is SDR-mastered, and expanding its
+        // whites (text, title cards, lamps) much further is glaring rather than detailed.
+        // Logs the choice.
         void ChooseOutputFormat()
         {
             m_hdr = false;
@@ -1446,8 +1520,21 @@ float4 main(V i) : SV_Target
                         LOG_GPU(WARN, "D3D12: HDR requested but the display is not in HDR mode; presenting SDR");
                         return;
                     }
+                    if (m_paper_white <= 0.0f)
+                    {
+                        const float windows = Rhi::SdrWhiteLevelNits(desc.DeviceName);
+                        m_paper_white = windows >= 80.0f ? windows : 200.0f;
+                        LOG_GPU(INFO, "D3D12: paper white auto: %.0f nits (%s)", double(m_paper_white),
+                                windows >= 80.0f ? "Windows SDR content brightness" : "SDR content brightness unknown; default");
+                    }
                     if (m_peak <= 0.0f)
-                        m_peak = desc.MaxLuminance > 0.0f ? desc.MaxLuminance : 1000.0f;
+                    {
+                        constexpr float kAutoPeakRatio = 4.0f;
+                        const float display = desc.MaxLuminance > 0.0f ? desc.MaxLuminance : 1000.0f;
+                        m_peak = std::min(display, kAutoPeakRatio * m_paper_white);
+                        LOG_GPU(INFO, "D3D12: peak brightness auto: %.0f nits (display %.0f, at most %.0fx paper white)",
+                                double(m_peak), double(display), double(kAutoPeakRatio));
+                    }
                     m_peak = std::max(m_peak, m_paper_white);
                     m_hdr = true;
                     m_back_format = DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -1481,8 +1568,11 @@ float4 main(V i) : SV_Target
             md.MaxContentLightLevel = UINT16(std::min(m_peak, 10000.0f));
             md.MaxFrameAverageLightLevel = UINT16(std::min(m_paper_white, 10000.0f));
             sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(md), &md);
-            LOG_GPU(INFO, "D3D12: HDR10 output (ST.2084, Rec.2020), paper white %.0f nits, peak %.0f nits",
-                    double(m_paper_white), double(m_peak));
+            LOG_GPU(INFO,
+                    "D3D12: HDR10 output: colour space G2084/P2020 (ST.2084, Rec.2020), format R10G10B10A2_UNORM, paper "
+                    "white %.0f nits, peak %.0f nits; metadata MaxMasteringLuminance %u, MaxCLL %u, MaxFALL %u",
+                    double(m_paper_white), double(m_peak), md.MaxMasteringLuminance, unsigned(md.MaxContentLightLevel),
+                    unsigned(md.MaxFrameAverageLightLevel));
             return true;
         }
 
@@ -1506,6 +1596,9 @@ float4 main(V i) : SV_Target
         bool m_hdr_requested = false, m_hdr = false;
         float m_peak = 0.0f, m_paper_white = 200.0f;
         DXGI_FORMAT m_back_format = kBackBufferFormat;
+        std::string m_capture_path; // --capture-output: written after the next present
+        ComPtr<ID3D12Resource> m_capture_buffer;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT m_capture_footprint{};
         std::filesystem::path m_cache_dir;          // empty: no disk cache
         ComPtr<ID3D12PipelineLibrary> m_library;
         std::vector<uint8_t> m_library_blob;       // backs m_library while it lives

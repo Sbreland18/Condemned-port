@@ -172,6 +172,12 @@ namespace Rhi
         // For tests and debugging; call between frames (after EndFrame).
         virtual bool ReadTexture(Texture& texture, std::vector<uint8_t>& rgba) = 0;
 
+        // Debugging (--capture-output): write the swap chain's back buffer as the next EndFrame
+        // presents it to `path`, exactly as the display receives it (HDR10: PQ-encoded Rec.2020
+        // in R10G10B10A2). File: "BBUF", u32 width, u32 height, u32 DXGI format, u32 HDR flag,
+        // f32 paper white, f32 peak, then rows of width * 4 bytes. Waits for the GPU.
+        virtual void CaptureNextPresent(const std::string& path) = 0;
+
         // Debug markers around passes (PIX / RenderDoc / Nsight, CLAUDE.md §8).
         virtual void PushMarker(const char* name) = 0;
         virtual void PopMarker() = 0;
@@ -251,10 +257,11 @@ namespace Rhi
         std::string cache_dir;
         // HDR10 output (Phase 4): when the window's display is in HDR mode the swap chain is
         // 10-bit ST.2084 / Rec.2020 and the present pass expands the title's SDR picture
-        // (paper_white_nits for SDR white, highlights up to peak_nits; 0 = the display's
-        // reported peak). Otherwise SDR, logged.
+        // (paper_white_nits for SDR white, highlights up to peak_nits). 0 = automatic: paper
+        // white from Windows' SDR content brightness, peak from the display's reported peak
+        // (capped at 4x paper white). Otherwise SDR, logged.
         bool hdr = false;
-        float peak_nits = 0.0f, paper_white_nits = 200.0f;
+        float peak_nits = 0.0f, paper_white_nits = 0.0f;
     };
 
     // Create a device of the given backend (rhi.cpp). Returns nullptr on failure (logged).

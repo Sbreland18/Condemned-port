@@ -34,10 +34,11 @@ VSync = on
 AspectRatio = auto
 
 # HDR10 output when Windows HDR is on for the game's display (off: always SDR). The game's
-# picture is SDR; PaperWhite sets how bright its white is (nits), and PeakBrightness how far
-# the brightest highlights are expanded (nits; auto = the display's reported peak).
+# picture is SDR; PaperWhite sets how bright its white is (nits; auto = Windows' "SDR content
+# brightness", so the game matches the desktop), and PeakBrightness how far the brightest
+# highlights are expanded (nits; auto = the display's reported peak, at most 4x PaperWhite).
 HDR = on
-PaperWhite = 200
+PaperWhite = auto
 PeakBrightness = auto
 )";
 
@@ -142,7 +143,7 @@ PeakBrightness = auto
                 else if (Is(name, "HDR"))
                     ok = ParseBool(value, c.hdr);
                 else if (Is(name, "PaperWhite"))
-                    ok = ParseNits(value, false, c.paper_white);
+                    ok = ParseNits(value, true, c.paper_white);
                 else if (Is(name, "PeakBrightness"))
                     ok = ParseNits(value, true, c.peak_brightness);
                 else
@@ -177,9 +178,10 @@ PeakBrightness = auto
         else
             Apply(file, path.c_str(), c);
         g_config = c;
-        LOG_PATCH(INFO, "Graphics settings: unlocked frame rate %s, limit %.0f fps, vsync %s; HDR %s, paper white %.0f, peak %s",
+        LOG_PATCH(INFO, "Graphics settings: unlocked frame rate %s, limit %.0f fps, vsync %s; HDR %s, paper white %s, peak %s",
                   c.unlock_fps ? "on" : "off", static_cast<double>(c.fps_limit), c.vsync ? "on" : "off", c.hdr ? "on" : "off",
-                  static_cast<double>(c.paper_white), c.peak_brightness > 0 ? std::to_string(int(c.peak_brightness)).c_str() : "auto");
+                  c.paper_white > 0 ? std::to_string(int(c.paper_white)).c_str() : "auto",
+                  c.peak_brightness > 0 ? std::to_string(int(c.peak_brightness)).c_str() : "auto");
     }
 
     void ResolveRenderSize(int display_width, int display_height)

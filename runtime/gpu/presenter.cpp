@@ -4,7 +4,9 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <functional>
 
 Presenter::~Presenter()
 {
@@ -49,6 +51,7 @@ bool Presenter::Init(uint32_t width, uint32_t height, bool gpu_validation)
     if (m_device == nullptr)
         return false;
     m_title_time_ns = SDL_GetTicksNS();
+    m_init_time_ns = SDL_GetTicksNS();
     return true;
 }
 
@@ -83,8 +86,23 @@ bool Presenter::PumpEvents(const std::function<void(const SDL_Event&)>& on_event
     return true;
 }
 
+void Presenter::SetCaptures(const std::string& prefix, std::vector<double> seconds)
+{
+    std::sort(seconds.begin(), seconds.end(), std::greater<double>()); // next one at the back
+    m_capture_prefix = prefix;
+    m_capture_seconds = std::move(seconds);
+}
+
 void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
 {
+    if (!m_capture_seconds.empty() &&
+        double(SDL_GetTicksNS() - m_init_time_ns) / double(SDL_NS_PER_SECOND) >= m_capture_seconds.back())
+    {
+        char path[512];
+        snprintf(path, sizeof(path), "%s-%g.bbuf", m_capture_prefix.c_str(), m_capture_seconds.back());
+        m_device->CaptureNextPresent(path);
+        m_capture_seconds.pop_back();
+    }
     // VSync on (graphics.ini): present on the host's vertical blank, like the console's swap.
     // Off: at once (tearing where supported).
     if (m_device->EndFrame(frame, Port::Config::Get().vsync ? 1 : 0))
