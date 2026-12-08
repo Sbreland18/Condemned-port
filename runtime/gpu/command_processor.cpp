@@ -348,6 +348,7 @@ void CommandProcessor::TraceDraw(uint32_t opcode, const uint32_t* data, uint32_t
 
 void CommandProcessor::EndFrame(uint64_t swap_index)
 {
+    m_present = m_scene.EndFrame(swap_index, m_front);
     m_frames++;
     const bool changed = !(m_frame == m_last_logged);
     if ((m_frames <= 3 || changed) && m_summaries < 200)

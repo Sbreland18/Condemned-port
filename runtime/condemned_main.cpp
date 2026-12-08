@@ -7,6 +7,8 @@
 //   --shader-dump DIR  write each translated shader's HLSL to DIR
 //   --show-resolve A   present the resolve target at guest address A (hex) instead of the frame
 //   --show-draw N      present the logical render target as it is after draw N of each frame
+//   --scene-view V     present a scene buffer instead of the frame (runtime/gpu/scene_buffers.h):
+//                      depth, normals, motion or reprojection
 //   --check-frame N    at VdSwap N read back the presented frame and exit: 0 if it looks rendered
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 //   --capture-output PREFIX@S1,S2,...  write the back buffer as presented (HDR10: PQ / Rec.2020)
@@ -82,6 +84,7 @@ int main(int argc, char** argv)
     uint32_t trace_draw_frames = 0, trace_draw_first = 0;
     const char* shader_dump_dir = "";
     uint32_t show_resolve = 0, show_draw = 0;
+    SceneBuffers::DebugView scene_view = SceneBuffers::DebugView::Off;
     uint64_t check_frame = 0;
     std::string capture_prefix;
     std::vector<double> capture_seconds;
@@ -105,6 +108,12 @@ int main(int argc, char** argv)
             show_resolve = uint32_t(strtoul(argv[i + 1], nullptr, 16)), consumed = 2;
         else if (strcmp(argv[i], "--show-draw") == 0 && i + 1 < argc)
             show_draw = uint32_t(strtoul(argv[i + 1], nullptr, 10)), consumed = 2;
+        else if (strcmp(argv[i], "--scene-view") == 0 && i + 1 < argc)
+        {
+            if (!SceneBuffers::ParseDebugView(argv[i + 1], scene_view))
+                LOG_GPU(WARN, "--scene-view %s: not off, depth, normals, motion or reprojection; ignored", argv[i + 1]);
+            consumed = 2;
+        }
         else if (strcmp(argv[i], "--mute") == 0)
             mute = true, consumed = 1;
         else if (strcmp(argv[i], "--capture-output") == 0 && i + 1 < argc)
@@ -190,6 +199,7 @@ int main(int argc, char** argv)
     command_processor.SetShaderDumpDir(shader_dump_dir);
     command_processor.SetShowResolve(show_resolve);
     command_processor.SetShowDraw(show_draw);
+    command_processor.SetSceneDebugView(scene_view);
     command_processor.IndexImageShaders();
     Video::SetCommandSink(&command_processor);
     Video::SetSwapHandler([&](const Video::SwapInfo& swap) {

@@ -11,6 +11,7 @@
 
 #include "kernel_video.h"
 #include "rhi.h"
+#include "scene_buffers.h"
 #include "xenos_shader.h"
 
 #include <cstdint>
@@ -28,7 +29,7 @@ class CommandProcessor final : public Video::CommandSink
 {
 public:
     // device: compiles the translated shaders; nullptr skips translation.
-    explicit CommandProcessor(Rhi::Device* device) : m_device(device) {}
+    explicit CommandProcessor(Rhi::Device* device) : m_device(device), m_scene(device) {}
 
     // Debugging aids. Log every draw's state for the first rames frames; write each
     // translated shader's HLSL to dump_dir (empty: none).
@@ -41,6 +42,8 @@ public:
     void SetShowDraw(uint32_t draw) { m_show_draw = draw; }
     bool Tracing() const { return m_frames >= m_trace_first && m_frames - m_trace_first < m_trace_frames; }
     void SetShaderDumpDir(std::string dir) { m_shader_dump_dir = std::move(dir); }
+    // Debugging (--scene-view): present a scene buffer (scene_buffers.h) instead of the frame.
+    void SetSceneDebugView(SceneBuffers::DebugView view) { m_scene.SetDebugView(view); }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
     void IndexImageShaders();
@@ -51,8 +54,11 @@ public:
     // frame's draw/shader mix changes, then resets the per-frame counters.
     void EndFrame(uint64_t swap_index);
 
-    // The texture the title last resolved its frame to (nullptr before the first resolve).
-    Rhi::Texture* FrontBuffer() const { return m_front; }
+    // The texture the title last resolved its frame to (nullptr before the first resolve), or
+    // the scene buffers debug view of the frame when one is shown.
+    Rhi::Texture* FrontBuffer() const { return m_present != nullptr ? m_present : m_front; }
+    // Linear depth, normals and motion vectors of the last frame with a 3D scene.
+    const SceneBuffers& GetSceneBuffers() const { return m_scene; }
 
     struct Shader
     {
@@ -203,4 +209,6 @@ private:
     bool m_depth_pack_failed = false;
     std::set<std::string> m_logged_once;
     Rhi::Texture* m_front = nullptr;
+    Rhi::Texture* m_present = nullptr; // debug view shown instead of m_front (this frame)
+    SceneBuffers m_scene;
 };

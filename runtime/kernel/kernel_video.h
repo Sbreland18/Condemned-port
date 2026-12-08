@@ -42,4 +42,24 @@ namespace Video
     };
     // Set before the title starts (the sink must outlive the process's GPU use).
     void SetCommandSink(CommandSink* sink);
+
+    // VdSwap calls so far. The frame the title is building is SwapsIssued() + 1, which is also
+    // the SwapInfo::index of the swap that ends it.
+    uint64_t SwapsIssued();
+
+    // The title's main scene camera of a frame, handed from the game's render thread
+    // (patches/scene_camera.cpp) to the renderer, which uses it to export linear depth, normals
+    // and motion vectors (runtime/gpu/scene_buffers.h). Matrices are row-major and act on
+    // column vectors: clip = world_to_clip * (x, y, z, 1).
+    struct SceneCamera
+    {
+        float world_to_clip[16] = {};
+        float view_to_clip[16] = {};
+        float eye[3] = {};
+    };
+    // Game thread: the camera of frame `frame` (SwapsIssued() + 1); replaces an earlier one.
+    void SetSceneCamera(uint64_t frame, const SceneCamera& camera);
+    // GPU thread, at the frame's swap: false if no camera was set for `frame` (menus, loading
+    // screens) or it is too old to be kept.
+    bool GetSceneCamera(uint64_t frame, SceneCamera& out);
 }

@@ -99,6 +99,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/command_processor.cpp
         gpu/command_processor_draw.cpp
         gpu/presenter.cpp
+        gpu/scene_buffers.cpp
         gpu/rhi.cpp
         gpu/xenos_shader.cpp
     )
@@ -125,6 +126,7 @@ if(CONDEMNED_RHI_D3D12)
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/frame_rate.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/focus_pause.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/post_fx.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/scene_camera.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_center.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_menu_input.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_pc_settings.cpp"

@@ -505,3 +505,114 @@ Verified:
   the game's per-frame read returns 0.
 - Head bob, camera kick, blur when hit and letterbox were not seen on screen yet (they need
   walking, being hit, or a scripted scene).
+
+## Scene buffers: linear depth, normals and motion vectors
+
+The upscalers (DLSS, FSR, XeSS) and the later denoisers (Phase 5) take per-pixel depth,
+normals and motion vectors with the frame. The title has none of these as buffers, so the
+renderer makes them each frame from two things it can get: the scene's depth and the main
+camera. `runtime/gpu/scene_buffers.{h,cpp}`, `patches/scene_camera.cpp`.
+
+### The camera (`patches/scene_camera.cpp`)
+
+Before drawing an object the engine sets its shader parameters in sub_822AB060(r4 mode,
+r5 object transform, r7 render context). The parameters are global records that the
+engine's constructors name (sub_830EEF60..: `fScene_FarZ`, `fScene_NearZ`, `mObjectToClip`,
+`mObjectToWorld`, `vObjectSpaceEyePos`). Mode 1 (world geometry) sets `mObjectToClip` from
+context+236, mode 0 sets it to the product of context+236 and the object's transform, and
+mode 2 (view space) sets it from context+108. So context+236 is the camera's world-to-clip
+matrix, context+108 its projection and context+640 the eye.
+
+The render context lives on the render thread's stack, and several cameras draw in one frame.
+An instrumented run logged each context every 3 s:
+
+- the player's view: most objects;
+- a second pass with the same eye;
+- one with another eye;
+- one with a 0.01 near plane.
+
+The hook counts, per frame, the objects drawn with each world-to-clip matrix. It hands the
+matrix with the most objects to the renderer (`Video::SetSceneCamera`), keyed by the frame
+being built (`Video::SwapsIssued() + 1`, the number of the VdSwap that ends it). The command
+processor reads it at that frame's swap.
+
+The logged matrices are row-major and act on column vectors (translation in the fourth
+column). The projection is `0.662 0 0 0 | 0 1.589 0 0 | 0 0 1 -4.3 | 0 0 1 0`. That is a 2.4:1
+aspect at 1728x720, near plane 4.3 and no far plane: depth = 1 - 4.3 / view z. Walking moves
+the eye along the view axis, and head bob shows as a small roll in the matrix.
+
+### The export (`runtime/gpu/scene_buffers.cpp`)
+
+- **Scene depth.** At each depth resolve of the full render size, the resolved rectangle of
+  the logical depth target is copied into an R32F texture. With predicated tiling that is one
+  resolve per tile. The shadow map (128x128) and the small post-processing targets are left
+  out. The copy holds the scene's depth before the HUD and post-processing.
+- **At the swap.** When the frame has scene depth and a camera, three full-screen passes
+  write the following:
+
+| Buffer | Format | Contents |
+| --- | --- | --- |
+| Linear depth | R32_FLOAT | View z (clip w) in world units, from the inverse of the world-to-clip matrix; FLT_MAX where nothing was drawn |
+| Normals | R16G16B16A16_FLOAT | World-space unit normal facing the camera, from the cross product of the position differences to the nearer neighbour on each axis (so edges take the pixel's own surface); 0 where nothing was drawn |
+| Motion vectors | R16G16_FLOAT | Previous minus current position in pixels, +y down (the DLSS / FSR / XeSS convention), from `previous world_to_clip * inverse(world_to_clip)` applied to each pixel's clip position |
+
+The matrices are combined in double precision on the CPU. Positions are taken relative to
+the eye, so world coordinates in the thousands keep their precision in float. Points at depth
+1 reproject as directions, so the sky gets the camera's rotation.
+
+Limits:
+
+- The motion vectors are the camera's. Characters and physics props get only the camera
+  motion part. Per-object motion needs each draw's previous transform and is future work.
+- The game renders without jitter, so there is nothing to cancel yet. An upscaler that adds
+  jitter will have to add it to the projection and remove it here.
+- Menus and loading screens have no camera, and nothing is exported for them.
+- The buffers are available through `CommandProcessor::GetSceneBuffers()`. No consumer
+  exists until the upscaler SDKs.
+
+All five pipelines (copy, three exports, debug view) are created through the RHI. The
+pipeline manifest therefore records them, and the next start pre-builds them.
+
+### Debug views (`--scene-view`, CLAUDE.md §8)
+
+`Condemned.exe ... --scene-view depth|normals|motion|reprojection` presents a buffer instead
+of the frame:
+
+- `depth`: log scale, white at the near plane, black at 4096 units and for the sky.
+- `normals`: n * 0.5 + 0.5.
+- `motion`: 0.5 + vector / 32 px in red (x) and green (y). Grey means still.
+- `reprojection`: the per-channel difference x 4 between the frame and the previous frame,
+  fetched bilinearly at each pixel's motion vector. Black means the vectors move the previous
+  picture exactly onto this one.
+
+### Verification
+
+All checks were in the first level: Enter at 27 s and 33 s, then about 170 s after the load
+screen. A temporary binding `LookRight = L` was used for turning; bindings.ini was restored
+afterwards.
+
+- **Startup.** The log has `Scene camera: first one in frame 1969, eye (-3861.41, -2582.99,
+  -10225.27), near plane 4.300` and `Scene buffers: 1728x720 linear depth, normals and motion
+  vectors`. It also has `Scene buffers: first export in frame 1969`, which is the menu's 3D
+  background.
+- **`motion`, walking forward.** The vectors spread out from the centre: red on the left,
+  cyan on the right, green at the top, blue at the bottom. Standing still the view is
+  uniform grey.
+- **`motion`, turning right.** The picture is red across the screen, with the vertical
+  component changing sign between the corners, as yaw under perspective should give.
+- **`reprojection`, walking and turning.** Static scenery comes out black. What remains is
+  thin outlines on high-contrast detail (the chain-link fence, the car's outline), which is
+  what bilinear resampling of an unfiltered picture leaves. Bright areas appear only where
+  new scenery comes into view: the right edge while turning right, and the railing next to
+  the camera while walking.
+- **Frame pairing.** A temporary build reprojected the right half of the screen with the
+  camera pair one frame earlier, i.e. (frame - 1, frame - 2). That half showed every edge
+  doubled, as with no motion vectors, while the left half (frame, frame - 1) stayed black.
+  So the camera of frame N is paired with that frame's depth and picture.
+- **`depth` and `normals`.** Both match the picture:
+  - depth shades from the car in front to the buildings behind;
+  - the sky is black;
+  - walls have flat normals that differ by facing, and the floor is light green (+y up);
+  - the alpha-tested chain-link fence is noisy, as expected for a 1-pixel lattice.
+- **Build.** `cmake --build build` reports no warnings, and `ctest --test-dir build` passes
+  8 of 8.

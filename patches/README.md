@@ -16,6 +16,9 @@ overrides a recompiled function with a strong `PPC_FUNC(sub_X)` that calls `__im
 - `post_fx.cpp`: effect toggles (head bob, camera kick, blur when hit, bloom, letterbox) through
   the engine's console-variable lookup and reads (sub_821ADFE8, sub_821870B0, sub_821ED658,
   sub_82186D48), behind `graphics.ini` and PC Settings > Effects, see `docs/phase4-modern.md`.
+- `scene_camera.cpp`: the main scene camera of each frame (world-to-clip matrix, projection, eye)
+  from the engine's per-object shader parameter setup (sub_822AB060), handed to the renderer
+  for the depth / normals / motion vectors export, see `docs/phase4-modern.md`, scene buffers.
 - `widescreen.cpp`: Hor+ back buffer through the renderer's device creation (sub_8227D2A8),
   behind `AspectRatio` in `graphics.ini`, see `docs/phase4-modern.md`, Milestone 2.
 - `xui_center.cpp`: centres the XUI menu scenes (authored 1280 wide) in a wider frame, through

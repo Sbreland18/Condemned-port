@@ -1391,7 +1391,13 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     snprintf(name, sizeof(name), "Resolve (%d,%d)-(%d,%d) to 0x%08X", lx0, ly0, lx1, ly1, base);
     Rhi::ScopedMarker marker(*m_device, name);
     if (depth)
+    {
         PackDepth(*rt.texture, rect);
+        // The scene's depth (full-size resolves; the shadow map and other small targets are not)
+        // for the scene buffers export at the swap.
+        if (pitch == RenderWidth() && height == RenderHeight())
+            m_scene.CaptureDepth(*m_depth, rect);
+    }
     else
         m_device->CopyTexture(*rt.texture, uint32_t(lx0), uint32_t(ly0), *m_rt, uint32_t(lx0), uint32_t(ly0), uint32_t(lx1 - lx0),
                               uint32_t(ly1 - ly0));

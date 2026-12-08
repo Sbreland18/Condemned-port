@@ -103,6 +103,17 @@ namespace
     std::atomic<uint64_t> g_fences{0};
     Video::SwapHandler g_swap_handler; // set before the title starts, read-only afterwards
     Video::CommandSink* g_sink = nullptr; // likewise
+    std::atomic<uint64_t> g_swaps_issued{0}; // VdSwap calls
+
+    // Scene cameras of the last frames, by frame number (slot = frame % size). The game thread
+    // sets the frame it builds while the GPU thread may still be on earlier ones.
+    struct SceneCameraSlot
+    {
+        uint64_t frame = 0;
+        Video::SceneCamera camera;
+    };
+    std::mutex g_scene_camera_mutex;
+    std::array<SceneCameraSlot, 8> g_scene_cameras;
 
     struct NullGpu
     {
@@ -536,8 +547,7 @@ PPC_FUNC(__imp__VdSwap)
     constexpr uint32_t kSwapDwords = 64;
     constexpr uint32_t kType2Nop = 0x80000000;
     const uint32_t buffer = ctx.r3.u32;
-    static std::atomic<uint64_t> swaps{0};
-    const uint64_t n = swaps.fetch_add(1) + 1;
+    const uint64_t n = g_swaps_issued.fetch_add(1) + 1;
     // Type-3 header: count field = data dwords - 1, so 2 data dwords -> 1.
     GuestMemory::Write32(buffer, 0xC0000000u | (1u << 16) | (PM4_RUNTIME_SWAP << 8));
     GuestMemory::Write32(buffer + 4, kSwapMagic);
@@ -559,6 +569,29 @@ void Video::SetSwapHandler(SwapHandler handler)
 void Video::SetCommandSink(CommandSink* sink)
 {
     g_sink = sink;
+}
+
+uint64_t Video::SwapsIssued()
+{
+    return g_swaps_issued.load();
+}
+
+void Video::SetSceneCamera(uint64_t frame, const SceneCamera& camera)
+{
+    std::lock_guard lock(g_scene_camera_mutex);
+    auto& slot = g_scene_cameras[frame % g_scene_cameras.size()];
+    slot.frame = frame;
+    slot.camera = camera;
+}
+
+bool Video::GetSceneCamera(uint64_t frame, SceneCamera& out)
+{
+    std::lock_guard lock(g_scene_camera_mutex);
+    const auto& slot = g_scene_cameras[frame % g_scene_cameras.size()];
+    if (frame == 0 || slot.frame != frame)
+        return false;
+    out = slot.camera;
+    return true;
 }
 
 uint32_t Video::ReadRegister(uint32_t index)
