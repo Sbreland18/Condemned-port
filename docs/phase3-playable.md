@@ -92,3 +92,17 @@ from the title screen, Space starts New Game.
   hook in the title's archive reader (not done). Directory listings still show the disc.
 - Checked: with `StartupAssets\SEGALOGO.wmv` in a mods directory (a copy of wblogo.wmv),
   `game:\StartupAssets\segalogo.wmv` opens the mod file and plays as wblogo does.
+## Stability: first level (milestone 5, first pass)
+
+- Played with real key presses (Win32 `keybd_event` into the window, scratch script): title,
+  New Game, the intro cutscene skipped with A (Space), then walking (W), turning (stick keys)
+  and searching (E) in the first level for about two minutes. 170 s in total, at 30-33 fps.
+  No crash, no hang, the HUD (health bar) is drawn, and a checkpoint is saved on entry.
+- Recurring warnings in that run, none of them new: NtClose of 0xFFFFFFFF (the title closes
+  failed opens; the kernel answers STATUS_INVALID_HANDLE as the real one does), XamEnumerate
+  on the never-created achievement enumerator (XamUserCreateAchievementEnumerator is still a
+  logged stub), and the XMsg/XamSession stubs (Live).
+- Not yet covered: a full playthrough of the level (needs a person at the controls), sound
+  effects and music (XMA, see above), and the intro movies' early end.
+- Test-script note: arrow keys sent with `keybd_event` without KEYEVENTF_EXTENDEDKEY arrive as
+  keypad keys, so the d-pad binding does not see them; WASD does.
