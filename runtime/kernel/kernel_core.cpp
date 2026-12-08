@@ -14,6 +14,7 @@
 
 #include <array>
 #include <atomic>
+#include <map>
 #include <thread>
 #include <cstring>
 #include <memory>
@@ -409,6 +410,15 @@ namespace
     constexpr uint32_t X_MEM_LARGE_PAGES = 0x20000000; // 64 KB pages -> 0xA0000000 view
     constexpr uint32_t X_MEM_16MB_PAGES = 0x80000000;  // 16 MB pages -> 0xC0000000 view
 
+    // Protection of each physical allocation (start -> size, protect), for MmQueryAddressProtect.
+    struct PhysicalRegion
+    {
+        uint32_t size;
+        uint32_t protect;
+    };
+    std::mutex g_physical_mutex;
+    std::map<uint32_t, PhysicalRegion> g_physical_regions;
+
     uint32_t AllocPhysical(const char* api, uint32_t size, uint32_t protect, uint32_t min_phys, uint32_t max_phys,
                            uint32_t alignment, uint32_t lr)
     {
@@ -430,8 +440,12 @@ namespace
             LOG_KERNEL(WARN, "%s: no memory for size 0x%X protect %08X range %08X-%08X align 0x%X (lr=%08X)", api, size,
                        protect, min_phys, max_phys, alignment, lr);
         else
+        {
             LOG_KERNEL(INFO, "%s: 0x%08X size 0x%X protect %08X range %08X-%08X align 0x%X (lr=%08X)", api, addr,
                        rounded, protect, min_phys, max_phys, alignment, lr);
+            std::lock_guard lock(g_physical_mutex);
+            g_physical_regions[addr] = {rounded, protect};
+        }
         return addr;
     }
 }
@@ -461,6 +475,10 @@ PPC_FUNC(__imp__MmFreePhysicalMemory)
     (void)base;
     IMPORT_ENTER(MmFreePhysicalMemory);
     const uint32_t addr = ctx.r4.u32;
+    {
+        std::lock_guard lock(g_physical_mutex);
+        g_physical_regions.erase(addr);
+    }
     if (GuestMemory::PhysicalFree(addr) == 0)
         LOG_KERNEL(WARN, "MmFreePhysicalMemory: 0x%08X is not an allocation (lr=%08X)", addr, uint32_t(ctx.lr));
 }
@@ -479,6 +497,38 @@ PPC_FUNC(__imp__MmQueryAllocationSize)
     if (size == 0)
         LOG_KERNEL(WARN, "MmQueryAllocationSize: 0x%08X is not allocated (lr=%08X)", addr, uint32_t(ctx.lr));
     ctx.r3.u64 = size;
+}
+
+// MmQueryAddressProtect(u32 address) -> X_PAGE_* protection of the page, 0 if not mapped
+// (Xenia xboxkrnl_memory.cc: NOACCESS 1, READONLY 2, READWRITE 4, plus NOCACHE 0x200 and
+// WRITECOMBINE 0x400). Heap allocations and the loaded image are read-write; a physical
+// allocation reports the cache flags it was allocated with. The title's caller sub_82B2E278
+// (0x82B2E2F8) asks for the source and destination of a copy and takes its cached path only
+// when both are non-zero without 0x600; the old stub's 0 sent every copy down the uncached path.
+PPC_FUNC(__imp__MmQueryAddressProtect)
+{
+    (void)base;
+    IMPORT_ENTER(MmQueryAddressProtect);
+    constexpr uint32_t X_PAGE_READWRITE = 0x4, X_PAGE_CACHE_FLAGS = 0x600;
+    const uint32_t addr = ctx.r3.u32;
+    uint32_t result = 0, start = 0, size = 0;
+    if (addr >= 0xA0000000)
+    {
+        std::lock_guard lock(g_physical_mutex);
+        auto it = g_physical_regions.upper_bound(addr);
+        if (it != g_physical_regions.begin())
+        {
+            --it;
+            if (addr - it->first < it->second.size)
+                result = X_PAGE_READWRITE | (it->second.protect & X_PAGE_CACHE_FLAGS);
+        }
+    }
+    else if ((addr >= PPC_IMAGE_BASE && addr < PPC_IMAGE_BASE + PPC_IMAGE_SIZE) ||
+             GuestMemory::FindAllocation(addr, &start, &size))
+        result = X_PAGE_READWRITE;
+    if (result == 0)
+        LOG_KERNEL(WARN, "MmQueryAddressProtect: 0x%08X is not mapped (lr=%08X)", addr, uint32_t(ctx.lr));
+    ctx.r3.u64 = result;
 }
 
 // MmGetPhysicalAddress(u32 address) -> physical address (see GuestMemory::GuestToPhysical)

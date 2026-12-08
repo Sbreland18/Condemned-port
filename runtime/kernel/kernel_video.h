@@ -17,6 +17,10 @@ namespace Video
     using SwapHandler = std::function<void(const SwapInfo&)>;
     void SetSwapHandler(SwapHandler handler);
 
+    // Writes the 0x30-byte X_VIDEO_MODE of the presented mode (kernel_video_info.cpp); shared
+    // by VdQueryVideoMode and xam's XGetVideoMode.
+    void WriteVideoModeForXam(uint32_t mode);
+
     // Guest GPU register file (CLAUDE.md naming: Xenos register index n lives at guest
     // kRegisterBase + 4n, big-endian). Type-0/1 packets and the title's direct stores write it.
     constexpr uint32_t kRegisterBase = 0x7FC80000;

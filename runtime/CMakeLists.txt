@@ -18,9 +18,12 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_input.cpp
     kernel/kernel_io.cpp
     kernel/kernel_objects.cpp
+    kernel/kernel_rtl.cpp
     kernel/kernel_strings.cpp
     kernel/kernel_video.cpp
+    kernel/kernel_video_info.cpp
     kernel/kernel_xam_content.cpp
+    kernel/kernel_xam_misc.cpp
     kernel/kernel_xam_user.cpp
     kernel/kernel_xma.cpp
     audio/xma_codec.cpp

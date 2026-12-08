@@ -24,6 +24,8 @@ namespace
     RangeHeap g_physical(0, GuestMemory::kPhysicalSize);
     std::mutex g_views_mutex;
     uint32_t g_title_id = 0;
+    uint32_t g_xex_system_flags = 0;
+    std::vector<uint8_t> g_xex_execution_info;
     std::map<uint32_t, uint32_t> g_physical_views; // physical start -> view base
 
     uint32_t BE32(const uint8_t* p)
@@ -108,6 +110,16 @@ namespace GuestMemory
         return g_title_id;
     }
 
+    uint32_t XexSystemFlags()
+    {
+        return g_xex_system_flags;
+    }
+
+    const std::vector<uint8_t>& XexExecutionInfo()
+    {
+        return g_xex_execution_info;
+    }
+
     uint32_t LoadXex(const std::string& path)
     {
         std::ifstream f(path, std::ios::binary);
@@ -137,10 +149,15 @@ namespace GuestMemory
             else if (key == 0x000003FF) file_format = value;
             // Execution info (Xenia xex2_opt_execution_info): media id, version, base version,
             // title id (+0xC), ...
-            else if (key == 0x00040006 && value + 0x10 <= d.size()) g_title_id = BE32(&d[value + 0xC]);
+            else if (key == 0x00040006 && value + 0x18 <= d.size())
+            {
+                g_title_id = BE32(&d[value + 0xC]);
+                g_xex_execution_info.assign(d.begin() + value, d.begin() + value + 0x18);
+            }
+            else if (key == 0x00030000) g_xex_system_flags = value;
         }
 
-        LOG_KERNEL(INFO, "XEX title id %08X", g_title_id);
+        LOG_KERNEL(INFO, "XEX title id %08X, system flags %08X", g_title_id, g_xex_system_flags);
         const uint32_t image_size = BE32(&d[security_offset + 0x4]);
         const uint32_t load_address = BE32(&d[security_offset + 0x110]);
         if (image_base == 0)

@@ -183,3 +183,35 @@ from the title screen, Space starts New Game.
   mouse (right stick) turns the view in the first level.
 - Test-script note: arrow keys sent with `keybd_event` without KEYEVENTF_EXTENDEDKEY arrive as
   keypad keys, so the d-pad binding does not see them; WASD does.
+## Stub audit (milestone 5, second pass)
+
+Two bugs so far came from logged stubs that returned success without filling their outputs
+(directory listing, string conversion). Every stub the title reaches between boot and the
+first level (32 of the 208 left, from the stub log of a run to gameplay) was checked at its
+call site and replaced, following Xenia's behaviour and values:
+
+- `runtime/kernel/kernel_rtl.cpp`: RtlNtStatusToDosError (Xenia's table for the statuses
+  that matter; before, every failure such as 0xC0000034 file-not-found read back as
+  ERROR_SUCCESS through the title's SetLastError helper), RtlTimeToTimeFields /
+  RtlTimeFieldsToTime (the title copied uninitialised stack as the date), RtlFillMemoryUlong
+  (it fills its scaler command buffer with NOPs this way), RtlCompareMemory(Ulong),
+  ExGetXConfigSetting (Xenia's settings table; failures for unknown settings),
+  XexCheckExecutablePrivilege (the XEX system flags, 0 for this title), and documented no-ops
+  for KeEnableFpuExceptions and KiApcNormalRoutineNop.
+- `runtime/kernel/kernel_core.cpp`: MmQueryAddressProtect, with physical allocations keeping
+  their cache flags (a copy routine picks its cached path from it).
+- `runtime/kernel/kernel_video_info.cpp`: VdQueryVideoMode, VdGetCurrentDisplayInformation,
+  VdGetCurrentDisplayGamma, VdGetSystemCommandBuffer and VdQueryVideoFlags for 1280x720 60 Hz
+  widescreen (the D3D device copied display width and height from uninitialised stack);
+  VdPersistDisplay reports nothing persisted; scaler, EDRAM and display-mode calls are
+  documented no-ops.
+- `runtime/kernel/kernel_xam_misc.cpp`: XGetLanguage (English), XGetVideoMode,
+  XamGetExecutionId (a pointer to the XEX execution info; the old stub left the pointer as
+  stack contents, which the title dereferenced), XNotifyGetNext / XamNotifyCreateListener (no
+  notifications), XMsgStartIORequest(Ex) / XMsgInProcessCall with Xenia's XGI (0xFB) and XMP
+  (0xFA) message handlers and failures for the rest, XamSessionCreateHandle /
+  XamSessionRefObjByHandle (Xenia's placeholders), XamUserCreateAchievementEnumerator (an
+  empty enumerator), NetDll_WSAStartup (filled WSADATA).
+- Checked: a run from boot to the first level hits no stub at all; the intro, menus and the
+  level render as before; ctest 4/4. Two XGI messages the title sends once after this
+  (0xB0013, 0xB0025) fail as they do in Xenia, logged.

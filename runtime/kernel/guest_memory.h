@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 struct PPCFuncMapping;
 struct PPCContext;
@@ -25,6 +26,11 @@ namespace GuestMemory
     uint32_t LoadXex(const std::string& path);
     // Title id from the loaded XEX's execution info header (0x40006, +0xC); 0 if none.
     uint32_t TitleId();
+    // XEX_HEADER_SYSTEM_FLAGS (0x00030000, value inline); 0 if absent.
+    uint32_t XexSystemFlags();
+    // The 0x18-byte execution info header (0x00040006) as stored in the file (big-endian);
+    // empty if absent.
+    const std::vector<uint8_t>& XexExecutionInfo();
 
     // Fill the indirect-call table: every code slot gets `unmapped`, then each
     // recompiled function start gets its host function.
