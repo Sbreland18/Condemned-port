@@ -31,6 +31,10 @@ public:
 
     SDL_Window* Window() const { return m_window; }
 
+    // Borderless fullscreen on the window's display, or back to the window (graphics.ini
+    // Borderless at start; Alt+Enter / F11 while running). Main thread.
+    void SetBorderless(bool on);
+
     // Present the frame for one swap: rame scaled into the window (black if null). Called on
     // the GPU command-processor thread.
     void OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame);

@@ -298,9 +298,15 @@ Kernel::PadState HostInput::ReadKeyboardMouse(uint64_t now_ns)
     bool held[size_t(Control::Count)] = {};
     const bool* keys = SDL_GetKeyboardState(nullptr);
     const SDL_MouseButtonFlags mouse = m_captured ? SDL_GetMouseState(nullptr, nullptr) : 0;
+    // Alt+Enter toggles borderless fullscreen (presenter.cpp): Enter held with Alt is not a press.
+    const bool alt = keys[SDL_SCANCODE_LALT] || keys[SDL_SCANCODE_RALT];
     for (const Binding& b : m_bindings.list)
+    {
+        if (!b.mouse && alt && (b.code == SDL_SCANCODE_RETURN || b.code == SDL_SCANCODE_KP_ENTER))
+            continue;
         if (b.mouse ? (mouse & SDL_BUTTON_MASK(b.code)) != 0 : keys[b.code])
             held[size_t(b.control)] = true;
+    }
     for (size_t c = 0; c < std::size(kControlButtons); c++)
         if (held[c])
             s.buttons |= kControlButtons[c];

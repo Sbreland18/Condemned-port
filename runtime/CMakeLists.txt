@@ -28,6 +28,7 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_xam_user.cpp
     kernel/kernel_xma.cpp
     kernel/port_config.cpp
+    kernel/game_pause.cpp
     audio/xma_codec.cpp
     kernel/runner.cpp
     kernel/vfs.cpp
@@ -122,6 +123,7 @@ if(CONDEMNED_RHI_D3D12)
     add_library(CondemnedPatches OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mouse_aim.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mods_archive.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/frame_rate.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/focus_pause.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/widescreen.cpp")
     target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel winmm)
 
@@ -173,7 +175,7 @@ if(TARGET Condemned)
     add_test(NAME windowed_presents_swaps
         COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
                 --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_windowed.log"
-                --timeout 40 --exit-after-swaps 120 --mute)
+                --timeout 40 --exit-after-swaps 120 --mute --no-pause-unfocused)
     # The title screen renders: the frame presented at VdSwap 1000 (about 34 s in; the
     # "Press START" screen fades in after the intro movies end, about swap 720) is read back
     # and must have at least 5000 distinct colours and 20% lit pixels (about 45000 and 53%
@@ -181,7 +183,7 @@ if(TARGET Condemned)
     add_test(NAME title_screen_renders
         COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
                 --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_title_screen.log"
-                --timeout 60 --check-frame 1000 --mute)
+                --timeout 60 --check-frame 1000 --mute --no-pause-unfocused)
     set_tests_properties(windowed_presents_swaps title_screen_renders PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 120
@@ -191,3 +193,8 @@ endif()
 # Dynamic-range presets (audio/dynamic_range.h): portable, no game data needed.
 add_executable(DynamicRangeTest audio/dynamic_range_test.cpp audio/dynamic_range.cpp)
 add_test(NAME audio_dynamic_range COMMAND DynamicRangeTest)
+
+# Pause on focus loss (kernel/game_pause.h): the title's clocks stand still while paused.
+add_executable(GamePauseTest kernel/game_pause_test.cpp kernel/game_pause.cpp kernel/log.cpp)
+target_include_directories(GamePauseTest PRIVATE kernel)
+add_test(NAME game_pause_clocks COMMAND GamePauseTest)

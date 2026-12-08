@@ -6,6 +6,7 @@
 // whose export tables name our imports) and cross-checked against the boot-log arguments
 // where noted. Guest memory is only touched through GuestMemory's big-endian helpers.
 
+#include "game_pause.h"
 #include "guest_memory.h"
 #include "imports.h"
 #include "log.h"
@@ -544,6 +545,7 @@ PPC_FUNC(__imp__MmGetPhysicalAddress)
 // limiter's clock in sub_82273600 / sub_8217B530). The u64s at +0 (interrupt time) and +8
 // (system time, FILETIME) follow the kernel's KTIME_STAMP_BUNDLE order; nothing in the
 // title has been seen reading them yet. A host thread refreshes the block every millisecond.
+// The tick and the interrupt time leave out time the game spent paused (game_pause.h).
 namespace Kernel
 {
     void StartTimeStampBundle(uint32_t block)
@@ -552,7 +554,7 @@ namespace Kernel
         if (block == 0 || started.exchange(true))
             return;
         std::thread([block] {
-            const ULONGLONG start_ms = GetTickCount64();
+            const uint64_t start_ms = Kernel::GuestMilliseconds();
             LARGE_INTEGER freq, t0;
             QueryPerformanceFrequency(&freq);
             QueryPerformanceCounter(&t0);
@@ -561,12 +563,13 @@ namespace Kernel
                 LARGE_INTEGER now;
                 QueryPerformanceCounter(&now);
                 const uint64_t interrupt_100ns =
-                    static_cast<uint64_t>((now.QuadPart - t0.QuadPart) * 10000000.0 / static_cast<double>(freq.QuadPart));
+                    static_cast<uint64_t>((now.QuadPart - t0.QuadPart) * 10000000.0 / static_cast<double>(freq.QuadPart)) -
+                    Kernel::PausedHundredNanoseconds();
                 FILETIME ft;
                 GetSystemTimeAsFileTime(&ft);
                 GuestMemory::Write64(block + 0, interrupt_100ns);
                 GuestMemory::Write64(block + 8, (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
-                GuestMemory::Write32(block + 16, static_cast<uint32_t>(GetTickCount64() - start_ms));
+                GuestMemory::Write32(block + 16, static_cast<uint32_t>(Kernel::GuestMilliseconds() - start_ms));
                 Sleep(1);
             }
         }).detach();

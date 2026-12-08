@@ -31,6 +31,13 @@ namespace Port
         // display's reported peak, at most 4x paper white).
         bool hdr = true;
         float paper_white = 0.0f, peak_brightness = 0.0f;
+        // Window (runtime/gpu/presenter.cpp): start in borderless fullscreen (Alt+Enter / F11
+        // toggle either way).
+        bool borderless = false;
+        // While the window is not focused (patches/frame_rate.cpp): pause the game, or else
+        // cap the frame rate at background_fps (0 = no cap).
+        bool pause_on_focus_loss = true;
+        float background_fps = 30.0f;
 
         static const Config& Get();
     };
@@ -43,4 +50,11 @@ namespace Port
     // rounded to a multiple of 32 pixels: from 1280 (16:9) to 2560 (32:9). Call after
     // LoadConfig and before the title starts; the headless runner keeps 1280.
     void ResolveRenderSize(int display_width, int display_height);
+
+    // Window focus, set by the windowed runner's event loop (focus lost, minimised) and read
+    // by the frame limiter. True until told otherwise (headless runs, tests).
+    void SetWindowFocused(bool focused);
+    bool WindowFocused();
+    // --no-pause-unfocused (tests, scripted runs): keep running at full rate without focus.
+    void SetIgnoreFocus(bool ignore);
 }

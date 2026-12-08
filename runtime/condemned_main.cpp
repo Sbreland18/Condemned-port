@@ -120,6 +120,8 @@ int main(int argc, char** argv)
             }
             consumed = 2;
         }
+        else if (strcmp(argv[i], "--no-pause-unfocused") == 0)
+            Port::SetIgnoreFocus(true), consumed = 1;
         else if (strcmp(argv[i], "--check-frame") == 0 && i + 1 < argc)
             check_frame = strtoull(argv[i + 1], nullptr, 10), consumed = 2;
         if (consumed == 0)
@@ -193,7 +195,12 @@ int main(int argc, char** argv)
     {
         const bool open = presenter.PumpEvents([&](const SDL_Event& e) {
             if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+            {
                 audio.SetFocused(e.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+                Port::SetWindowFocused(e.type == SDL_EVENT_WINDOW_FOCUS_GAINED); // pause / background cap
+            }
+            else if (e.type == SDL_EVENT_WINDOW_MINIMIZED)
+                Port::SetWindowFocused(false);
             input.HandleEvent(e);
         });
         input.Update();

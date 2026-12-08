@@ -17,9 +17,11 @@
 // Flow control: each client has one runtime thread that calls the callback whenever the sink
 // has room (a few frames queued, ~5.3 ms each), so the title's audio clock (movie playback
 // included) runs at the output's real rate. Without a sink the thread paces itself at the
-// hardware rate (48000 / 256 callbacks a second) and the frames are dropped.
+// hardware rate (48000 / 256 callbacks a second) and the frames are dropped. While the game is
+// paused (game_pause.h) the thread makes no callbacks.
 
 #include "audio_sink.h"
+#include "game_pause.h"
 #include "guest_memory.h"
 #include "imports.h"
 #include "kernel_objects.h"
@@ -70,6 +72,12 @@ namespace
         bool logged_no_sink = false;
         while (client.active.load())
         {
+            if (Kernel::GamePaused())
+            {
+                // Paused (game_pause.h): the title's voices stop where they are.
+                Kernel::WaitWhileGamePaused();
+                next = std::chrono::steady_clock::now();
+            }
             Kernel::AudioSink* sink = g_sink.load();
             if (sink != nullptr)
             {

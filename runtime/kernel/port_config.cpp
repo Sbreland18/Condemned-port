@@ -3,6 +3,7 @@
 #include "log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -15,6 +16,7 @@ namespace Port
     namespace
     {
         Config g_config;
+        std::atomic<bool> g_focused{true}, g_ignore_focus{false};
 
         constexpr char kDefaultFile[] = R"(# Condemned PC port graphics and frame-rate options. Edit and restart the game.
 
@@ -40,6 +42,14 @@ AspectRatio = auto
 HDR = on
 PaperWhite = auto
 PeakBrightness = auto
+
+# Start in borderless fullscreen (on) or in a window (off). Alt+Enter or F11 switches.
+Borderless = off
+
+# When the game window loses focus or is minimised: on pauses the game until it is back;
+# off keeps it running, capped at BackgroundFrameRate (0 = no cap).
+PauseOnFocusLoss = on
+BackgroundFrameRate = 30
 )";
 
         std::string Trim(const std::string& s)
@@ -140,6 +150,18 @@ PeakBrightness = auto
                     ok = ParseBool(value, c.vsync);
                 else if (Is(name, "AspectRatio"))
                     ok = ParseAspect(value, c.aspect);
+                else if (Is(name, "Borderless"))
+                    ok = ParseBool(value, c.borderless);
+                else if (Is(name, "PauseOnFocusLoss"))
+                    ok = ParseBool(value, c.pause_on_focus_loss);
+                else if (Is(name, "BackgroundFrameRate"))
+                {
+                    char* end = nullptr;
+                    const float v = strtof(value.c_str(), &end);
+                    ok = end != value.c_str() && *end == 0 && v >= 0 && v <= 1000;
+                    if (ok)
+                        c.background_fps = v;
+                }
                 else if (Is(name, "HDR"))
                     ok = ParseBool(value, c.hdr);
                 else if (Is(name, "PaperWhite"))
@@ -155,6 +177,22 @@ PeakBrightness = auto
                     LOG_PATCH(WARN, "%s:%d: invalid value \"%s\" for %s", source, number, value.c_str(), name.c_str());
             }
         }
+    }
+
+    void SetWindowFocused(bool focused)
+    {
+        if (g_focused.exchange(focused) != focused)
+            LOG_PATCH(INFO, "Window %s", focused ? "focused" : "unfocused");
+    }
+
+    bool WindowFocused()
+    {
+        return g_ignore_focus.load() || g_focused.load();
+    }
+
+    void SetIgnoreFocus(bool ignore)
+    {
+        g_ignore_focus = ignore;
     }
 
     const Config& Config::Get()

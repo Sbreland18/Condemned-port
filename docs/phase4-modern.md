@@ -181,3 +181,63 @@ The keys were scripted, but Spencer was at the PC during the session and could h
 keys too; the two runs reached the menu at different times (the 60 s capture shows credits in
 one run and the main menu in the other). The luminance results do not depend on the input.
 
+## Milestone 4: borderless fullscreen, VRR, background frame rate, pause on focus loss
+
+`graphics.ini`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Borderless` | `off` | Start in borderless fullscreen. Alt+Enter or F11 switches at any time. |
+| `PauseOnFocusLoss` | `on` | Pause the game while its window is unfocused or minimised. |
+| `BackgroundFrameRate` | `30` | With pausing off: the frame-rate cap while unfocused (0 = none). |
+
+Command line: `--no-pause-unfocused` keeps the game running at full rate without focus (the
+windowed ctest tests pass it, since a test's window may not get focus).
+
+How it works:
+
+- **Borderless** (`runtime/gpu/presenter.cpp`): `SDL_SetWindowFullscreen` with no exclusive
+  mode is a borderless window covering the display at the desktop's mode. The swap chain
+  follows through the existing resize path. Alt+Enter and F11 are taken by the presenter
+  and not passed to the game; Enter held with Alt does not count as a press of its binding
+  (Start), so Alt+Enter does not also select a menu item.
+- **VRR**: presentation is flip-model (`FLIP_DISCARD`) with `ALLOW_TEARING` when the system
+  supports it. With `VSync = off`, G-Sync / FreeSync displays follow the game's frame rate in
+  borderless or windowed mode, and others tear. No exclusive fullscreen is needed. With
+  `VSync = on` and a frame rate below the refresh rate, VRR also applies where the driver
+  enables it for windowed flip-model applications (NVIDIA: "G-SYNC for windowed and full
+  screen mode").
+- **Focus** (`runtime/condemned_main.cpp`): window focus lost/gained and minimised events set
+  `Port::SetWindowFocused` (`port_config.h`), next to the existing audio mute.
+- **Pause** (`runtime/kernel/game_pause.h`, `patches/frame_rate.cpp`, `patches/focus_pause.cpp`):
+  the frame-limiter hook (sub_8217B530, once per main-loop iteration on the main thread)
+  holds the main thread while unfocused. While paused:
+  - the audio render-driver thread makes no callbacks, so the title's voices, including
+    dialogue, stop where they are;
+  - the title's two clocks stand still: QueryPerformanceCounter (sub_826BBCB0, hooked to
+    return the TSC minus the paused time) and the millisecond tick and interrupt time in
+    KeTimeStampBundle.
+
+  On resume the clocks continue from where they stopped, so the game sees no elapsed time:
+  no physics jump, and no timers or subtitles skipped. Other guest threads keep running
+  (streaming, for example) with the clocks frozen.
+- **Background cap**: with pausing off, the same hook stretches each unfocused frame to at
+  least 1 / `BackgroundFrameRate`, whether or not the frame rate is unlocked.
+
+Verification (2026-12-08, development PC):
+
+- `game_pause_clocks` (ctest, new): both clocks run normally, stand still while paused,
+  continue without a jump on resume, and `WaitWhileGamePaused` blocks until resume.
+- Pause, game run with the window minimised and restored by script:
+  `Game paused (window not focused)` ... `Game resumed after 51.9 s paused`, then
+  `First frame after the pause: the game measured 25.6 ms`, a normal frame.
+- Background cap (`PauseOnFocusLoss = off`): `Unfocused for 39.1 s: 1156 frames (29.6 fps,
+  cap 30)` and `Unfocused for 12.8 s: 383 frames (30.0 fps, cap 30)`. Uncapped, the same
+  machine runs about 144 fps with VSync.
+- Borderless (`Borderless = on`): `Borderless fullscreen on`, then `D3D12 back buffers
+  resized to 3440x1440`. The screenshot shows the intro filling the 3440x1440 display.
+- The Alt+Enter / F11 toggle was not exercised by script: the script sends keys only when
+  the game window is in front, and Windows did not let it bring the window forward. It
+  calls the same function as the start-up setting.
+- Focus also changed during the runs without the script doing it (Spencer was at the PC, or
+  another window took the foreground). Every such change was logged and handled the same way.

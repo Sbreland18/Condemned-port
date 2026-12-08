@@ -52,7 +52,21 @@ bool Presenter::Init(uint32_t width, uint32_t height, bool gpu_validation)
         return false;
     m_title_time_ns = SDL_GetTicksNS();
     m_init_time_ns = SDL_GetTicksNS();
+    if (Port::Config::Get().borderless)
+        SetBorderless(true);
     return true;
+}
+
+// Borderless fullscreen: SDL's fullscreen with no exclusive mode set is a borderless window
+// covering the display at the desktop's mode. The swap chain follows through the usual resize
+// (SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED); presentation stays flip-model, so VSync off still
+// tears (or lets G-Sync / FreeSync follow the frame rate) and Alt-Tab is instant.
+void Presenter::SetBorderless(bool on)
+{
+    if (!SDL_SetWindowFullscreen(m_window, on))
+        LOG_GPU(WARN, "Borderless fullscreen %s failed: %s", on ? "on" : "off", SDL_GetError());
+    else
+        LOG_GPU(INFO, "Borderless fullscreen %s", on ? "on" : "off");
 }
 
 bool Presenter::PumpEvents(const std::function<void(const SDL_Event&)>& on_event)
@@ -60,6 +74,14 @@ bool Presenter::PumpEvents(const std::function<void(const SDL_Event&)>& on_event
     SDL_Event e;
     while (SDL_PollEvent(&e))
     {
+        // Alt+Enter / F11: borderless fullscreen on or off.
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
+            (e.key.scancode == SDL_SCANCODE_F11 ||
+             ((e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT) != 0)))
+        {
+            SetBorderless((SDL_GetWindowFlags(m_window) & SDL_WINDOW_FULLSCREEN) == 0);
+            continue;
+        }
         if (on_event)
             on_event(e);
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)

@@ -28,6 +28,13 @@
 // host's high-resolution clock instead of Sleep(1) steps. With UnlockFrameRate off both
 // functions run unchanged.
 //
+// Window focus (graphics.ini PauseOnFocusLoss / BackgroundFrameRate): the hook on (1) runs
+// once per main-loop iteration on the title's main thread, between frames. With the window
+// unfocused or minimised it either holds the main thread there until focus returns
+// (Kernel::SetGamePaused, runtime/kernel/game_pause.h: clocks stopped, audio held), or, with
+// pausing off, stretches each frame to at least 1 / BackgroundFrameRate. Both apply whether or
+// not the frame rate is unlocked.
+//
 // Fixed-tick audit (no further patch needed): the engine is variable-timestep. The main loop
 // passes the frame's elapsed seconds ([r10+44], f31) to the physics step sub_821D26E0 together
 // with f2 = 1.0 / N, N = the int at 0x831239F8 (45 at run time) clamped to 1..60. That step
@@ -38,6 +45,7 @@
 // timestamps and the opening walk-through match the locked run, and walking forward for 2.5 s
 // covers the same distance at 30 fps and uncapped (about 50-100 fps).
 
+#include "game_pause.h"
 #include "log.h"
 #include "port_config.h"
 
@@ -80,21 +88,55 @@ namespace
 // Frame limiter: f1 = seconds already spent in this frame.
 PPC_FUNC(sub_8217B530)
 {
+    using namespace std::chrono;
     const Port::Config& config = Port::Config::Get();
-    if (!config.unlock_fps)
-    {
-        __imp__sub_8217B530(ctx, base);
-        return;
-    }
-    if (config.fps_limit <= 0)
-        return;
     static bool timer_period = (timeBeginPeriod(1), true);
     (void)timer_period;
-    const double frame = 1.0 / config.fps_limit;
-    const double left = frame - ctx.f1.f64;
-    if (left > 0)
-        WaitUntil(std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                          std::chrono::duration<double>(left)));
+    const auto entry = steady_clock::now();
+    const double spent = ctx.f1.f64;
+    const auto after = [&](double seconds) { return entry + duration_cast<steady_clock::duration>(duration<double>(seconds)); };
+
+    // Log lines for the focus handling: the frame time the game measures for the first frame
+    // after a pause, and the frame rate it ran at while unfocused (pausing off).
+    static bool after_pause = false;
+    static uint64_t background_frames = 0;
+    static steady_clock::time_point background_start;
+    if (after_pause)
+    {
+        LOG_PATCH(INFO, "First frame after the pause: the game measured %.1f ms", spent * 1000.0);
+        after_pause = false;
+    }
+    const bool focused = Port::WindowFocused();
+    if (!focused && config.pause_on_focus_loss)
+    {
+        Kernel::SetGamePaused(true);
+        while (!Port::WindowFocused())
+            std::this_thread::sleep_for(milliseconds(10));
+        Kernel::SetGamePaused(false);
+        after_pause = true;
+    }
+    else if (!focused)
+    {
+        if (background_frames++ == 0)
+            background_start = entry;
+    }
+    else if (background_frames != 0)
+    {
+        const double seconds = duration<double>(entry - background_start).count();
+        LOG_PATCH(INFO, "Unfocused for %.1f s: %llu frames (%.1f fps, cap %.0f)", seconds,
+                  static_cast<unsigned long long>(background_frames), double(background_frames) / seconds,
+                  double(config.background_fps));
+        background_frames = 0;
+    }
+
+    if (!config.unlock_fps)
+        __imp__sub_8217B530(ctx, base);
+    else if (config.fps_limit > 0)
+        WaitUntil(after(1.0 / config.fps_limit - spent));
+
+    // Unfocused and running: at most BackgroundFrameRate.
+    if (!Port::WindowFocused() && config.background_fps > 0)
+        WaitUntil(after(1.0 / config.background_fps - spent));
 }
 
 // Swap interrupt: r3 = presentation interval << 16 | immediate-flip scanline threshold (%).
