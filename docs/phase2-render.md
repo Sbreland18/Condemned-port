@@ -152,15 +152,19 @@ pitch 800, 2x MSAA, window offset 0 / -640) with depth copies and a colour resol
 final resolve to 0x00DD8000.
 
 Open:
-- The scene draws but its lit surfaces are black: normal maps are DXN (texture format 49) and
-  the lighting reads 3D and cube textures (dimension 2/3), none of them supported yet, so every
-  lighting term samples black. The lighting passes also rely on stencil (shadow volumes, drawn
-  with RB_DEPTHCONTROL 1871C793 / E07C0793, then lights with stencil func EQUAL), not
-  implemented yet. The sky (VS 73AA465928D27FDD) samples a DXT1 texture and also comes out
-  black; to be checked once the above is in.
+- Stencil is not implemented: the shadow volumes (RB_DEPTHCONTROL 1871C793 / E07C0793) and
+  the lights drawn with stencil func EQUAL (00700223) run without it, so lights are not masked
+  by shadows.
 - Depth resolves (copy source 4) still copy nothing; their clears are applied.
 
-Fixed in this milestone, both found with the debugging aids below:
+Fixed in this milestone, found with the debugging aids below:
+- The 3D scene was black: PA_CL_VTE_CNTL.vtx_w0_fmt was read backwards. Set, it means the
+  shader wrote W itself (Xenia's kSysFlag_WNotReciprocal); clear, it wrote 1/W. Flat 2D passes
+  write W = 1, so only perspective geometry was affected. The level now renders (opening
+  cutscene verified at 75 s and 82 s).
+- DXN (format 49, BC5), 3D (volume) and cube textures are uploaded and bound through separate
+  descriptor tables (dimension from fetch constant dword 5 bits 9-10; slice strides as Xenia's
+  texture_util). Tiled 3D textures and 1D textures are logged and bound black.
 - VGT_INDX_OFFSET (0x2102) is added to every vertex index (Xenia's vertex_index_offset). The
   post pass, the bloom passes, the sky and most of the level's meshes draw from shared vertex
   pools at an offset; without it they fetched the pool's first vertices, which is what the

@@ -35,7 +35,10 @@ constexpr char kXenosShaderCommon[] = R"HLSL(
 
 float4 xenosPosition(float4 p, float4 scale, float4 offset, uint flags)
 {
-    float w = (flags & 4) != 0 ? rcp(p.w) : p.w;
+    // PA_CL_VTE_CNTL.vtx_w0_fmt (flag 4) set: W is as written; clear: the shader wrote 1/W.
+    // vtx_xy_fmt / vtx_z_fmt (flags 1, 2) set: XY / Z were already divided by W (Xenia's
+    // kSysFlag_WNotReciprocal / XYDividedByW / ZDividedByW).
+    float w = (flags & 4) != 0 ? p.w : rcp(p.w);
     float2 xy = (flags & 1) != 0 ? p.xy * w : p.xy;
     float z = (flags & 2) != 0 ? p.z * w : p.z;
     return float4(xy * scale.xy + offset.xy * w, z * scale.z + offset.z * w, w);
