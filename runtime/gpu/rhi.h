@@ -185,6 +185,8 @@ namespace Rhi
         virtual std::unique_ptr<Texture> CreateTexture(const TextureDesc& desc) = 0;
         // Replace one slice (a 3D texture's depth slice or a cube face, 0 for 2D textures).
         virtual void UploadTexture(Texture& texture, const void* data, uint32_t row_pitch, uint32_t slice = 0) = 0;
+        // Bindless index of a view of the texture (for a depth-stencil texture: its depth plane,
+        // as red).
         virtual uint32_t TextureIndex(Texture& texture, const Swizzle& swizzle) = 0;
         virtual uint32_t SamplerIndex(const SamplerDesc& desc) = 0;
         virtual std::unique_ptr<Buffer> CreateBuffer(uint32_t size, const char* name) = 0;

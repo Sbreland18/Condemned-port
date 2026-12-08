@@ -472,7 +472,12 @@ float4 main(V i) : SV_Target
             rd.SampleDesc.Count = 1;
             rd.Flags = desc.render_target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
             if (desc.depth_stencil)
-                rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+            {
+                // Typeless so the depth plane can also be sampled (TextureIndex), e.g. to pack it
+                // for a depth resolve.
+                rd.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+                rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            }
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
             if (rd.Format == DXGI_FORMAT_UNKNOWN ||
@@ -489,7 +494,10 @@ float4 main(V i) : SV_Target
                     return nullptr;
                 }
                 t->dsv = int32_t(m_dsv_next++);
-                m_device->CreateDepthStencilView(t->resource.Get(), nullptr, Dsv(uint32_t(t->dsv)));
+                D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+                dv.Format = ToDxgi(desc.format);
+                dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                m_device->CreateDepthStencilView(t->resource.Get(), &dv, Dsv(uint32_t(t->dsv)));
             }
             if (desc.render_target)
             {
@@ -554,7 +562,8 @@ float4 main(V i) : SV_Target
             }
             const uint32_t index = m_srv_next++;
             D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
-            vd.Format = ToDxgi(t.format);
+            // A depth-stencil texture is sampled through its depth plane.
+            vd.Format = t.format == Rhi::Format::D32_FLOAT_S8 ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : ToDxgi(t.format);
             vd.Shader4ComponentMapping = ToComponentMapping(swizzle);
             switch (t.kind)
             {
@@ -933,7 +942,7 @@ float4 main(V i) : SV_Target
         void TransitionPending()
         {
             for (D3D12Texture* t : m_pending_srv)
-                if (t != m_current_rt)
+                if (t != m_current_rt && t != m_current_depth)
                     Use(*t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             m_pending_srv.clear();
         }

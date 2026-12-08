@@ -1256,15 +1256,24 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     // Copies not supported yet still clear: the clear is independent of the copy (Xenia's
     // IssueCopy clears after any copy command, kNull included). Skipping it would leave e.g.
     // the shadow map's depth in the shared logical depth target for the scene that follows.
+    // RB_COPY_CONTROL copy_src_select (bits 0-2): 0-3 colour target, 4 depth; copy_command
+    // (bits 20-21): 0 raw, 1 convert, 2 constant one, 3 null (Xenia registers.h / xenos.h).
     bool supported = true;
-    if (const uint32_t source = copy_control & 7; source != 0)
+    const uint32_t source = copy_control & 7, command = (copy_control >> 20) & 3;
+    const bool depth = source == 4;
+    if (source != 0 && !depth)
     {
-        LogOnce("Resolve from source %u (depth or another colour target) is not supported yet (cleared only)", source);
+        LogOnce("Resolve from colour target %u is not supported yet (cleared only)", source);
         supported = false;
     }
-    else if (const uint32_t command = (copy_control >> 20) & 3; command != 1)
+    else if (command > 1)
     {
         LogOnce("Resolve copy command %u is not supported yet (cleared only)", command);
+        supported = false;
+    }
+    else if (depth && ((R(RB_DEPTH_INFO) >> 16) & 1) != 0)
+    {
+        LogOnce("Resolve of 20e4 float depth is not supported yet (cleared only)");
         supported = false;
     }
     else if (const uint32_t format = (dest_info >> 7) & 0x3F; format != 6)
@@ -1307,19 +1316,72 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
         LOG_GPU(INFO, "Resolve target 0x%08X: %ux%u (copy base 0x%08X, window offset %d,%d)", base, pitch, height,
                 R(RB_COPY_DEST_BASE), wx, wy);
     }
-    rt.swap_rb = ((dest_info >> 24) & 1) != 0;
+    // The title samples its depth copies as 8_8_8_8 and rebuilds depth from alpha, blue and green
+    // (high to low byte, e.g. PS 5709F0B62A87117C), so the packed word is not red/blue swapped.
+    rt.swap_rb = !depth && ((dest_info >> 24) & 1) != 0;
     if (Tracing())
         LOG_GPU(INFO, "  resolve (%d,%d)-(%d,%d) to 0x%08X %ux%u, copy %08X, vertices (%.1f,%.1f)-(%.1f,%.1f) logical %d", lx0, ly0, lx1, ly1, base,
                 pitch, height, copy_control, x0, y0, x1, y1, int(logical_vertices));
     char name[96];
     snprintf(name, sizeof(name), "Resolve (%d,%d)-(%d,%d) to 0x%08X", lx0, ly0, lx1, ly1, base);
     Rhi::ScopedMarker marker(*m_device, name);
-    m_device->CopyTexture(*rt.texture, uint32_t(lx0), uint32_t(ly0), *m_rt, uint32_t(lx0), uint32_t(ly0), uint32_t(lx1 - lx0),
-                          uint32_t(ly1 - ly0));
+    if (depth)
+        PackDepth(*rt.texture, rect);
+    else
+        m_device->CopyTexture(*rt.texture, uint32_t(lx0), uint32_t(ly0), *m_rt, uint32_t(lx0), uint32_t(ly0), uint32_t(lx1 - lx0),
+                              uint32_t(ly1 - ly0));
     if (m_show_draw == 0 && (m_show_resolve == 0 || base == m_show_resolve))
         m_front = rt.texture.get();
     m_frame.resolves++;
     ClearAfterResolve(copy_control, rect);
+}
+
+// Depth resolve: the eDRAM depth-stencil word (24-bit unorm depth in bits 8-31, stencil in
+// bits 0-7, see ClearAfterResolve) written to an 8_8_8_8 texture with red in bits 0-7, by a
+// pass over the rectangle reading the logical depth target. The stencil byte is written as 0.
+void CommandProcessor::PackDepth(Rhi::Texture& target, const Rhi::Rect& rect)
+{
+    if (m_depth_pack == nullptr && !m_depth_pack_failed)
+    {
+        static const char kVertex[] = R"HLSL(
+float4 main(uint id : SV_VertexID) : SV_Position
+{
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+)HLSL";
+        static const char kPixel[] = R"HLSL(
+cbuffer SharedConstants : register(b2, space4) { uint g_Depth; };
+Texture2D<float4> g_Textures[] : register(t0, space0);
+float4 main(float4 pos : SV_Position) : SV_Target
+{
+    uint d24 = uint(round(saturate(g_Textures[g_Depth].Load(int3(pos.xy, 0)).r) * 16777215.0));
+    return float4(0, d24 & 0xFF, (d24 >> 8) & 0xFF, d24 >> 16) / 255.0;
+}
+)HLSL";
+        std::vector<uint8_t> vs, ps;
+        std::string error;
+        Rhi::PipelineDesc desc;
+        desc.vertex_shader = &vs;
+        desc.pixel_shader = &ps;
+        if (m_device->CompileShader(kVertex, false, vs, error) && m_device->CompileShader(kPixel, true, ps, error))
+            m_depth_pack = m_device->CreatePipeline(desc);
+        else
+            LOG_GPU(ERROR, "Depth resolve shader compilation failed:\n%s", error.c_str());
+        m_depth_pack_failed = m_depth_pack == nullptr;
+    }
+    if (m_depth_pack == nullptr)
+        return; // logged above
+    LogOnce("Depth resolves write the stencil byte as 0");
+    uint32_t shared[4] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}), 0, 0, 0};
+    m_device->SetRenderTarget(target, nullptr);
+    m_device->SetViewport(0.0f, 0.0f, float(target.Width()), float(target.Height()));
+    m_device->SetScissor(rect.left, rect.top, std::min(rect.right, int32_t(target.Width())), std::min(rect.bottom, int32_t(target.Height())));
+    m_device->SetPipeline(*m_depth_pack);
+    m_device->SetConstants(Rhi::ConstantBlock::Vertex, shared, sizeof(shared));
+    m_device->SetConstants(Rhi::ConstantBlock::Pixel, shared, sizeof(shared));
+    m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
+    m_device->Draw(3);
 }
 
 // RB_COPY_CONTROL color_clear_enable (bit 8) / depth_clear_enable (bit 9): after the copy the

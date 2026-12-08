@@ -152,9 +152,15 @@ pitch 800, 2x MSAA, window offset 0 / -640) with depth copies and a colour resol
 final resolve to 0x00DD8000.
 
 Open:
-- Depth resolves (copy source 4) still copy nothing; their clears are applied.
+- Depth resolves write the stencil byte as 0 (the shaders seen read only the depth bytes); 20e4
+  float depth is not resolved yet (cleared only).
 
 Fixed in this milestone, found with the debugging aids below:
+- Depth resolves (copy_src_select 4, raw copy to 8_8_8_8): the shadow map and the per-tile scene
+  depth copies. A pass packs the logical depth target as the eDRAM D24S8 word (depth in bits
+  8-31) into the resolved texture; the title rebuilds depth from its alpha, blue and green bytes
+  (PS 5709F0B62A87117C), so no red/blue swap is applied. Checked with
+  `--show-resolve 0x006A8000` (the scene's depth, both tiles).
 - Stencil: RB_DEPTHCONTROL front/back stencil functions and ops (back only with
   backface_enable) and RB_STENCILREFMASK ref/read/write masks, as in Xenia's registers.h. D3D12
   has one reference and one mask pair for both faces, so the front's are used and a differing

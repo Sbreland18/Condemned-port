@@ -89,6 +89,7 @@ private:
                     const CompiledShader& ps);
     void Resolve(const CompiledShader& vs);
     void ClearAfterResolve(uint32_t copy_control, const Rhi::Rect& rect);
+    void PackDepth(Rhi::Texture& target, const Rhi::Rect& rect);
     bool ReadVertexBuffer(uint32_t fetch_constant, std::vector<uint8_t>& out);
     // Bindless index of the texture; kind: 0 2D, 1 3D, 2 cube (its slot group in the shared
     // constants: s{n}_Texture2D/3D/CubeDescriptorIndex).
@@ -187,6 +188,8 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, GuestBuffer> m_guest_buffers; // kind, phys, size/count, flags, layout
     std::map<uint32_t, ResolvedTexture> m_resolved;                       // by physical base
     std::map<std::string, std::unique_ptr<Rhi::Pipeline>> m_pipelines;    // by pipeline description
+    std::unique_ptr<Rhi::Pipeline> m_depth_pack;                          // depth resolve packing pass
+    bool m_depth_pack_failed = false;
     std::set<std::string> m_logged_once;
     Rhi::Texture* m_front = nullptr;
 };
