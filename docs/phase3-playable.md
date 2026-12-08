@@ -162,5 +162,16 @@ from the title screen, Space starts New Game.
   logged stub), and the XMsg/XamSession stubs (Live).
 - Not yet covered: a full playthrough of the level (needs a person at the controls), sound
   effects and music (XMA, see above).
+- Correction (later pass): that run did not actually move or turn the player; the level ignored
+  all stick and button input. The title's bind manager (0x8320A488, value reader sub_8292D758)
+  had no bindings: sub_829802F0 rebuilds them from the profile's list (device "Pad0" plus an
+  object name such as "Left Stick X") and looks each object up by name, and every name was
+  empty. The names go through RtlMultiByteToUnicodeN, which was still a logged stub returning
+  success without writing anything. Fixed in `runtime/kernel/kernel_strings.cpp` with
+  RtlMultiByteToUnicodeN / RtlUnicodeToMultiByteN (Latin-1, as Xenia) and the printf family
+  (sprintf, _snprintf, vsprintf, _vsnprintf, swprintf, _snwprintf, vswprintf, _vscwprintf),
+  which were stubs too: register varargs r3-r10 then r1+0x54, a va_list as 8-byte slots, and
+  Xenia's return and termination rules. Checked: after New Game, W walks forward and the
+  mouse (right stick) turns the view in the first level.
 - Test-script note: arrow keys sent with `keybd_event` without KEYEVENTF_EXTENDEDKEY arrive as
   keypad keys, so the d-pad binding does not see them; WASD does.
