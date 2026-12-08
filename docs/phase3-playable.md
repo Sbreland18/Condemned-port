@@ -82,3 +82,13 @@ from the title screen, Space starts New Game.
   package `65535_65535_33568_52744_65535_65535` and backs it up; the next run's main menu offers
   Load Game, which enumerates the package, opens it read-only (no backup) and loads into the
   level; New Game over an existing save backs it up before deleting it.
+## /mods/ loose-file override (milestone 4)
+
+- `runtime/kernel/vfs.cpp`: a file at `<mods dir>\<path>` replaces the disc file `<path>` for
+  `d:\`, `game:\` and `\Device\Cdrom0\` paths (logged once per file). The mods directory is
+  `mods\` next to the executable if it exists, or `--mods-dir dir`.
+- Only files the title opens through the file system can be replaced: the two `.Arch00`
+  archives, the `.wmv` movies and the loose config files. Assets inside the archives need a
+  hook in the title's archive reader (not done). Directory listings still show the disc.
+- Checked: with `StartupAssets\SEGALOGO.wmv` in a mods directory (a copy of wblogo.wmv),
+  `game:\StartupAssets\segalogo.wmv` opens the mod file and plays as wblogo does.

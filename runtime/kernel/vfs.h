@@ -16,6 +16,12 @@ namespace Vfs
     // Directory that holds the extracted disc (default.xex, *.Arch00, ...).
     void SetGameDirectory(const std::filesystem::path& dir);
     // Writable directory for d:\Save (created on demand).
+    // Loose-file mods (CLAUDE.md /mods/): a file at <mods dir>\<path> replaces the disc file
+    // <path> (d:\, game:\ and \Device\Cdrom0\ paths) when the title opens it. Only files the
+    // title opens through the file system can be replaced (the .Arch00 archives, the .wmv
+    // movies, loose config files), not entries inside the archives. Directory listings still
+    // show the disc. Empty path: no mods.
+    void SetModsDirectory(const std::filesystem::path& dir);
     void SetSaveDirectory(const std::filesystem::path& dir);
     // %LOCALAPPDATA%\CondemnedPort\save (or .\save if LOCALAPPDATA is not set).
     std::filesystem::path DefaultSaveDirectory();

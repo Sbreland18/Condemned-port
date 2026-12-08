@@ -4,7 +4,7 @@
 // import stubs, and the watchdog report.
 //
 // Options: [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds] [--trace]
-//          [--game-dir source/extracted] [--save-dir dir] [--watch hexaddr] [--dump [*]hexaddr[+off][:count]]...
+//          [--game-dir source/extracted] [--save-dir dir] [--mods-dir dir] [--watch hexaddr] [--dump [*]hexaddr[+off][:count]]...
 //          [--trace-call hexaddr]... [--exit-after-swaps N] [--exit-on-open text]
 //          [--press BUTTON[+BUTTON]@seconds[:hold]]... (debug input script, kernel_input.cpp)
 //
@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -130,6 +131,7 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
     std::string log_path;
     uint32_t timeout_s = default_timeout_s;
     std::string game_dir = "source/extracted";
+    std::filesystem::path mods_dir; // default: mods\ next to the executable, if it exists
     uint32_t watch = 0;
     for (int i = 1; i < argc; i++)
     {
@@ -139,6 +141,8 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
             game_dir = argv[++i];
         else if (strcmp(argv[i], "--save-dir") == 0 && i + 1 < argc)
             Vfs::SetSaveDirectory(argv[++i]);
+        else if (strcmp(argv[i], "--mods-dir") == 0 && i + 1 < argc)
+            mods_dir = argv[++i];
         else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc)
             watch = uint32_t(strtoul(argv[++i], nullptr, 16));
         else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc)
@@ -174,6 +178,15 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
         return 77;
     }
     Vfs::SetGameDirectory(game_dir);
+    if (mods_dir.empty())
+    {
+        wchar_t exe[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::error_code ec;
+        if (n != 0 && n < MAX_PATH && std::filesystem::is_directory(std::filesystem::path(exe).parent_path() / L"mods", ec))
+            mods_dir = std::filesystem::path(exe).parent_path() / L"mods";
+    }
+    Vfs::SetModsDirectory(mods_dir);
     if (!GuestMemory::Init())
         return 1;
     const uint32_t entry = GuestMemory::LoadXex(xex);

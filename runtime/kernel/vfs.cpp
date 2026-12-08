@@ -13,6 +13,9 @@ namespace
 {
     std::filesystem::path g_game_dir = "source/extracted";
     std::filesystem::path g_save_dir;
+    std::filesystem::path g_mods_dir;
+    std::mutex g_mods_mutex;
+    std::set<std::string> g_mods_reported;
     std::mutex g_content_mutex;
     std::map<std::string, std::filesystem::path> g_content_mounts; // lower-case root -> host
 
@@ -80,6 +83,18 @@ namespace Vfs
         return root / "CondemnedPort" / "save";
     }
 
+    void SetModsDirectory(const std::filesystem::path& dir)
+    {
+        g_mods_dir = dir;
+        if (dir.empty())
+            return;
+        size_t files = 0;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+            files += it->is_regular_file(ec) ? 1 : 0;
+        LOG_KERNEL(INFO, "VFS: mods %s (%zu files override the disc)", std::filesystem::absolute(dir).string().c_str(), files);
+    }
+
     std::filesystem::path SaveDirectory()
     {
         if (g_save_dir.empty())
@@ -144,6 +159,14 @@ namespace Vfs
             else
             {
                 host = rest.empty() ? g_game_dir : g_game_dir / rest;
+                std::error_code ec;
+                if (!g_mods_dir.empty() && !rest.empty() && std::filesystem::is_regular_file(g_mods_dir / rest, ec))
+                {
+                    host = g_mods_dir / rest;
+                    std::lock_guard lock(g_mods_mutex);
+                    if (g_mods_reported.insert(Lower(rest)).second)
+                        LOG_KERNEL(INFO, "VFS: %s replaced by mod file %s", guest_path.c_str(), host.string().c_str());
+                }
             }
             if (writable != nullptr)
                 *writable = m.writable;
