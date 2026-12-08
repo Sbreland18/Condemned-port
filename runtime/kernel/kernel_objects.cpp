@@ -113,7 +113,9 @@ namespace
         uint32_t entry = 0;
         uint32_t arg_r3 = 0, arg_r4 = 0;
         uint32_t stack = 0, stack_size = 0, pcr = 0;
-        int suspend_count = 0;      // guarded by g_dispatch (only before start)
+        int suspend_count = 0;      // guarded by g_dispatch
+        int host_suspends = 0;      // SuspendThread calls on `host` not yet resumed (g_dispatch)
+        bool resume_pending = false; // resumed while running; its next self-suspend returns (g_dispatch)
         bool started = false;
         uint32_t affinity = 0, priority = 0, disable_boost = 0;
         uint32_t exit_code = 0;
@@ -635,19 +637,26 @@ PPC_FUNC(__imp__NtResumeThread)
         return;
     }
     int previous;
-    bool host_resume = false;
     {
+        // A thread that suspended itself waits on g_dispatch_cv (NtSuspendThread); one
+        // suspended by another thread was stopped with SuspendThread and is resumed here.
         std::lock_guard lock(g_dispatch);
         previous = t->suspend_count;
+        LOG_KERNEL(INFO, "NtResumeThread: thread %u (count %d -> %d) (lr=%08X)", t->id, previous,
+                   previous > 0 ? previous - 1 : 0, uint32_t(ctx.lr));
         if (t->suspend_count > 0)
         {
             t->suspend_count--;
-            host_resume = t->started;
+            if (t->host_suspends > 0)
+            {
+                t->host_suspends--;
+                ResumeThread(t->host);
+            }
         }
+        else if (t->started && t.get() != t_thread)
+            t->resume_pending = true; // see NtSuspendThread
         g_dispatch_cv.notify_all();
     }
-    if (host_resume)
-        ResumeThread(t->host);
     if (ctx.r4.u32 != 0)
         GuestMemory::Write32(ctx.r4.u32, uint32_t(previous));
     ctx.r3.u64 = X_STATUS_SUCCESS;
@@ -665,16 +674,55 @@ PPC_FUNC(__imp__NtSuspendThread)
         return;
     }
     int previous;
-    bool started;
+    const auto log = [&] {
+        LOG_KERNEL(INFO, "NtSuspendThread: thread %u (count %d -> %d)%s (lr=%08X)", t->id, previous, previous + 1,
+                   t.get() == t_thread ? " itself" : "", uint32_t(ctx.lr));
+    };
+    if (t.get() == t_thread)
     {
+        // Suspending itself: block until the count drops back to 0. The count changes under
+        // g_dispatch, so a resume from another thread can never be lost between the
+        // increment and the wait (with a host SuspendThread after the increment, a resume in
+        // between found the thread still running, did nothing, and the thread then stayed
+        // suspended: the movie player's threads suspend themselves this way and the player
+        // resumes them to shut them down).
+        //
+        // A resume that found the thread running is not lost either: the movie player's
+        // threads (sub_82752958) set an "idle" event, check a stop flag and then suspend
+        // themselves; the player sets the flag and resumes them. On the console the player
+        // evidently never runs in the gap between the check and the suspend (presumably the
+        // threads share a hardware thread); on the host it can, and its resume then found
+        // nothing to resume (1 run in 6 hung after a movie). So such a resume makes the
+        // thread's next self-suspend return at once (the player's threads re-check their flag
+        // after every resume, so an early return only costs one more loop).
+        std::unique_lock lock(g_dispatch);
+        previous = t->suspend_count;
+        if (t->resume_pending)
+        {
+            t->resume_pending = false;
+            LOG_KERNEL(INFO, "NtSuspendThread: thread %u itself, already resumed: returns at once (lr=%08X)", t->id,
+                       uint32_t(ctx.lr));
+        }
+        else
+        {
+            t->suspend_count++;
+            log();
+            g_dispatch_cv.wait(lock, [&] { return t->suspend_count <= 0; });
+        }
+    }
+    else
+    {
+        // Another thread: stop it under the lock, so the resume that undoes this cannot run
+        // before it.
         std::lock_guard lock(g_dispatch);
         previous = t->suspend_count++;
-        started = t->started;
+        log();
+        if (t->started)
+        {
+            SuspendThread(t->host);
+            t->host_suspends++;
+        }
     }
-    LOG_KERNEL(INFO, "NtSuspendThread: thread %u (count %d -> %d) (lr=%08X)", t->id, previous, previous + 1,
-               uint32_t(ctx.lr));
-    if (started)
-        SuspendThread(t->host);
     if (ctx.r4.u32 != 0)
         GuestMemory::Write32(ctx.r4.u32, uint32_t(previous));
     ctx.r3.u64 = X_STATUS_SUCCESS;
