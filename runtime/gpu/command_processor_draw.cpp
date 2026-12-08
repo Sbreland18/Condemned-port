@@ -1155,8 +1155,10 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
         if (gt.texture == nullptr)
             return 0;
     }
-    if (gt.uploaded_frame != m_frames)
+    // Checked once per frame: re-uploaded only when the guest bytes' hash changes.
+    if (gt.checked_frame != m_frames)
     {
+        gt.checked_frame = m_frames;
         const uint32_t bpp = 1u << log2_bpp, pitch_blocks = pitch / block;
         const uint32_t pitch_aligned = (std::max(pitch_blocks, blocks_w) + 31) & ~31u;
         // Slices (Xenia texture_util GetGuestTextureLayout): rows of pitch (tiled: aligned to
@@ -1174,6 +1176,12 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
             LogOnce("Texture at 0x%08X (%ux%ux%u, format %u) is not in allocated physical memory", base, width, height, slices, format);
             return 0;
         }
+        const uint64_t hash = XXH3_64bits(src, size_t(slice_stride) * (slices - 1) + extent);
+        if (gt.uploaded && hash == gt.hash)
+            return m_device->TextureIndex(*gt.texture, swizzle);
+        gt.hash = hash;
+        gt.uploaded = true;
+        m_frame.texture_uploads++;
         const uint32_t x_or = EndianXor(endian);
         std::vector<uint8_t> texels(size_t(blocks_w) * blocks_h * bpp);
         for (uint32_t z = 0; z < slices; z++)
@@ -1189,7 +1197,6 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
                 }
             m_device->UploadTexture(*gt.texture, texels.data(), blocks_w * bpp, z);
         }
-        gt.uploaded_frame = m_frames;
     }
     return m_device->TextureIndex(*gt.texture, swizzle);
 }

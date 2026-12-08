@@ -351,9 +351,9 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
                      static_cast<unsigned long long>(pair.second >> 48), n);
             pairs += buf;
         }
-        LOG_GPU(INFO, "Frame (VdSwap #%llu): %u draws (%u rendered, %u resolves), %u indices; prim types%s; shader pairs (VS/PS hash top 16 bits)%s; uninterpreted ops%s",
+        LOG_GPU(INFO, "Frame (VdSwap #%llu): %u draws (%u rendered, %u resolves), %u indices, %u buffer / %u texture uploads; prim types%s; shader pairs (VS/PS hash top 16 bits)%s; uninterpreted ops%s",
                 static_cast<unsigned long long>(swap_index), m_frame.draws, m_frame.rendered, m_frame.resolves, m_frame.indices,
-                prims.c_str(), pairs.c_str(), ops.c_str());
+                m_frame.buffer_uploads, m_frame.texture_uploads, prims.c_str(), pairs.c_str(), ops.c_str());
         m_last_logged = m_frame;
     }
     m_frame = {};

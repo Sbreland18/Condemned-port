@@ -146,7 +146,9 @@ private:
     struct GuestTexture
     {
         std::unique_ptr<Rhi::Texture> texture;
-        uint64_t uploaded_frame = ~0ull;
+        uint64_t checked_frame = ~0ull; // frame the guest bytes were last hashed
+        uint64_t hash = 0;              // XXH3 of the guest bytes last uploaded
+        bool uploaded = false;
     };
     struct ResolvedTexture
     {

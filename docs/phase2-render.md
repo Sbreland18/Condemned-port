@@ -156,6 +156,9 @@ Open:
   float depth is not resolved yet (cleared only).
 
 Fixed in this milestone, found with the debugging aids below:
+- Texture cache: guest textures are hashed (XXH3 over the guest bytes) at most once a frame and
+  detiled and uploaded only when the hash changes; the frame summary counts buffer and texture
+  uploads. The opening cutscene runs at about 32 fps (was about 20).
 - Depth resolves (copy_src_select 4, raw copy to 8_8_8_8): the shadow map and the per-tile scene
   depth copies. A pass packs the logical depth target as the eDRAM D24S8 word (depth in bits
   8-31) into the resolved texture; the title rebuilds depth from its alpha, blue and green bytes
