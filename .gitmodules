@@ -9,3 +9,7 @@
 	path = tools/XenosRecomp
 	url = https://github.com/Sbreland18/XenosRecomp.git
 	branch = condemned
+[submodule "runtime/thirdparty/FFmpeg"]
+	path = runtime/thirdparty/FFmpeg
+	url = https://github.com/FFmpeg/FFmpeg.git
+	shallow = true

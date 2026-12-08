@@ -6,6 +6,9 @@ if(NOT TARGET CondemnedRecomp)
     return()
 endif()
 
+# FFmpeg (XMA decoding), see thirdparty/ffmpeg_build/CMakeLists.txt.
+add_subdirectory(thirdparty/ffmpeg_build)
+
 add_library(CondemnedKernel STATIC
     kernel/log.cpp
     kernel/guest_memory.cpp
