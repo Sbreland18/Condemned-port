@@ -176,6 +176,15 @@ private:
     uint32_t m_draw_in_frame = 0;
     std::map<std::tuple<bool, uint64_t, uint32_t, uint32_t>, CompiledShader> m_compiled;
     uint32_t m_compiled_ok = 0, m_compiled_failed = 0;
+    // Time the GPU thread spent making shaders and pipelines (the stutter that pre-compilation
+    // removes), this frame and in total: translation to HLSL, DXIL (compiled or read from the
+    // disk cache), pipeline state objects (created or loaded from the pipeline library).
+    struct ShaderWork
+    {
+        double translate_ms = 0, compile_ms = 0, pipeline_ms = 0;
+        uint32_t shaders = 0, pipelines = 0;
+    } m_work_frame, m_work_total;
+    uint32_t m_work_logged = 0;
     std::map<uint64_t, uint32_t> m_containers_by_microcode; // microcode hash -> container address
     std::map<uint64_t, Shader> m_shaders;                   // microcode hash -> shader
     uint64_t m_vs = 0, m_ps = 0;                            // currently loaded shaders

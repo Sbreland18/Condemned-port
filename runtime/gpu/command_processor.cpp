@@ -10,6 +10,7 @@
 #include <ppc_config.h>
 
 #include <algorithm>
+#include <chrono>
 
 #include <cstdio>
 #include <cstring>
@@ -247,6 +248,21 @@ const CommandProcessor::CompiledShader& CommandProcessor::GetCompiledShader(bool
         return c;
     const auto& microcode = shader->second.microcode;
     std::string error;
+    const auto t0 = std::chrono::steady_clock::now();
+    m_work_frame.shaders++;
+    struct Timed // adds the translation and compile times however the function returns
+    {
+        ShaderWork& work;
+        std::chrono::steady_clock::time_point t0, t1{};
+        ~Timed()
+        {
+            const auto t2 = std::chrono::steady_clock::now();
+            if (t1 == std::chrono::steady_clock::time_point{})
+                t1 = t2;
+            work.translate_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            work.compile_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        }
+    } timed{m_work_frame, t0};
     if (!XenosShader::Translate(microcode.data(), uint32_t(microcode.size()), pixel, interpolators, sv_pos, c.translation, error))
     {
         m_compiled_failed++;
@@ -263,6 +279,7 @@ const CommandProcessor::CompiledShader& CommandProcessor::GetCompiledShader(bool
         std::filesystem::create_directories(m_shader_dump_dir, ec);
         std::ofstream(std::filesystem::path(m_shader_dump_dir) / name, std::ios::binary) << c.translation.hlsl;
     }
+    timed.t1 = std::chrono::steady_clock::now();
     if (!m_device->CompileShader(c.translation.hlsl, pixel, c.bytecode, error))
     {
         m_compiled_failed++;
@@ -356,6 +373,20 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
                 m_frame.buffer_uploads, m_frame.texture_uploads, prims.c_str(), pairs.c_str(), ops.c_str());
         m_last_logged = m_frame;
     }
+    // Frames in which making shaders or pipelines took more than 1 ms (first 200 logged).
+    const ShaderWork& w = m_work_frame;
+    const double work_ms = w.translate_ms + w.compile_ms + w.pipeline_ms;
+    m_work_total.translate_ms += w.translate_ms, m_work_total.compile_ms += w.compile_ms, m_work_total.pipeline_ms += w.pipeline_ms;
+    m_work_total.shaders += w.shaders, m_work_total.pipelines += w.pipelines;
+    if (work_ms > 1.0 && m_work_logged < 200)
+    {
+        m_work_logged++;
+        const ShaderWork& t = m_work_total;
+        LOG_GPU(INFO, "Shader stall in frame %llu: %.1f ms (%u shaders: translate %.1f, DXIL %.1f; %u pipelines %.1f); so far %u shaders %.0f ms, %u pipelines %.0f ms",
+                static_cast<unsigned long long>(m_frames), work_ms, w.shaders, w.translate_ms, w.compile_ms, w.pipelines, w.pipeline_ms,
+                t.shaders, t.translate_ms + t.compile_ms, t.pipelines, t.pipeline_ms);
+    }
+    m_work_frame = {};
     m_frame = {};
     m_draw_in_frame = 0;
 }

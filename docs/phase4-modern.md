@@ -401,3 +401,53 @@ Verified with scripted keys:
 - In a level: Escape opens the pause menu (`Menu input on ... inGameMenu.xur`); Options,
   then Escape: back to the pause menu; Escape again resumes (`Menu input off (HUDScene.xur
   has the focus)`); Escape again pauses.
+
+## Shader and pipeline pre-compilation
+
+Phase 2 already kept two caches in `shader_cache` next to the executable: DXIL per translated
+shader (`shaders/<hash>_vs|ps.dxil`, keyed by an XXH3 of the HLSL) and an
+ID3D12PipelineLibrary of every pipeline (`pipelines.d3d12lib`). With both warm, a frame that
+met new shaders still stalled: the first gameplay frame of the first level made 47 shaders and
+39 pipelines in 26.2 ms (translation 3.4 ms, reading DXIL 9.4 ms, loading pipelines from the
+library 13.4 ms). With no cache it was 799 ms (775.7 ms of DXC), plus 72 to 128 ms hitches in
+the menus.
+
+What is new (`runtime/gpu/d3d12/d3d12_device.cpp`):
+
+- `pipelines.manifest`, written with the library (every 300 frames when something changed,
+  and at exit): for each pipeline in the library, its library name, its input layout, its
+  fixed state (blend, rasterizer, depth-stencil, topology type, formats, sample) and the DXIL
+  of its two shaders, deduplicated by XXH3. A library made before the manifest existed fills
+  it in as its pipelines are loaded. A manifest from another version is ignored and rebuilt;
+  a damaged one keeps the entries read before the damage; when the library is rebuilt (new
+  driver or adapter) the manifest is not used.
+- At launch a background thread reads the DXIL cache into memory (104 files, about 8 ms), then
+  loads every manifest pipeline from the library (70 pipelines, about 18 ms), all within the
+  first half second, long before the first menu. CompileShader and CreatePipeline take from
+  these first and fall back to disk and the library as before. The library calls of both
+  threads share a mutex. The thread stops early, and is joined, at shutdown.
+- `CommandProcessor::EndFrame` logs every frame in which making shaders or pipelines took more
+  than 1 ms (the first 200): `Shader stall in frame N: X ms (S shaders: translate T, DXIL D;
+  P pipelines Q); so far ...`. The pipeline log line at save counts the pre-built ones.
+
+Measured (two runs to the first level with scripted keys, warm cache):
+
+| | before | after |
+|---|---|---|
+| worst frame | 26.2 ms (frame 7746) | 6.0 ms (frame 7655) |
+| its pipelines | 39 in 13.4 ms | 39 in 0.2 ms |
+| its DXIL | 9.4 ms | 2.6 ms |
+| its translation | 3.4 ms | 3.2 ms |
+
+With the DXIL preload alone (manifest not yet written) the menus still had six frames over
+1 ms (up to 3.6 ms); with the prebuild there are none: the first-level frame is the only one
+logged. Log: `D3D12: pre-built 70 pipelines in 18.3 ms (0 not loadable) after reading 104 cached
+shaders in 8.1 ms`.
+
+Not done yet:
+
+- The first run on a machine still compiles each shader with DXC when it is first drawn (the
+  799 ms at the first level). The shaders the game can use are known only once their
+  microcode has been loaded from the level's archives; building them ahead of time needs the
+  shaders pulled out of the archives at first launch, a later step.
+- Translation from microcode to HLSL (3.2 ms in the worst frame) is not cached.

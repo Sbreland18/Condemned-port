@@ -201,6 +201,6 @@ draw that breaks an image).
 
 1. DXN, 3D and cube textures, stencil, then depth resolves.
 2. Texture cache (textures are re-uploaded once per frame in which they are used).
-3. A PSO and shader cache on disk built ahead of time (CLAUDE.md §5.3): today pipelines are
-   created at first use.
+3. A PSO and shader cache on disk built ahead of time (CLAUDE.md §5.3): done for a warm cache
+   in Phase 4 (pipelines.manifest and a background prebuild; see phase4-modern.md).
 4. A title-screen render test in ctest (non-uniform frame hash).

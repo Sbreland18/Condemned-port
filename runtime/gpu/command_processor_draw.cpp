@@ -14,6 +14,7 @@
 #include "log.h"
 #include "port_config.h"
 
+#include <chrono>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -909,7 +910,10 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     auto [pipeline_it, created] = m_pipelines.try_emplace(key);
     if (created)
     {
+        const auto t0 = std::chrono::steady_clock::now();
         pipeline_it->second = m_device->CreatePipeline(desc);
+        m_work_frame.pipeline_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        m_work_frame.pipelines++;
         if (pipeline_it->second == nullptr)
             LOG_GPU(ERROR, "  for VS %016llX PS %016llX", static_cast<unsigned long long>(m_vs),
                     static_cast<unsigned long long>(m_ps));
