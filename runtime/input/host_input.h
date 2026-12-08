@@ -2,7 +2,9 @@
 // Host input for the windowed runner (CLAUDE.md §5.2): SDL3 gamepads as users 0-3, and the
 // keyboard and mouse merged into user 0 as a virtual gamepad, so a controller and mouse and
 // keyboard work at the same time. The xam input imports read it through
-// Kernel::InputProvider (kernel_input.cpp).
+// Kernel::InputProvider (kernel_input.cpp). Gamepads with a gyroscope add gyro aim to the
+// direct look path (patches/mouse_aim.cpp); DualSense pads get adaptive trigger effects; the
+// title's vibration requests drive the rumble motors (on a DualSense, its haptic actuators).
 //
 // Threads: Init, HandleEvent and Update run on the host main thread (SDL's event thread);
 // GetPad, PopKeystroke and SetVibration are called on guest threads and only touch the
@@ -49,6 +51,9 @@ private:
     Kernel::PadState ReadKeyboardMouse(uint64_t now_ns);
     void SetMouseCaptured(bool captured);
     void QueueKeystrokes(uint32_t user, const Kernel::PadState& pad, uint64_t now_ns);
+    void OnGyro(uint32_t user, const float rate[3], uint64_t sensor_ns);
+    // DualSense trigger effect of a user's pad: kTriggerOff, kTriggerResist or kTriggerVibrate.
+    void SetTriggerEffect(uint32_t user, uint8_t effect);
 
     SDL_Window* m_window = nullptr;
     Bindings m_bindings;
@@ -58,9 +63,12 @@ private:
     float m_mouse_vx = 0, m_mouse_vy = 0;             // smoothed velocity, counts per second
     uint64_t m_last_update_ns = 0;
     std::array<std::array<Held, 24>, kUsers> m_held{}; // keystroke state per user and key slot
+    std::array<uint64_t, kUsers> m_gyro_ns{};          // sensor time of the last gyro sample (0: none)
+    std::array<uint8_t, kUsers> m_trigger_effect{};    // DualSense trigger effect last sent (0: none yet)
 
     std::mutex m_mutex; // guards everything below
     float m_look_dx = 0, m_look_dy = 0; // direct mouse aim: counts not yet taken by the title
+    float m_gyro_yaw = 0, m_gyro_pitch = 0; // gyro aim: degrees (right, up) not yet taken
     std::array<Kernel::PadState, kUsers> m_state{};
     std::array<bool, kUsers> m_connected{};
     std::deque<Kernel::Keystroke> m_keystrokes;

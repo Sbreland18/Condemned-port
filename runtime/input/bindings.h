@@ -1,5 +1,5 @@
 #pragma once
-// Keyboard and mouse bindings for user 0 (host_input.cpp), read from a text file the player can
+// Keyboard and mouse bindings for user 0, and gamepad options (host_input.cpp), read from a text file the player can
 // edit (bindings.ini next to the executable, written with the defaults when missing).
 
 #include <cstdint>
@@ -31,6 +31,14 @@ struct Bindings
     float mouse_sensitivity = 1.0f;
     bool invert_y = false;
     bool mouse_aim_direct = true;
+    // Gyro aim (GyroAim = on, the default) for gamepads with a gyroscope (DualSense, DualShock 4,
+    // Switch Pro, Steam Deck): the controller's turn rate adds to the camera turn through the same
+    // direct path as the mouse, GyroSensitivity degrees of camera per degree of controller.
+    bool gyro_aim = true;
+    float gyro_sensitivity = 1.0f;
+    // DualSense adaptive triggers (AdaptiveTriggers = on, the default): resistance on both
+    // triggers, a vibrating trigger while the title rumbles the controller.
+    bool adaptive_triggers = true;
 };
 
 // The defaults, then `path` applied over them (a control named in the file replaces its

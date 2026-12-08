@@ -19,7 +19,8 @@
 // The hook gives them the mouse motion since the previous look update, so each mouse count
 // turns the camera by a fixed angle: no dead zone, no acceleration. Only reads made from inside
 // sub_8295A730 are changed, so any other reader of the commands sees the title's own values.
-// Without an input provider or with MouseAim = stick (bindings.ini) nothing changes.
+// Gyro aim (host_input.cpp) adds its turn through the same path. Without an input provider, or
+// with MouseAim = stick and GyroAim = off (bindings.ini), nothing changes.
 
 #include "input_provider.h"
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace
 {
@@ -57,6 +58,28 @@ namespace
     constexpr uint64_t kRepeatDelayNs = 400'000'000, kRepeatIntervalNs = 100'000'000;
     constexpr size_t kMaxQueuedKeystrokes = 64;
 
+    // Gyro aim. SDL reports the turn rate in radians per second, counter-clockwise positive
+    // seen from the positive end of each axis, for a controller held in front of you with X to
+    // the right and Y up (SDL_sensor.h): data[1] > 0 turns left, data[0] > 0 tilts the far end
+    // of the controller up.
+    constexpr float kDegreesPerRadian = 57.2957795f;
+    constexpr float kGyroDeadZoneDps = 0.5f;   // below this rate (degrees/s) the controller is at rest
+    constexpr float kGyroMaxSampleS = 0.05f;   // longer gaps (paused stream) are not integrated
+
+    // DualSense effects report (DS5EffectsState_t in SDL's src/joystick/hidapi/SDL_hidapi_ps5.c,
+    // sent with SDL_SendGamepadEffect): byte 0 enable bits (0x04 right trigger, 0x08 left
+    // trigger), bytes 10-20 right trigger effect, 21-31 left trigger effect; 47 bytes. The
+    // effect bytes are the presets of SDL's test/testcontroller.c: clear, constant resistance,
+    // resistance with vibration.
+    constexpr size_t kDs5EffectsSize = 47;
+    constexpr uint8_t kTriggerEffects[4][11] = {
+        {},
+        {0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},    // kTriggerOff: clear
+        {0x01, 0, 110, 0, 0, 0, 0, 0, 0, 0, 0},  // kTriggerResist: constant resistance
+        {0x06, 15, 63, 128, 0, 0, 0, 0, 0, 0, 0}, // kTriggerVibrate: resistance and vibration
+    };
+    constexpr uint8_t kTriggerOff = 1, kTriggerResist = 2, kTriggerVibrate = 3;
+
     int16_t ClampAxis(float v)
     {
         return int16_t(std::clamp(v, -32768.0f, 32767.0f));
@@ -71,9 +94,47 @@ namespace
 
 HostInput::~HostInput()
 {
-    for (SDL_Gamepad*& pad : m_pads)
-        if (pad != nullptr)
-            SDL_CloseGamepad(pad), pad = nullptr;
+    for (uint32_t user = 0; user < kUsers; user++)
+        if (m_pads[user] != nullptr)
+        {
+            SetTriggerEffect(user, kTriggerOff); // a DualSense keeps its effect after we exit
+            SDL_CloseGamepad(m_pads[user]);
+            m_pads[user] = nullptr;
+        }
+}
+
+void HostInput::SetTriggerEffect(uint32_t user, uint8_t effect)
+{
+    SDL_Gamepad* pad = m_pads[user];
+    if (pad == nullptr || SDL_GetGamepadType(pad) != SDL_GAMEPAD_TYPE_PS5 || m_trigger_effect[user] == effect)
+        return;
+    if (m_trigger_effect[user] == 0 && effect == kTriggerOff)
+        return; // nothing was sent: nothing to clear
+    uint8_t report[kDs5EffectsSize] = {};
+    report[0] = 0x04 | 0x08;
+    memcpy(report + 10, kTriggerEffects[effect], 11);
+    memcpy(report + 21, kTriggerEffects[effect], 11);
+    if (!SDL_SendGamepadEffect(pad, report, int(sizeof(report))))
+        LOG_INPUT(WARN, "DualSense trigger effect for user %u failed: %s", user, SDL_GetError());
+    m_trigger_effect[user] = effect;
+}
+
+void HostInput::OnGyro(uint32_t user, const float rate[3], uint64_t sensor_ns)
+{
+    const uint64_t last = m_gyro_ns[user];
+    m_gyro_ns[user] = sensor_ns;
+    if (last == 0 || sensor_ns <= last || !m_focused)
+        return;
+    const float dt = float(sensor_ns - last) * 1e-9f;
+    if (dt > kGyroMaxSampleS)
+        return;
+    const float pitch_dps = rate[0] * kDegreesPerRadian, yaw_dps = rate[1] * kDegreesPerRadian;
+    if (std::sqrt(pitch_dps * pitch_dps + yaw_dps * yaw_dps) < kGyroDeadZoneDps)
+        return;
+    const float scale = dt * m_bindings.gyro_sensitivity;
+    std::lock_guard lock(m_mutex);
+    m_gyro_yaw += -yaw_dps * scale;
+    m_gyro_pitch += (m_bindings.invert_y ? -pitch_dps : pitch_dps) * scale;
 }
 
 bool HostInput::Init(SDL_Window* window, const std::string& bindings_path)
@@ -125,7 +186,13 @@ void HostInput::HandleEvent(const SDL_Event& e)
                 return;
             }
             SDL_SetGamepadPlayerIndex(m_pads[user], int(user));
-            LOG_INPUT(INFO, "Gamepad \"%s\" connected as user %u", SDL_GetGamepadName(m_pads[user]), user);
+            const bool gyro = m_bindings.gyro_aim && SDL_GamepadHasSensor(m_pads[user], SDL_SENSOR_GYRO) &&
+                              SDL_SetGamepadSensorEnabled(m_pads[user], SDL_SENSOR_GYRO, true);
+            const bool ps5 = SDL_GetGamepadType(m_pads[user]) == SDL_GAMEPAD_TYPE_PS5;
+            m_gyro_ns[user] = 0;
+            m_trigger_effect[user] = 0;
+            LOG_INPUT(INFO, "Gamepad \"%s\" connected as user %u (gyro aim %s%s)", SDL_GetGamepadName(m_pads[user]), user,
+                      gyro ? "on" : "off", ps5 ? (m_bindings.adaptive_triggers ? ", adaptive triggers on" : ", adaptive triggers off") : "");
             return;
         }
         LOG_INPUT(WARN, "Gamepad %u connected, but users 0-3 all have one", unsigned(e.gdevice.which));
@@ -138,9 +205,17 @@ void HostInput::HandleEvent(const SDL_Event& e)
                 LOG_INPUT(INFO, "Gamepad of user %u disconnected", user);
                 SDL_CloseGamepad(m_pads[user]);
                 m_pads[user] = nullptr;
+                m_gyro_ns[user] = 0;
+                m_trigger_effect[user] = 0;
                 std::lock_guard lock(m_mutex);
                 m_applied_vibration[user] = 0;
             }
+        return;
+    case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+        if (e.gsensor.sensor == SDL_SENSOR_GYRO && m_bindings.gyro_aim)
+            for (uint32_t user = 0; user < kUsers; user++)
+                if (m_pads[user] != nullptr && SDL_GetGamepadID(m_pads[user]) == e.gsensor.which)
+                    OnGyro(user, e.gsensor.data, e.gsensor.sensor_timestamp);
         return;
     case SDL_EVENT_MOUSE_MOTION:
         if (m_captured && m_bindings.mouse_aim_direct)
@@ -160,9 +235,13 @@ void HostInput::HandleEvent(const SDL_Event& e)
             SetMouseCaptured(false);
         return;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+    {
         m_focused = false;
         SetMouseCaptured(false);
+        std::lock_guard lock(m_mutex);
+        m_gyro_yaw = m_gyro_pitch = 0;
         return;
+    }
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
         m_focused = true;
         return;
@@ -173,13 +252,14 @@ void HostInput::HandleEvent(const SDL_Event& e)
 
 bool HostInput::TakeLookDelta(float& yaw_degrees, float& pitch_degrees)
 {
-    if (!m_bindings.mouse_aim_direct)
+    if (!m_bindings.mouse_aim_direct && !m_bindings.gyro_aim)
         return false;
     std::lock_guard lock(m_mutex);
     const float scale = kMouseDegreesPerCount * m_bindings.mouse_sensitivity;
-    yaw_degrees = m_look_dx * scale;
-    pitch_degrees = (m_bindings.invert_y ? m_look_dy : -m_look_dy) * scale; // mouse up (dy < 0) looks up
+    yaw_degrees = m_look_dx * scale + m_gyro_yaw;
+    pitch_degrees = (m_bindings.invert_y ? m_look_dy : -m_look_dy) * scale + m_gyro_pitch; // mouse up (dy < 0) looks up
     m_look_dx = m_look_dy = 0;
+    m_gyro_yaw = m_gyro_pitch = 0;
     return true;
 }
 
@@ -314,6 +394,9 @@ void HostInput::Update()
             m_applied_vibration[user] = m_vibration[user];
             m_vibration_ns[user] = now_ns;
         }
+        // DualSense triggers: resistance while the game has focus, vibrating while it rumbles.
+        if (m_pads[user] != nullptr && m_bindings.adaptive_triggers)
+            SetTriggerEffect(user, !m_focused ? kTriggerOff : m_vibration[user] != 0 ? kTriggerVibrate : kTriggerResist);
     }
 }
 

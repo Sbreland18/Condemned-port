@@ -34,9 +34,9 @@ namespace Kernel
         virtual bool PopKeystroke(uint32_t user, Keystroke& out) = 0;
         // XINPUT_VIBRATION motor speeds (0-65535). False: no device for this user.
         virtual bool SetVibration(uint32_t user, uint16_t left, uint16_t right) = 0;
-        // Direct mouse aim: camera turn since the last call, in degrees (yaw positive right,
-        // pitch positive up), and resets it. False when direct mouse aim is off (no mouse
-        // captured gives true with zeros).
+        // Direct mouse and gyro aim: camera turn since the last call, in degrees (yaw positive
+        // right, pitch positive up), and resets it. False when both are off (no mouse captured
+        // and no gyro motion give true with zeros).
         virtual bool TakeLookDelta(float& yaw_degrees, float& pitch_degrees)
         {
             (void)yaw_degrees, (void)pitch_degrees;

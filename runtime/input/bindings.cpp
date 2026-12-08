@@ -60,6 +60,14 @@ LookRight =
 MouseAim = direct
 MouseSensitivity = 1.0
 InvertY = false
+
+# Gamepads with a gyroscope (DualSense, DualShock 4, Switch Pro, Steam Deck): turning the
+# controller turns the camera, GyroSensitivity degrees per degree. InvertY applies too.
+GyroAim = on
+GyroSensitivity = 1.0
+# DualSense adaptive triggers: resistance on both triggers, and a vibrating trigger while the
+# game rumbles the controller.
+AdaptiveTriggers = on
 )";
 
     std::string Trim(const std::string& s)
@@ -105,6 +113,26 @@ InvertY = false
                     b.mouse_aim_direct = false;
                 else
                     LOG_INPUT(WARN, "%s:%d: MouseAim must be direct or stick", source, number);
+                continue;
+            }
+            if (_stricmp(name.c_str(), "GyroSensitivity") == 0)
+            {
+                const float s = strtof(value.c_str(), nullptr);
+                if (s > 0)
+                    b.gyro_sensitivity = s;
+                else
+                    LOG_INPUT(WARN, "%s:%d: GyroSensitivity must be above 0", source, number);
+                continue;
+            }
+            if (_stricmp(name.c_str(), "GyroAim") == 0 || _stricmp(name.c_str(), "AdaptiveTriggers") == 0)
+            {
+                bool& flag = _stricmp(name.c_str(), "GyroAim") == 0 ? b.gyro_aim : b.adaptive_triggers;
+                if (_stricmp(value.c_str(), "on") == 0 || _stricmp(value.c_str(), "true") == 0 || value == "1")
+                    flag = true;
+                else if (_stricmp(value.c_str(), "off") == 0 || _stricmp(value.c_str(), "false") == 0 || value == "0")
+                    flag = false;
+                else
+                    LOG_INPUT(WARN, "%s:%d: %s must be on or off", source, number, name.c_str());
                 continue;
             }
             if (_stricmp(name.c_str(), "InvertY") == 0)
@@ -164,7 +192,9 @@ Bindings LoadBindings(const std::string& path)
         return b;
     }
     Apply(file, path.c_str(), b);
-    LOG_INPUT(INFO, "Key bindings: %s (%zu inputs, mouse aim %s, sensitivity %.2f%s)", path.c_str(), b.list.size(),
-              b.mouse_aim_direct ? "direct" : "stick", b.mouse_sensitivity, b.invert_y ? ", Y inverted" : "");
+    LOG_INPUT(INFO, "Key bindings: %s (%zu inputs, mouse aim %s, sensitivity %.2f%s; gyro aim %s x%.2f, adaptive triggers %s)",
+              path.c_str(), b.list.size(), b.mouse_aim_direct ? "direct" : "stick", b.mouse_sensitivity,
+              b.invert_y ? ", Y inverted" : "", b.gyro_aim ? "on" : "off", b.gyro_sensitivity,
+              b.adaptive_triggers ? "on" : "off");
     return b;
 }

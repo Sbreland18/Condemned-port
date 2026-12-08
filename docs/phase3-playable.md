@@ -36,6 +36,23 @@ headless runner installs none: every pad reads as connected and idle, as before.
 - XamInputGetKeystrokeEx: key down / up / repeat (400 ms, then every 100 ms) for buttons,
   triggers and thumb directions (VK_PAD_*), after any `--press` script keystrokes.
 - XamInputGetCapabilities: a wired gamepad with every control (Xenia's values).
+- Gyro aim (`GyroAim = on`, `GyroSensitivity`, bindings.ini): a gamepad with a gyroscope
+  (DualSense, DualShock 4, Switch Pro, Steam Deck) has its gyro sensor enabled through SDL3,
+  and each sample's turn rate times the sample interval adds to the same direct look path as
+  the mouse (patches/mouse_aim.cpp), one degree of camera per degree of controller at
+  sensitivity 1. Axes per SDL_sensor.h (data[1] > 0 turns left, data[0] > 0 tilts the far end
+  up); rates under 0.5 degrees/s are treated as rest, InvertY applies, focus loss drops
+  pending motion. Works alongside the sticks and the mouse.
+- DualSense adaptive triggers (`AdaptiveTriggers = on`): both triggers get constant
+  resistance while the game has focus and switch to resistance with vibration while the title
+  rumbles the controller; cleared on focus loss and on exit (the controller keeps an effect
+  otherwise). Sent with SDL_SendGamepadEffect in SDL's DS5EffectsState_t layout
+  (src/joystick/hidapi/SDL_hidapi_ps5.c), using the effect presets of SDL's
+  test/testcontroller.c.
+- Haptics: the title's vibration requests (XamInputSetState, left and right motors) go to
+  SDL_RumbleGamepad, which on a DualSense drives its haptic actuators (SDL's rumble emulation).
+- Untested on hardware: no controller was attached to this machine; the build is clean and
+  keyboard and mouse play is unchanged (mouse turn checked in the first level, ctest 4/4).
   XamInputSetState: motor speeds to `SDL_RumbleGamepad` on the main thread.
 - Argument handling as Xenia's `xam_input.cc`: flags without XINPUT_FLAG_GAMEPAD ask for another
   device type; user 0xFF or flag `1 << 30` is any user, taken as user 0.
