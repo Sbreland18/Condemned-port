@@ -8,9 +8,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 struct SDL_Window;
+union SDL_Event;
 
 class Presenter
 {
@@ -22,8 +24,10 @@ public:
     bool Init(uint32_t width, uint32_t height, bool gpu_validation);
 
     // Process window events; call regularly on the host main thread. Returns false once the
-    // user has closed the window.
-    bool PumpEvents();
+    // user has closed the window. Every event is also passed to on_event (input), if set.
+    bool PumpEvents(const std::function<void(const SDL_Event&)>& on_event = {});
+
+    SDL_Window* Window() const { return m_window; }
 
     // Present the frame for one swap: rame scaled into the window (black if null). Called on
     // the GPU command-processor thread.

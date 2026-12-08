@@ -71,8 +71,10 @@ namespace GuestMemory
     uint32_t HostToGuest(const void* host);
 
     // Big-endian guest stores/loads for runtime code (never cast raw guest memory, §6).
+    void Write8(uint32_t guest_addr, uint8_t value);
     void Write16(uint32_t guest_addr, uint16_t value);
     void Write32(uint32_t guest_addr, uint32_t value);
     void Write64(uint32_t guest_addr, uint64_t value);
+    uint16_t Read16(uint32_t guest_addr);
     uint32_t Read32(uint32_t guest_addr);
 }

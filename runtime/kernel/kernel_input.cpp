@@ -1,5 +1,11 @@
-// xam controller input. Phase 3 replaces this with SDL3 input (runtime/input/); until then
-// every pad reads as connected and idle, except for the debug input script.
+// xam controller input. Pads, keystrokes and vibration come from the installed input provider
+// (input_provider.h; the windowed runner's SDL3 input, runtime/input); without one (headless
+// runner) every pad reads as connected and idle. The debug input script is added to user 0.
+//
+// Argument handling as Xenia's xam_input.cc: a flags low byte without XINPUT_FLAG_GAMEPAD (1)
+// asks for another device type (not connected); user 0xFF or flag 1 << 30 means any user,
+// taken as user 0. XINPUT_CAPABILITIES (20 bytes): +0 type (u8), +1 sub type (u8), +2 flags
+// (u16), +4 XINPUT_GAMEPAD (12 bytes), +16 XINPUT_VIBRATION (two u16 motor speeds).
 //
 // Debug input script (--press, runner.cpp): timed button presses on user 0, so a debug run
 // can get past the front end before real input exists. It is a debugging aid only: it is
@@ -19,6 +25,7 @@
 
 #include "guest_memory.h"
 #include "imports.h"
+#include "input_provider.h"
 #include "kernel_objects.h"
 #include "log.h"
 
@@ -37,6 +44,20 @@ namespace
     constexpr uint32_t ERROR_SUCCESS = 0;
     constexpr uint32_t ERROR_BAD_ARGUMENTS = 0xA0;
     constexpr uint32_t ERROR_EMPTY = 0x10D2;
+    constexpr uint32_t ERROR_DEVICE_NOT_CONNECTED = 0x48F;
+    constexpr uint32_t XINPUT_FLAG_GAMEPAD = 1, XINPUT_FLAG_ANY_USER = 1u << 30;
+
+    std::atomic<Kernel::InputProvider*> g_provider{nullptr};
+
+    bool OtherDeviceType(uint32_t flags)
+    {
+        return (flags & 0xFF) != 0 && (flags & XINPUT_FLAG_GAMEPAD) == 0;
+    }
+
+    uint32_t PinUser(uint32_t user, uint32_t flags)
+    {
+        return (user & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER) != 0 ? 0 : user;
+    }
 
     // XInput button bits (XINPUT_GAMEPAD_*).
     struct ButtonName
@@ -145,76 +166,183 @@ namespace Kernel
     }
 }
 
+void Kernel::SetInputProvider(InputProvider* provider)
+{
+    g_provider = provider;
+}
+
+namespace
+{
+    // The pad of `user` (0-3) as the title sees it: the provider's, plus the script on user 0.
+    // False if no device is connected for the user.
+    bool ReadPad(uint32_t user, Kernel::PadState& pad)
+    {
+        pad = {};
+        Kernel::InputProvider* provider = g_provider.load();
+        if (provider != nullptr && !provider->GetPad(user, pad))
+            return false;
+        if (user == 0)
+            pad.buttons |= ScriptedButtons();
+        return true;
+    }
+
+    // Packet numbers per user: incremented when the state changes (Xenia sdl_input_driver).
+    std::mutex g_packet_mutex;
+    Kernel::PadState g_last_pad[4];
+    uint32_t g_packet_number[4] = {};
+}
+
 PPC_FUNC(__imp__XamInputGetState)
 {
     (void)base;
     IMPORT_ENTER(XamInputGetState);
-    const uint32_t user = ctx.r3.u32, state = ctx.r5.u32;
-    if (state == 0)
+    const uint32_t flags = ctx.r4.u32, state = ctx.r5.u32;
+    const uint32_t user = PinUser(ctx.r3.u32, flags);
+    if (OtherDeviceType(flags))
+    {
+        ctx.r3.u64 = ERROR_DEVICE_NOT_CONNECTED;
+        return;
+    }
+    if (user > 3)
     {
         ctx.r3.u64 = ERROR_BAD_ARGUMENTS;
         return;
     }
-    if (!g_logged_idle.exchange(true))
-        LOG_KERNEL(WARN, "XamInputGetState: no host input before Phase 3; pads 0-3 report connected and idle "
-                         "(plus --press scripts on user 0)");
-    uint16_t buttons = 0;
-    uint32_t packet = 0;
-    if (user == 0)
+    Kernel::PadState pad;
+    if (!ReadPad(user, pad))
     {
-        buttons = ScriptedButtons();
-        std::lock_guard lock(g_mutex);
-        if (buttons != g_last_buttons)
-            g_packet++, g_last_buttons = buttons;
-        packet = g_packet;
+        ctx.r3.u64 = ERROR_DEVICE_NOT_CONNECTED;
+        return;
     }
-    GuestMemory::Write32(state + 0, packet);
-    GuestMemory::Write16(state + 4, buttons);
-    GuestMemory::Write16(state + 6, 0); // triggers
-    GuestMemory::Write32(state + 8, 0); // thumb LX, LY
-    GuestMemory::Write32(state + 12, 0); // thumb RX, RY
+    uint32_t packet;
+    {
+        std::lock_guard lock(g_packet_mutex);
+        if (!(pad == g_last_pad[user]))
+            g_packet_number[user]++, g_last_pad[user] = pad;
+        packet = g_packet_number[user];
+    }
+    if (state != 0) // a null state is a connection query
+    {
+        GuestMemory::Write32(state + 0, packet);
+        GuestMemory::Write16(state + 4, pad.buttons);
+        GuestMemory::Write8(state + 6, pad.left_trigger);
+        GuestMemory::Write8(state + 7, pad.right_trigger);
+        GuestMemory::Write16(state + 8, uint16_t(pad.thumb_lx));
+        GuestMemory::Write16(state + 10, uint16_t(pad.thumb_ly));
+        GuestMemory::Write16(state + 12, uint16_t(pad.thumb_rx));
+        GuestMemory::Write16(state + 14, uint16_t(pad.thumb_ry));
+    }
     ctx.r3.u64 = ERROR_SUCCESS;
+}
+
+PPC_FUNC(__imp__XamInputGetCapabilities)
+{
+    (void)base;
+    IMPORT_ENTER(XamInputGetCapabilities);
+    const uint32_t flags = ctx.r4.u32, caps = ctx.r5.u32;
+    const uint32_t user = PinUser(ctx.r3.u32, flags);
+    if (caps == 0 || user > 3)
+    {
+        ctx.r3.u64 = ERROR_BAD_ARGUMENTS;
+        return;
+    }
+    Kernel::PadState pad;
+    if (OtherDeviceType(flags) || !ReadPad(user, pad))
+    {
+        ctx.r3.u64 = ERROR_DEVICE_NOT_CONNECTED;
+        return;
+    }
+    // A standard wired gamepad with every control (Xenia sdl_input_driver UpdateXCapabilities).
+    GuestMemory::Write8(caps + 0, 1);  // XINPUT_DEVTYPE_GAMEPAD
+    GuestMemory::Write8(caps + 1, 1);  // XINPUT_DEVSUBTYPE_GAMEPAD
+    GuestMemory::Write16(caps + 2, 0); // flags
+    GuestMemory::Write16(caps + 4, 0xF3FF);
+    GuestMemory::Write8(caps + 6, 0xFF);
+    GuestMemory::Write8(caps + 7, 0xFF);
+    for (uint32_t i = 0; i < 4; i++)
+        GuestMemory::Write16(caps + 8 + 2 * i, 0xFFFF);
+    GuestMemory::Write16(caps + 16, 0xFFFF);
+    GuestMemory::Write16(caps + 18, 0xFFFF);
+    ctx.r3.u64 = ERROR_SUCCESS;
+}
+
+// XamInputSetState(user_index, unknown, XINPUT_VIBRATION* vibration).
+PPC_FUNC(__imp__XamInputSetState)
+{
+    (void)base;
+    IMPORT_ENTER(XamInputSetState);
+    const uint32_t vibration = ctx.r5.u32;
+    const uint32_t user = PinUser(ctx.r3.u32, 0);
+    if (vibration == 0 || user > 3)
+    {
+        ctx.r3.u64 = ERROR_BAD_ARGUMENTS;
+        return;
+    }
+    Kernel::InputProvider* provider = g_provider.load();
+    if (provider != nullptr &&
+        !provider->SetVibration(user, GuestMemory::Read16(vibration + 0), GuestMemory::Read16(vibration + 2)))
+    {
+        ctx.r3.u64 = ERROR_DEVICE_NOT_CONNECTED;
+        return;
+    }
+    ctx.r3.u64 = ERROR_SUCCESS; // VERIFIED_NOOP without a provider: headless, nothing to vibrate.
 }
 
 PPC_FUNC(__imp__XamInputGetKeystrokeEx)
 {
     (void)base;
     IMPORT_ENTER(XamInputGetKeystrokeEx);
-    const uint32_t user_ptr = ctx.r3.u32, keystroke = ctx.r5.u32;
+    const uint32_t user_ptr = ctx.r3.u32, flags = ctx.r4.u32, keystroke = ctx.r5.u32;
     if (user_ptr == 0 || keystroke == 0)
     {
         ctx.r3.u64 = ERROR_BAD_ARGUMENTS;
         return;
     }
-    const uint32_t user = GuestMemory::Read32(user_ptr);
-    if (user != 0 && user != 0xFF)
+    if (OtherDeviceType(flags))
     {
-        ctx.r3.u64 = ERROR_EMPTY;
+        ctx.r3.u64 = ERROR_DEVICE_NOT_CONNECTED;
         return;
     }
-    ScriptedButtons(); // logs presses and releases
-    std::lock_guard lock(g_mutex);
-    const double now = Seconds();
-    for (Press& p : g_script)
-        for (const auto& b : kButtons)
-        {
-            if ((p.buttons & b.bit) == 0)
-                continue;
-            uint16_t flags = 0;
-            if (now >= p.start_s && (p.keys_down & b.bit) == 0)
-                flags = 1, p.keys_down |= b.bit;
-            else if (now >= p.end_s && (p.keys_up & b.bit) == 0)
-                flags = 2, p.keys_up |= b.bit;
-            if (flags == 0)
-                continue;
-            GuestMemory::Write16(keystroke + 0, b.virtual_key);
-            GuestMemory::Write16(keystroke + 2, 0);
-            GuestMemory::Write16(keystroke + 4, flags);
-            GuestMemory::Write16(keystroke + 6, 0); // user 0, HID code 0
-            GuestMemory::Write32(user_ptr, 0);
-            LOG_KERNEL(INFO, "INPUT SCRIPT: keystroke %s %s", b.name, flags == 1 ? "down" : "up");
-            ctx.r3.u64 = ERROR_SUCCESS;
-            return;
-        }
+    const uint32_t requested = GuestMemory::Read32(user_ptr);
+    const bool any = (requested & 0xFF) == 0xFF || (flags & XINPUT_FLAG_ANY_USER) != 0;
+    auto write = [&](uint16_t virtual_key, uint16_t key_flags, uint8_t user) {
+        GuestMemory::Write16(keystroke + 0, virtual_key);
+        GuestMemory::Write16(keystroke + 2, 0);
+        GuestMemory::Write16(keystroke + 4, key_flags);
+        GuestMemory::Write8(keystroke + 6, user);
+        GuestMemory::Write8(keystroke + 7, 0); // HID code
+        GuestMemory::Write32(user_ptr, user);
+        ctx.r3.u64 = ERROR_SUCCESS;
+    };
+    // Scripted presses (user 0) first.
+    if (any || requested == 0)
+    {
+        ScriptedButtons(); // logs presses and releases
+        std::lock_guard lock(g_mutex);
+        const double now = Seconds();
+        for (Press& p : g_script)
+            for (const auto& b : kButtons)
+            {
+                if ((p.buttons & b.bit) == 0)
+                    continue;
+                uint16_t key_flags = 0;
+                if (now >= p.start_s && (p.keys_down & b.bit) == 0)
+                    key_flags = 1, p.keys_down |= b.bit;
+                else if (now >= p.end_s && (p.keys_up & b.bit) == 0)
+                    key_flags = 2, p.keys_up |= b.bit;
+                if (key_flags == 0)
+                    continue;
+                LOG_KERNEL(INFO, "INPUT SCRIPT: keystroke %s %s", b.name, key_flags == 1 ? "down" : "up");
+                write(b.virtual_key, key_flags, 0);
+                return;
+            }
+    }
+    Kernel::Keystroke k;
+    if (Kernel::InputProvider* provider = g_provider.load();
+        provider != nullptr && provider->PopKeystroke(any ? 0xFF : requested, k))
+    {
+        write(k.virtual_key, k.flags, k.user);
+        return;
+    }
     ctx.r3.u64 = ERROR_EMPTY;
 }

@@ -12,6 +12,7 @@
 // Closing the window ends the process with exit code 0.
 
 #include "command_processor.h"
+#include "host_input.h"
 #include "kernel_objects.h"
 #include "kernel_video.h"
 #include "log.h"
@@ -112,6 +113,9 @@ int main(int argc, char** argv)
     Presenter presenter;
     if (!presenter.Init(1280, 720, gpu_validation))
         return 5;
+    HostInput input;
+    input.Init(presenter.Window()); // logged on failure: keyboard and mouse still work
+    Kernel::SetInputProvider(&input);
     CommandProcessor command_processor(&presenter.GetDevice());
     command_processor.SetDrawTrace(trace_draw_frames, trace_draw_first);
     command_processor.SetShaderDumpDir(shader_dump_dir);
@@ -132,7 +136,9 @@ int main(int argc, char** argv)
     const auto start = std::chrono::steady_clock::now();
     for (;;)
     {
-        if (!presenter.PumpEvents())
+        const bool open = presenter.PumpEvents([&](const SDL_Event& e) { input.HandleEvent(e); });
+        input.Update();
+        if (!open)
         {
             LOG_KERNEL(INFO, "Window closed; exiting");
             ExitProcess(0); // guest threads are still running; end them with the process

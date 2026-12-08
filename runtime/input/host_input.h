@@ -1,0 +1,64 @@
+#pragma once
+// Host input for the windowed runner (CLAUDE.md §5.2): SDL3 gamepads as users 0-3, and the
+// keyboard and mouse merged into user 0 as a virtual gamepad, so a controller and mouse and
+// keyboard work at the same time. The xam input imports read it through
+// Kernel::InputProvider (kernel_input.cpp).
+//
+// Threads: Init, HandleEvent and Update run on the host main thread (SDL's event thread);
+// GetPad, PopKeystroke and SetVibration are called on guest threads and only touch the
+// snapshot that Update publishes.
+
+#include "input_provider.h"
+
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+
+struct SDL_Window;
+struct SDL_Gamepad;
+union SDL_Event;
+
+class HostInput final : public Kernel::InputProvider
+{
+public:
+    ~HostInput() override;
+
+    bool Init(SDL_Window* window);
+    void HandleEvent(const SDL_Event& event);
+    // Read the devices, publish the users' pads and queue keystrokes. Call after each event pump.
+    void Update();
+
+    bool GetPad(uint32_t user, Kernel::PadState& out) override;
+    bool PopKeystroke(uint32_t user, Kernel::Keystroke& out) override;
+    bool SetVibration(uint32_t user, uint16_t left, uint16_t right) override;
+
+private:
+    static constexpr uint32_t kUsers = 4;
+
+    struct Held // per user and virtual key: when it went down, when it last repeated
+    {
+        uint64_t down_ns = 0, repeat_ns = 0;
+    };
+
+    Kernel::PadState ReadGamepad(SDL_Gamepad* pad) const;
+    Kernel::PadState ReadKeyboardMouse(uint64_t now_ns);
+    void SetMouseCaptured(bool captured);
+    void QueueKeystrokes(uint32_t user, const Kernel::PadState& pad, uint64_t now_ns);
+
+    SDL_Window* m_window = nullptr;
+    std::array<SDL_Gamepad*, kUsers> m_pads{};        // main thread
+    bool m_focused = true, m_captured = false;
+    float m_mouse_dx = 0, m_mouse_dy = 0;             // relative motion since the last Update
+    float m_mouse_vx = 0, m_mouse_vy = 0;             // smoothed velocity, counts per second
+    uint64_t m_last_update_ns = 0;
+    std::array<std::array<Held, 24>, kUsers> m_held{}; // keystroke state per user and key slot
+
+    std::mutex m_mutex; // guards everything below
+    std::array<Kernel::PadState, kUsers> m_state{};
+    std::array<bool, kUsers> m_connected{};
+    std::deque<Kernel::Keystroke> m_keystrokes;
+    std::array<uint32_t, kUsers> m_vibration{};       // left << 16 | right, requested by the guest
+    std::array<uint32_t, kUsers> m_applied_vibration{};
+    std::array<uint64_t, kUsers> m_vibration_ns{};
+};

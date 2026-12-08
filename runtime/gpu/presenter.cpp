@@ -48,11 +48,13 @@ bool Presenter::Init(uint32_t width, uint32_t height, bool gpu_validation)
     return true;
 }
 
-bool Presenter::PumpEvents()
+bool Presenter::PumpEvents(const std::function<void(const SDL_Event&)>& on_event)
 {
     SDL_Event e;
     while (SDL_PollEvent(&e))
     {
+        if (on_event)
+            on_event(e);
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
             return false;
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)

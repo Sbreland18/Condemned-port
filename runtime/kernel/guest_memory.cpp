@@ -290,6 +290,16 @@ namespace GuestMemory
         p[3] = uint8_t(value);
     }
 
+    void Write8(uint32_t guest_addr, uint8_t value)
+    {
+        g_base[guest_addr] = value;
+    }
+
+    uint16_t Read16(uint32_t guest_addr)
+    {
+        return uint16_t(uint16_t(g_base[guest_addr]) << 8 | g_base[guest_addr + 1]);
+    }
+
     void Write16(uint32_t guest_addr, uint16_t value)
     {
         g_base[guest_addr] = uint8_t(value >> 8);
