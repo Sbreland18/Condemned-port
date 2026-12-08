@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 namespace Port
 {
@@ -18,8 +19,11 @@ namespace Port
         Config g_config;
         std::atomic<bool> g_focused{true}, g_ignore_focus{false};
         std::string g_xui_schema_names, g_xui_schema_out; // set before the title starts
+        std::string g_config_path;                         // set by LoadConfig
+        std::atomic<int> g_borderless_request{-1};         // -1 none, else 0 / 1
 
-        constexpr char kDefaultFile[] = R"(# Condemned PC port graphics and frame-rate options. Edit and restart the game.
+        constexpr char kDefaultFile[] = R"(# Condemned PC port graphics and frame-rate options. Edit and restart the game, or change them
+# in the game: Options > PC Settings (saved here).
 
 # on: the game presents each frame as soon as it is drawn, instead of the Xbox 360's 30 fps
 # (two vertical blanks per frame) and 45 fps cap. off: the original pacing.
@@ -121,8 +125,10 @@ BackgroundFrameRate = 30
             return out >= 0.5f && out <= 8.0f;
         }
 
-        void Apply(std::istream& in, const char* source, Config& c)
+        // Returns the number of settings that were read without a problem.
+        int Apply(std::istream& in, const char* source, Config& c)
         {
+            int good = 0;
             std::string line;
             for (int number = 1; std::getline(in, line); number++)
             {
@@ -176,7 +182,10 @@ BackgroundFrameRate = 30
                 }
                 if (!ok)
                     LOG_PATCH(WARN, "%s:%d: invalid value \"%s\" for %s", source, number, value.c_str(), name.c_str());
+                else
+                    good++;
             }
+            return good;
         }
     }
 
@@ -212,6 +221,61 @@ BackgroundFrameRate = 30
         return g_xui_schema_out;
     }
 
+    bool SetConfigValue(const char* name, const std::string& value)
+    {
+        const std::string line = std::string(name) + " = " + value;
+        std::istringstream in(line);
+        Config c = g_config;
+        if (Apply(in, "PC Settings", c) != 1)
+            return false;
+        g_config = c;
+
+        // Rewrite the file: the setting's line replaced, everything else kept.
+        if (g_config_path.empty())
+            return true;
+        std::vector<std::string> lines;
+        {
+            std::ifstream file(g_config_path);
+            for (std::string l; std::getline(file, l);)
+                lines.push_back(l);
+        }
+        bool found = false;
+        for (std::string& l : lines)
+        {
+            const std::string t = Trim(l);
+            const size_t eq = t.find('=');
+            if (!t.empty() && t[0] != '#' && eq != std::string::npos && Is(Trim(t.substr(0, eq)), name))
+            {
+                l = line;
+                found = true;
+            }
+        }
+        if (!found)
+            lines.push_back(line);
+        std::ofstream out(g_config_path, std::ios::trunc);
+        for (const std::string& l : lines)
+            out << l << '\n';
+        if (!out)
+            LOG_PATCH(WARN, "Graphics settings: %s could not be written", g_config_path.c_str());
+        else
+            LOG_PATCH(INFO, "Graphics settings: %s saved to %s", line.c_str(), g_config_path.c_str());
+        return true;
+    }
+
+    void RequestBorderless(bool on)
+    {
+        g_borderless_request = on ? 1 : 0;
+    }
+
+    bool TakeBorderlessRequest(bool& on)
+    {
+        const int r = g_borderless_request.exchange(-1);
+        if (r < 0)
+            return false;
+        on = r != 0;
+        return true;
+    }
+
     const Config& Config::Get()
     {
         return g_config;
@@ -219,6 +283,7 @@ BackgroundFrameRate = 30
 
     void LoadConfig(const std::string& path)
     {
+        g_config_path = path;
         Config c;
         std::istringstream defaults(kDefaultFile);
         Apply(defaults, "default graphics settings", c);

@@ -311,3 +311,72 @@ The check before any edit is that the tool rebuilds the game's data byte for byt
 Every scene (element trees, property blocks, nested properties, animation timelines and
 keyframes, string tables) and the package itself (directory and per-file trailers) come back
 identical. A second run of the dump option gave a dump identical to the first.
+
+### Step 2: the edited package, built from the player's own game files
+
+`tools/xui_mod.py build ARCHIVE OUT` reads `assets.xzp` from `Layer0.Arch00`, edits it and
+writes it to `OUT\global\ui\XUI\assets.xzp`. The build runs it (target `CondemnedMenuPackage`,
+when Python 3 and `source/extracted/Layer0.Arch00` are present) into `build/runtime/mods`, the
+mods folder next to the executable, which `patches/mods_archive.cpp` already serves in place of
+the archive's copy (`Archive file global\ui\XUI\assets.xzp: replaced by the mod file`). Both
+folders are git-ignored, as are `*.xzp` and `*.xur`.
+
+The edits:
+
+- `frontEnd_Options.xur` (Options, used by both the main menu and the pause menu): a
+  "PC Settings" button cloned from "Audio Options", in the row below it, opening
+  `frontEnd_PC.xur`; "Select Storage" moves down one row (35 units, as the rows are spaced) and
+  the up/down links are rejoined.
+- `frontEnd_PC.xur`, new, made from the Options scene so it has its notepad, title label,
+  row styles and Select / Back buttons: checkbox rows cloned from "Hints", choice rows from the
+  Difficulty label and chooser (label on one line, chooser under it: the notepad is too narrow
+  for both), and a note that two settings apply after a restart. No class override on the scene
+  or the rows: the game's OptionsScene would write its profile options on every press.
+
+`show ARCHIVE [SCENE]` prints a scene's element tree with its property values; that is how the
+layout above was read.
+
+### Step 3: the rows (`patches/xui_pc_settings.cpp`)
+
+| Row | graphics.ini | Applies |
+|---|---|---|
+| Vertical sync | `VSync` | at once |
+| Frame rate limit: Original 30, Unlimited, 30, 60, 75, 120, 144, 165, 240 | `UnlockFrameRate`, `FrameRateLimit` | at once |
+| Borderless fullscreen | `Borderless` | at once (the same switch as Alt+Enter / F11) |
+| Pause in background | `PauseOnFocusLoss` | at once |
+| Background frame rate: Unlimited, 15, 30, 60 | `BackgroundFrameRate` | at once |
+| HDR output | `HDR` | next start |
+| Aspect ratio: Display, 16:9, 21:9, 32:9 | `AspectRatio` | next start |
+
+A value typed into `graphics.ini` that is not one of the presets (for example
+`FrameRateLimit = 100`) appears as its own choice. A change goes through
+`Port::SetConfigValue`, which checks it as a line of the file would be checked, applies it and
+rewrites that one line of `graphics.ini` (comments kept; a missing line is appended).
+
+How the rows work, all from the title's own option code (addresses in the patch's comment):
+the patch finds the rows by Id when XuiSceneCreate returns, inserts the list items and sets
+each row; it answers the lists' item-count and item-text messages, as the game's list classes
+do; it reads a row back when the row reports a change (notification: checkbox pressed, list
+selection changed; the notification names the row, so the page's own buttons change nothing).
+A plain XuiList moves its selection only for left / right coming from its items, and with the
+focus on the list itself the navigation went up to the page and took the focus off the row,
+so left / right on these lists is handled in the patch: the item is scrolled into view first
+(selecting one that is scrolled out also left the focus nowhere), as the game's options do.
+
+Verification (Condemned.exe at 3440x1440 desktop, scripted keys; `graphics.ini` restored after
+each run):
+
+- Main menu > Options shows "PC Settings" under "Audio Options"; it opens the page
+  (`XUI scene frontEnd_PC.xur centred`, `PC Settings page open: 7 of 7 rows`).
+- VSync pressed: `PC Settings: PC_VSync -> off`, `VSync = off saved to ...graphics.ini`.
+- Frame rate limit right, right, left, right: `-> 30`, `-> 60`, `-> 30`, `-> 60`; the capture
+  shows "60" between both arrows, the row still focused.
+- Borderless on and off: `Borderless fullscreen on`, `D3D12 back buffers resized to
+  3440x1440`, then off and back to the window.
+- Back (B) returns to Options; opening the page again shows VSync off and 60.
+- Only the changed lines of `graphics.ini` differ afterwards (`fc`).
+- Pause menu (in a level, Esc, then A on Options): the same Options page with the button, the
+  page opens (`PC Settings page open: 7 of 7 rows`), frame rate limit right: `-> 30`; the
+  capture shows the page over the paused level.
+- Keyboard note: in these menus A is Space and B is C (input.ini defaults; Escape and Return
+  are Start, which closes the pause menu).

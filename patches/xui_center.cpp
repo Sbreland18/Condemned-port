@@ -16,9 +16,12 @@
 // index, offset, name): Width +12, Height +16, Position +44 (x, y, z floats). The element is
 // found from the handle with sub_82C8CE08(handle, class key at 0x832156B0), as
 // XuiElementSetBounds does.
+//
+// The same hook tells patches/xui_pc_settings.cpp about every new scene (its PC Settings page).
 
 #include "log.h"
 #include "port_config.h"
+#include "xui_pc_settings.h"
 
 #include <ppc_recomp_shared.h>
 
@@ -69,6 +72,12 @@ PPC_FUNC(sub_82C92B40)
     const uint32_t file = ctx.r4.u32, out = ctx.r6.u32;
     const uint64_t sp = ctx.r1.u64;
     __imp__sub_82C92B40(ctx, base);
+    if (int32_t(ctx.r3.u32) >= 0 && out != 0 && PPC_LOAD_U32(out) != 0)
+    {
+        const uint64_t result = ctx.r3.u64;
+        XuiPcSettingsSceneCreated(FileName(file, base), PPC_LOAD_U32(out), ctx, base);
+        ctx.r3.u64 = result;
+    }
     const unsigned width = Port::Config::Get().render_width;
     if (int32_t(ctx.r3.u32) < 0 || out == 0 || width <= unsigned(kAuthoredWidth))
         return;

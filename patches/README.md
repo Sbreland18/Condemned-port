@@ -17,5 +17,9 @@ overrides a recompiled function with a strong `PPC_FUNC(sub_X)` that calls `__im
   behind `AspectRatio` in `graphics.ini`, see `docs/phase4-modern.md`, Milestone 2.
 - `xui_center.cpp`: centres the XUI menu scenes (authored 1280 wide) in a wider frame, through
   XuiSceneCreate (sub_82C92B40), see `docs/phase4-modern.md`, Milestone 2, menus and title cards.
+- `xui_pc_settings.cpp`: the PC Settings page in Options (main and pause menus): fills its rows
+  from `graphics.ini`, applies and saves what the player picks, through XuiSendMessage
+  (sub_82C86090); the page itself is built into the mods folder by `tools/xui_mod.py`, see
+  `docs/phase4-modern.md`, Native PC Settings menu.
 - `xui_schema_dump.cpp`: development option `--dump-xui-schema NAMES@OUT`; writes the XUI class
   property tables that `tools/xui_mod.py` needs, see `docs/phase4-modern.md`, Native PC Settings menu.

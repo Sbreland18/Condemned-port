@@ -476,6 +476,236 @@ class Scene:
 
 
 # ---------------------------------------------------------------------------------------------
+# Editing (the PC Settings page)
+
+MASK_LENGTHS = (0, 1, 2, 4)
+
+
+class Editor:
+    """Changes to one parsed Scene: properties by name, strings and vectors added as needed."""
+
+    def __init__(self, scene):
+        self.scene = scene
+        self.schema = scene.schema
+
+    def string(self, text):
+        """1-based index of `text` in the string table, appended if new."""
+        if text in self.scene.strings:
+            return self.scene.strings.index(text) + 1
+        self.scene.strings.append(text)
+        return len(self.scene.strings)
+
+    def vector(self, xyz):
+        """Index of a new VECT entry (3 floats)."""
+        for i, (tag, blob) in enumerate(self.scene.sections):
+            if tag == 'VECT':
+                self.scene.sections[i][1] = blob + struct.pack('>3f', *xyz)
+                return len(blob) // 12
+        raise ValueError('scene has no VECT section')
+
+    def _locate(self, el, name):
+        chain = list(reversed(class_chain(self.schema, el['class'])))
+        for level, cls in enumerate(chain):
+            for i, d in enumerate(cls['defs']):
+                if d['name'] == name:
+                    return level, i, d
+        raise KeyError('%s has no property %s' % (el['class'], name))
+
+    def get(self, el, name):
+        level, i, d = self._locate(el, name)
+        for e in el['blocks'][level]['values']:
+            if e['def'] == name:
+                return e['values'][0]
+        return None
+
+    def set(self, el, name, value):
+        """Sets a plain property; strings, floats, vectors and colours are encoded here."""
+        level, i, d = self._locate(el, name)
+        t = d['type']
+        if d['flags'] & 1 or t in (T_OBJECT, T_CUSTOM):
+            raise ValueError('%s.%s: indexed or nested properties are not edited' % (el['class'], name))
+        if t == T_STRING:
+            value = self.string(value)
+        elif t == T_FLOAT:
+            value = struct.unpack('>I', struct.pack('>f', value))[0]
+        elif t == T_VECTOR:
+            value = self.vector(value)
+        elif t == T_BOOL:
+            value = 1 if value else 0
+        block = el['blocks'][level]
+        for e in block['values']:
+            if e['def'] == name:
+                e['values'] = [value]
+                return
+        # A new property: set its mask bit, widen the mask if needed, keep definition order.
+        block['mask'] |= 1 << i
+        need = next(n for n in MASK_LENGTHS if block['mask'] < 1 << (8 * n))
+        if (block['head'] & 7) < need:
+            block['head'] = (block['head'] & ~7) | need
+        order = [x['name'] for x in self._locate_defs(el, level)]
+        block['values'].append({'def': name, 'values': [value]})
+        block['values'].sort(key=lambda e: order.index(e['def']))
+        self._recount(el)
+
+    def remove(self, el, name):
+        level, i, d = self._locate(el, name)
+        block = el['blocks'][level]
+        block['values'] = [e for e in block['values'] if e['def'] != name]
+        block['mask'] &= ~(1 << i)
+        self._recount(el)
+
+    def _locate_defs(self, el, level):
+        return list(reversed(class_chain(self.schema, el['class'])))[level]['defs']
+
+    @staticmethod
+    def _recount(el):
+        el['value_count'] = sum(len(b['values']) for b in el['blocks'])
+
+    def find(self, el, element_id):
+        if self.scene.element_id(el) == element_id:
+            return el
+        for c in el.get('children', []):
+            hit = self.find(c, element_id)
+            if hit is not None:
+                return hit
+        return None
+
+    def clone(self, el, element_id):
+        """A deep copy of an element (no timeline) with a new Id."""
+        import copy
+        if el.get('timeline') or el.get('children'):
+            raise ValueError('only leaf elements without timelines are cloned')
+        c = copy.deepcopy(el)
+        self.set(c, 'Id', element_id)
+        return c
+
+
+def float_of(bits):
+    return struct.unpack('>f', struct.pack('>I', bits))[0]
+
+
+PC_SCENE = 'frontEnd_PC.xur'
+# The rows of the PC Settings page, top to bottom. The Ids are what patches/xui_pc_settings.cpp
+# looks up; it fills the choice lists and reads every row back.
+PC_ROWS = [
+    ('PC_VSync', 'check', 'Vertical sync'),
+    ('PC_FrameLimit', 'list', 'Frame rate limit'),
+    ('PC_Borderless', 'check', 'Borderless fullscreen'),
+    ('PC_PauseUnfocused', 'check', 'Pause in background'),
+    ('PC_BackgroundFps', 'list', 'Background frame rate'),
+    ('PC_HDR', 'check', 'HDR output *'),
+    ('PC_Aspect', 'list', 'Aspect ratio *'),
+]
+PC_NOTE = '* Applies after restarting the game'
+
+
+def edit_options(scene):
+    """frontEnd_Options.xur (Options on the main and the pause menu): a "PC Settings" button
+    below Audio Options; Select Storage moves down one row."""
+    ed = Editor(scene)
+    root = scene.root
+    sc = ed.find(root, 'XuiScene1')
+    audio, storage = ed.find(sc, 'AudioOptions'), ed.find(sc, 'SelectStorage')
+    if ed.find(sc, 'PCSettings') is not None:
+        raise ValueError('frontEnd_Options.xur already has the PC Settings button')
+    # Rows are 35 units apart (Control 384, Video 418, Audio 454, Select Storage 489); the
+    # buttons turn about one point (Position + Pivot, y 475.5), so the pivots follow the rows.
+    vect = scene.section('VECT')
+    ax, ay, az = struct.unpack('>3f', vect[ed.get(audio, 'Position') * 12:][:12])
+    px, py, pz = struct.unpack('>3f', vect[ed.get(audio, 'Pivot') * 12:][:12])
+    sx, sy, sz = struct.unpack('>3f', vect[ed.get(storage, 'Position') * 12:][:12])
+    spx, spy, spz = struct.unpack('>3f', vect[ed.get(storage, 'Pivot') * 12:][:12])
+    button = ed.clone(audio, 'PCSettings')
+    ed.set(button, 'Text', 'PC Settings')
+    ed.set(button, 'PressPath', PC_SCENE)
+    ed.set(button, 'NavUp', 'AudioOptions')
+    ed.set(button, 'NavDown', 'SelectStorage')
+    ed.set(button, 'Position', (ax, sy, az))
+    ed.set(button, 'Pivot', (px, py - (sy - ay), pz))
+    ed.set(audio, 'NavDown', 'PCSettings')
+    ed.set(storage, 'NavUp', 'PCSettings')
+    ed.set(storage, 'Position', (sx, sy + 35, sz))
+    ed.set(storage, 'Pivot', (spx, spy - 35, spz))
+    sc['children'].insert(sc['children'].index(storage), button)
+    return scene
+
+
+def make_pc_scene(options_blob, schema):
+    """frontEnd_PC.xur, built from the Options scene so that it has its look: the same backdrop,
+    title, row label and control styles, and back / select buttons."""
+    scene = Scene(options_blob, schema)
+    ed = Editor(scene)
+    sc = ed.find(scene.root, 'XuiScene1')
+    by_id = {scene.element_id(c): c for c in sc['children']}
+    label_proto, list_proto, check_proto = by_id['XuiText27'], by_id['DifficultyList'], by_id['HelpText']
+    keep = [by_id['MenuLabel'], by_id['XuiBackButton1'], by_id['XuiButton1']]
+    ed.set(by_id['MenuLabel'], 'Text', 'PC Settings')
+    # No ClassOverride: OptionsScene would write the profile's game options on every press.
+    ed.remove(sc, 'ClassOverride')
+    ed.set(sc, 'DefaultFocus', PC_ROWS[0][0])
+    vect = scene.section('VECT')
+
+    def vec(el, name):
+        return struct.unpack('>3f', vect[ed.get(el, name) * 12:][:12])
+
+    lx, _, lz = vec(label_proto, 'Position')
+    cx, _, cz = vec(check_proto, 'Position')
+    ix, _, iz = vec(list_proto, 'Position')
+    # One line per checkbox; a choice list takes two: its label, then the chooser where the
+    # Options page has Difficulty's (the notepad is too narrow for both on one line).
+    # Lines are 34 units apart, as on the Options page.
+    y, step = 165.0, 34.0
+    rows = []
+    ids = [r[0] for r in PC_ROWS]
+    for n, (rid, kind, text) in enumerate(PC_ROWS):
+        up, down = ids[n - 1], ids[(n + 1) % len(ids)]
+        if kind == 'check':
+            c = ed.clone(check_proto, rid)
+            ed.set(c, 'Text', text)
+            ed.set(c, 'Position', (cx, y, cz))
+        else:
+            label = ed.clone(label_proto, rid + 'Label')
+            ed.set(label, 'Text', text)
+            ed.set(label, 'Position', (lx, y + 9.5, lz))
+            ed.set(label, 'Width', 330.0)
+            rows.append(label)
+            y += step
+            c = ed.clone(list_proto, rid)
+            ed.remove(c, 'ClassOverride')  # filled by patches/xui_pc_settings.cpp
+            ed.set(c, 'Position', (ix, y, iz))
+        ed.set(c, 'NavUp', up)
+        ed.set(c, 'NavDown', down)
+        rows.append(c)
+        y += step
+    note = ed.clone(label_proto, 'PC_Note')
+    ed.set(note, 'Text', PC_NOTE)
+    ed.set(note, 'Position', (lx, y + 6.0, lz))
+    ed.set(note, 'Width', 460.0)
+    ed.set(note, 'PointSize', 16.0)
+    rows.append(note)
+    sc['children'] = rows + keep
+    return scene
+
+
+def build_package(archive):
+    """The edited assets.xzp: Options gains the PC Settings button, and frontEnd_PC.xur is added."""
+    schema = load_schema()
+    header, files = xzp_read(read_archive_file(archive, PACKAGE))
+    names = [n.lower() for n, _, _ in files]
+    if PC_SCENE.lower() in names:
+        raise SystemExit('%s is already in the package' % PC_SCENE)
+    i = names.index('frontend_options.xur')
+    name, blob, trailer = files[i]
+    pc = make_pc_scene(blob, schema).serialize()
+    files[i] = (name, edit_options(Scene(blob, schema)).serialize(), trailer)
+    files.insert(i + 1, (PC_SCENE, pc, trailer))
+    # Both edited scenes must read back.
+    Scene(files[i][1], schema)
+    Scene(pc, schema)
+    return xzp_write(header, files)
+
+
+# ---------------------------------------------------------------------------------------------
 # Commands
 
 
@@ -511,6 +741,73 @@ def cmd_names(args):
             names.update(s for s in scene_strings(blob) if s.isidentifier())
     for n in sorted(names):
         print(n)
+
+
+def describe_value(scene, t, v):
+    if t == T_STRING:
+        return repr(scene.string(v))
+    if t == T_FLOAT:
+        return '%g' % struct.unpack('>f', struct.pack('>I', v))[0]
+    if t in (T_VECTOR, T_QUAT):
+        sec, n = ('VECT', 12) if t == T_VECTOR else ('QUAT', 16)
+        raw = (scene.section(sec) or b'')[v * n:v * n + n]
+        return '(' + ', '.join('%g' % f for f in struct.unpack('>%df' % (n // 4), raw)) + ')' if len(raw) == n else '#%d' % v
+    if t == T_COLOR:
+        return '#%08X' % v
+    if t == T_BOOL:
+        return str(bool(v))
+    return str(v)
+
+
+def describe_block(scene, block, defs, indent):
+    by_name = {d['name']: d for d in defs}
+    lines = []
+    for e in block['values']:
+        d = by_name[e['def']]
+        for v in e['values']:
+            if d['type'] == T_OBJECT:
+                lines.append('%s%s:' % (' ' * indent, e['def']))
+                lines += describe_block(scene, v['block'], d.get('nested', []), indent + 2)
+            else:
+                lines.append('%s%s = %s' % (' ' * indent, e['def'], describe_value(scene, d['type'], v)))
+    return lines
+
+
+def cmd_show(args):
+    schema = load_schema()
+    _, files = xzp_read(read_archive_file(args.archive, PACKAGE))
+    if not args.scene:
+        for n, b, _ in files:
+            print('%8d  %s' % (len(b), n))
+        return 0
+    blob = next((b for n, b, _ in files if n.lower() == args.scene.lower()), None)
+    if blob is None:
+        raise SystemExit('%s is not in the package' % args.scene)
+    scene = Scene(blob, schema)
+
+    def walk(el, depth):
+        pad = '  ' * depth
+        print('%s%s' % (pad, el['class']))
+        for b, c in zip(el.get('blocks', []), reversed(class_chain(schema, el['class']))):
+            for line in describe_block(scene, b, c['defs'], len(pad) + 4):
+                print(line)
+        tl = el.get('timeline')
+        if tl:
+            print('%s    [timeline: %d named frames %s, %d element timelines]' % (
+                pad, len(tl['frames']), [(scene.string(f[0]), f[1], f[2], scene.string(f[3]) if f[3] else None)
+                                         for f in tl['frames']], len(tl['timelines'] or [])))
+        for c in el.get('children', []):
+            walk(c, depth + 1)
+    walk(scene.root, 0)
+
+
+def cmd_build(args):
+    out = os.path.join(args.out, *PACKAGE.split('\\'))
+    data = build_package(args.archive)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, 'wb') as f:
+        f.write(data)
+    print('%s: %d bytes (PC Settings page added)' % (out, len(data)))
 
 
 def cmd_roundtrip(args):
@@ -549,6 +846,14 @@ def main():
                        'for --dump-xui-schema')
     s.add_argument('archive', help='Layer0.Arch00')
     s.set_defaults(fn=cmd_names)
+    s = sub.add_parser('build', help='write the edited assets.xzp under OUT (the mods folder)')
+    s.add_argument('archive', help='Layer0.Arch00')
+    s.add_argument('out', help='mods folder; the package goes to OUT\\global\\ui\\XUI\\assets.xzp')
+    s.set_defaults(fn=cmd_build)
+    s = sub.add_parser('show', help='list the package, or print the element tree of one scene')
+    s.add_argument('archive', help='Layer0.Arch00')
+    s.add_argument('scene', nargs='?')
+    s.set_defaults(fn=cmd_show)
     s = sub.add_parser('roundtrip', help='parse and rewrite every scene in the archive; must be byte-identical')
     s.add_argument('archive', help='Layer0.Arch00')
     s.add_argument('-v', '--verbose', action='store_true')

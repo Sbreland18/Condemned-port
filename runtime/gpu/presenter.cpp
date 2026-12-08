@@ -71,6 +71,9 @@ void Presenter::SetBorderless(bool on)
 
 bool Presenter::PumpEvents(const std::function<void(const SDL_Event&)>& on_event)
 {
+    // Borderless switched on the in-game PC Settings page (port_config.h).
+    if (bool on = false; Port::TakeBorderlessRequest(on) && ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_FULLSCREEN) != 0) != on)
+        SetBorderless(on);
     SDL_Event e;
     while (SDL_PollEvent(&e))
     {

@@ -46,6 +46,20 @@ namespace Port
     // are logged and the line skipped. Call once, before the title starts.
     void LoadConfig(const std::string& path);
 
+    // A change from the in-game PC Settings page (patches/xui_pc_settings.cpp): `value` is
+    // checked as a graphics.ini line would be, applied, and written into the file LoadConfig
+    // read (that setting's line is replaced, comments kept; appended if missing). Settings the
+    // running game reads each frame (frame rate, VSync, background behaviour) take effect at
+    // once; AspectRatio and HDR at the next start. Game thread; the presenter reads `vsync`
+    // from its own thread (a single bool, read once per present). False if `value` is invalid.
+    bool SetConfigValue(const char* name, const std::string& value);
+
+    // Borderless fullscreen switched from the PC Settings page: the presenter's event loop
+    // (main thread) takes the request and switches, as Alt+Enter / F11 do.
+    void RequestBorderless(bool on);
+    // True and `on` set when a request is pending (cleared by the call).
+    bool TakeBorderlessRequest(bool& on);
+
     // Back-buffer width for `aspect` (or, when it is 0, for display_width : display_height),
     // rounded to a multiple of 32 pixels: from 1280 (16:9) to 2560 (32:9). Call after
     // LoadConfig and before the title starts; the headless runner keeps 1280.

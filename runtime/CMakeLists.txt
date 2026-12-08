@@ -125,6 +125,7 @@ if(CONDEMNED_RHI_D3D12)
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/frame_rate.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/focus_pause.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_center.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_pc_settings.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_schema_dump.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/widescreen.cpp")
     target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel winmm)
@@ -145,6 +146,29 @@ if(CONDEMNED_RHI_D3D12)
     target_include_directories(PresentShaderTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     add_dependencies(PresentShaderTest Condemned)
     add_test(NAME present_shaders COMMAND PresentShaderTest WORKING_DIRECTORY "$<TARGET_FILE_DIR:Condemned>")
+
+    # The PC Settings page in the game's Options (patches/xui_pc_settings.cpp) is a menu scene
+    # added to the player's own copy of the menu package: tools/xui_mod.py reads it from
+    # source/extracted/Layer0.Arch00 and writes the edited package to the mods folder next to
+    # the executable (build output, never committed). Without the game data or Python the
+    # game runs with its original Options page.
+    find_package(Python3 COMPONENTS Interpreter)
+    set(CONDEMNED_LAYER0 "${PROJECT_SOURCE_DIR}/source/extracted/Layer0.Arch00")
+    if(Python3_Interpreter_FOUND AND EXISTS "${CONDEMNED_LAYER0}")
+        set(CONDEMNED_MENU_PACKAGE "${CMAKE_CURRENT_BINARY_DIR}/mods/global/ui/XUI/assets.xzp")
+        add_custom_command(OUTPUT "${CONDEMNED_MENU_PACKAGE}"
+            COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/tools/xui_mod.py" build
+                    "${CONDEMNED_LAYER0}" "${CMAKE_CURRENT_BINARY_DIR}/mods"
+            DEPENDS "${PROJECT_SOURCE_DIR}/tools/xui_mod.py" "${PROJECT_SOURCE_DIR}/tools/xui_schema.json" "${CONDEMNED_LAYER0}"
+            COMMENT "Adding the PC Settings page to the menu package (mods folder)"
+            VERBATIM)
+        add_custom_target(CondemnedMenuPackage ALL DEPENDS "${CONDEMNED_MENU_PACKAGE}")
+        # The scene reader / writer rebuilds every menu scene and the package byte for byte.
+        add_test(NAME xui_roundtrip
+            COMMAND Python3::Interpreter -I "${PROJECT_SOURCE_DIR}/tools/xui_mod.py" roundtrip "${CONDEMNED_LAYER0}")
+    else()
+        message(STATUS "PC Settings page: no Python 3 or no source/extracted/Layer0.Arch00; the menu package is not built")
+    endif()
 endif()
 
 # Boot tests (Phase 1 definition of done). They run the real title, so they need the local
