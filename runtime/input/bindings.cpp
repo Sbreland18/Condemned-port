@@ -48,14 +48,16 @@ MoveLeft = A
 MoveRight = D
 Walk = Left Ctrl
 
-# Right stick from keys (the mouse also drives it)
+# Right stick from keys
 LookUp =
 LookDown =
 LookLeft =
 LookRight =
 
-# Mouse: the right stick follows the mouse's speed; full deflection at 1500 / sensitivity
-# counts per second.
+# Mouse aim. direct: each mouse count turns the camera by 0.066 degrees times
+# MouseSensitivity (no dead zone, no acceleration). stick: the mouse drives the right stick
+# by its speed, full deflection at 1500 / MouseSensitivity counts per second.
+MouseAim = direct
 MouseSensitivity = 1.0
 InvertY = false
 )";
@@ -93,6 +95,16 @@ InvertY = false
                     b.mouse_sensitivity = s;
                 else
                     LOG_INPUT(WARN, "%s:%d: MouseSensitivity must be above 0", source, number);
+                continue;
+            }
+            if (_stricmp(name.c_str(), "MouseAim") == 0)
+            {
+                if (_stricmp(value.c_str(), "direct") == 0)
+                    b.mouse_aim_direct = true;
+                else if (_stricmp(value.c_str(), "stick") == 0)
+                    b.mouse_aim_direct = false;
+                else
+                    LOG_INPUT(WARN, "%s:%d: MouseAim must be direct or stick", source, number);
                 continue;
             }
             if (_stricmp(name.c_str(), "InvertY") == 0)
@@ -152,7 +164,7 @@ Bindings LoadBindings(const std::string& path)
         return b;
     }
     Apply(file, path.c_str(), b);
-    LOG_INPUT(INFO, "Key bindings: %s (%zu inputs, mouse sensitivity %.2f%s)", path.c_str(), b.list.size(), b.mouse_sensitivity,
-              b.invert_y ? ", Y inverted" : "");
+    LOG_INPUT(INFO, "Key bindings: %s (%zu inputs, mouse aim %s, sensitivity %.2f%s)", path.c_str(), b.list.size(),
+              b.mouse_aim_direct ? "direct" : "stick", b.mouse_sensitivity, b.invert_y ? ", Y inverted" : "");
     return b;
 }

@@ -34,7 +34,18 @@ namespace Kernel
         virtual bool PopKeystroke(uint32_t user, Keystroke& out) = 0;
         // XINPUT_VIBRATION motor speeds (0-65535). False: no device for this user.
         virtual bool SetVibration(uint32_t user, uint16_t left, uint16_t right) = 0;
+        // Direct mouse aim: camera turn since the last call, in degrees (yaw positive right,
+        // pitch positive up), and resets it. False when direct mouse aim is off (no mouse
+        // captured gives true with zeros).
+        virtual bool TakeLookDelta(float& yaw_degrees, float& pitch_degrees)
+        {
+            (void)yaw_degrees, (void)pitch_degrees;
+            return false;
+        }
     };
+
+    // The installed provider's TakeLookDelta (false without a provider).
+    bool TakeLookDelta(float& yaw_degrees, float& pitch_degrees);
 
     // Install before the title starts; the provider must outlive the guest.
     void SetInputProvider(InputProvider* provider);

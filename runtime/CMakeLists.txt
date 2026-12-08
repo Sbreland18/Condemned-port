@@ -110,8 +110,13 @@ if(CONDEMNED_RHI_D3D12)
     target_compile_definitions(CondemnedAudio PRIVATE _WIN32_WINNT=0x0A00)
     target_link_libraries(CondemnedAudio PUBLIC CondemnedKernel PRIVATE xaudio2 ole32)
 
+    # Game patches (/patches): PPC_FUNC overrides of recompiled functions. An object library, so
+    # every patch is linked and replaces the recompiled function's weak definition.
+    add_library(CondemnedPatches OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mouse_aim.cpp")
+    target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel)
+
     add_executable(Condemned condemned_main.cpp)
-    target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedInput CondemnedAudio)
+    target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedInput CondemnedAudio CondemnedPatches)
     # The DirectX Shader Compiler (Microsoft-signed binaries from the XenosRecomp submodule)
     # is loaded at run time from the executable's folder.
     add_custom_command(TARGET Condemned POST_BUILD

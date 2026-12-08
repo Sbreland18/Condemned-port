@@ -24,8 +24,13 @@ struct Binding
 struct Bindings
 {
     std::vector<Binding> list;
-    float mouse_sensitivity = 1.0f; // full right stick at 1500 / sensitivity mouse counts per second
+    // Direct mouse aim (MouseAim = direct, the default): mouse counts turn the camera by
+    // 0.066 degrees each times the sensitivity, through patches/mouse_aim.cpp, with no stick
+    // dead zone or acceleration. MouseAim = stick: the mouse drives the right stick instead,
+    // full deflection at 1500 / sensitivity counts per second.
+    float mouse_sensitivity = 1.0f;
     bool invert_y = false;
+    bool mouse_aim_direct = true;
 };
 
 // The defaults, then `path` applied over them (a control named in the file replaces its

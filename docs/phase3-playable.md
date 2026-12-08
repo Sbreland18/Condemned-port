@@ -16,15 +16,23 @@ headless runner installs none: every pad reads as connected and idle, as before.
   a gamepad (`ERROR_DEVICE_NOT_CONNECTED` otherwise).
 - Bindings: `bindings.ini` next to the executable (written with the defaults on first run;
   `runtime/input/bindings.cpp`): `Control = input[, input...]` with SDL key names or mouse
-  buttons, plus MouseSensitivity and InvertY. Unknown names are logged and skipped. Checked by
+  buttons, plus MouseSensitivity, InvertY and MouseAim (direct or stick). Unknown names are logged and skipped. Checked by
   rebinding Start to Backspace: Enter no longer opens the menu, Backspace does.
 - Default keys: WASD left stick (Left Ctrl walks at half deflection), mouse right stick, left /
   right mouse button right / left trigger, Space A, C B, E X, R Y, Q LB, F RB, Left Shift LS,
   V RS, Esc or Enter START, Tab BACK, arrow keys d-pad. Clicking the window captures the mouse
   (relative mode); F10 or losing focus releases it.
-- The mouse drives the right stick by its smoothed velocity (full deflection at 1500 counts/s).
-  This is the stick emulation the title understands as is; direct mouse aiming (no stick
-  acceleration) needs a hook in the title's look code, to be found first.
+- Mouse aim is direct by default (`MouseAim = direct`): each mouse count turns the view by
+  0.066 degrees times MouseSensitivity, with no dead zone, smoothing or acceleration.
+  `patches/mouse_aim.cpp` hooks the player look update sub_8295A730 and, only while it runs,
+  adds the mouse motion since the last update to the "Yaw" (12) and "Pitch" (11) commands it
+  reads through sub_8292D758. Those are the title's unscaled per-frame turn in radians (a
+  constant 0.01 gave exactly 0.01 in the player's yaw delta); nothing binds them on the
+  console, so they read 0. Positive Pitch looks down, so the hook flips the provider's sign.
+  Checked in the first level: 250 counts right turned the view right about 16 degrees, mouse
+  up looked up, mouse down looked down. The gamepad stick keeps its own curve alongside.
+- `MouseAim = stick` falls back to the earlier stick emulation: the mouse drives the right
+  stick by its smoothed velocity (full deflection at 1500 counts/s).
 - XamInputGetKeystrokeEx: key down / up / repeat (400 ms, then every 100 ms) for buttons,
   triggers and thumb directions (VK_PAD_*), after any `--press` script keystrokes.
 - XamInputGetCapabilities: a wired gamepad with every control (Xenia's values).

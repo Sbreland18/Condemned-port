@@ -171,6 +171,12 @@ void Kernel::SetInputProvider(InputProvider* provider)
     g_provider = provider;
 }
 
+bool Kernel::TakeLookDelta(float& yaw_degrees, float& pitch_degrees)
+{
+    InputProvider* provider = g_provider.load();
+    return provider != nullptr && provider->TakeLookDelta(yaw_degrees, pitch_degrees);
+}
+
 namespace
 {
     // The pad of `user` (0-3) as the title sees it: the provider's, plus the script on user 0.

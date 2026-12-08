@@ -20,6 +20,7 @@ namespace
                                               0,          kStart,      kLeftThumb,    kRightThumb,    kLeftShoulder,
                                               kRightShoulder, kUp,     kDown,         kLeft,          kRight};
 
+    constexpr float kMouseDegreesPerCount = 0.066f;  // direct aim at sensitivity 1 (0.022 x 3)
     constexpr float kMouseFullDeflection = 1500.0f; // mouse counts per second for a full right stick at sensitivity 1
     // Keyboard and mouse controls that are gamepad buttons (bindings.h Control order).
     constexpr uint16_t kControlButtons[] = {kA, kB, kX, kY, kLeftShoulder, kRightShoulder, kLeftThumb, kRightThumb, kStart, kBack,
@@ -100,6 +101,8 @@ void HostInput::SetMouseCaptured(bool captured)
     }
     m_captured = captured;
     m_mouse_dx = m_mouse_dy = m_mouse_vx = m_mouse_vy = 0;
+    std::lock_guard lock(m_mutex);
+    m_look_dx = m_look_dy = 0;
 }
 
 void HostInput::HandleEvent(const SDL_Event& e)
@@ -140,7 +143,12 @@ void HostInput::HandleEvent(const SDL_Event& e)
             }
         return;
     case SDL_EVENT_MOUSE_MOTION:
-        if (m_captured)
+        if (m_captured && m_bindings.mouse_aim_direct)
+        {
+            std::lock_guard lock(m_mutex);
+            m_look_dx += e.motion.xrel, m_look_dy += e.motion.yrel;
+        }
+        else if (m_captured)
             m_mouse_dx += e.motion.xrel, m_mouse_dy += e.motion.yrel;
         return;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -161,6 +169,18 @@ void HostInput::HandleEvent(const SDL_Event& e)
     default:
         return;
     }
+}
+
+bool HostInput::TakeLookDelta(float& yaw_degrees, float& pitch_degrees)
+{
+    if (!m_bindings.mouse_aim_direct)
+        return false;
+    std::lock_guard lock(m_mutex);
+    const float scale = kMouseDegreesPerCount * m_bindings.mouse_sensitivity;
+    yaw_degrees = m_look_dx * scale;
+    pitch_degrees = (m_bindings.invert_y ? m_look_dy : -m_look_dy) * scale; // mouse up (dy < 0) looks up
+    m_look_dx = m_look_dy = 0;
+    return true;
 }
 
 Kernel::PadState HostInput::ReadGamepad(SDL_Gamepad* pad) const

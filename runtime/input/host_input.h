@@ -35,6 +35,7 @@ public:
     bool GetPad(uint32_t user, Kernel::PadState& out) override;
     bool PopKeystroke(uint32_t user, Kernel::Keystroke& out) override;
     bool SetVibration(uint32_t user, uint16_t left, uint16_t right) override;
+    bool TakeLookDelta(float& yaw_degrees, float& pitch_degrees) override;
 
 private:
     static constexpr uint32_t kUsers = 4;
@@ -59,6 +60,7 @@ private:
     std::array<std::array<Held, 24>, kUsers> m_held{}; // keystroke state per user and key slot
 
     std::mutex m_mutex; // guards everything below
+    float m_look_dx = 0, m_look_dy = 0; // direct mouse aim: counts not yet taken by the title
     std::array<Kernel::PadState, kUsers> m_state{};
     std::array<bool, kUsers> m_connected{};
     std::deque<Kernel::Keystroke> m_keystrokes;
