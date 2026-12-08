@@ -58,16 +58,23 @@ invalid_instructions = [
 ]
 
 # Manual function boundaries, for functions the analysis cuts short.
-# 0x825CD5A0 is the CRT memset (r3 = dst, r4 = byte, r5 = count): byte stores up to a
-# word boundary, 16-byte and 4-byte word stores, then up to three tail bytes:
-#   0x825CD628 stb r4,0(r6)  0x825CD62C bdzlr  0x825CD630 stb r4,1(r6)  0x825CD634 bdzlr
-#   0x825CD638 stb r4,2(r6)  0x825CD63C blr    (memmove starts at 0x825CD640)
-# The analysis ended it after the first bdzlr, so the tail became the separate functions
-# 0x825CD630/0x825CD638 and memset stored at most one tail byte: memset(p, 0, 6) left
-# p[5] alone. That left a stale coded-block flag in the WMV9 decoder's macroblock info
-# for skipped macroblocks, which decoded residual data that is not there and ran the
-# intro movies out of bits.
+# tools/find_split_functions.py lists them: code reached from a function (by fallthrough or a
+# branch) that the analysis gave to a "function" of its own after it. Last run: 1 split, plus
+# 3 benign hits to review (a call to the longjmp error path 0x82CE5380, which never returns,
+# followed by an unrelated leaf function).
+#
+# The CRT memset (0x825CD5A0) used to be one of them: the analysis took bdzlr for a plain blr
+# and ended it after its first tail byte store, so memset(p, 0, 6) left p[5] alone and the
+# intro movies' WMV9 decoder ran out of bits. That is fixed in XenonAnalyse (BO 0x14 check), so
+# it needs no entry here.
+#
+# 0x826D1F18 ends with `b 0x826D1F38`, into the middle of the next function 0x826D1F28 (they
+# share its tail 0x826D1F38-0x826D1F68, which ends in blr at 0x826D1F68; 0x826D1F6C is padding). The
+# analysis stopped 0x826D1F18 at 0x826D1F28 and the branch was emitted as a bare return (the
+# only "// ERROR" in the output). Neither address appears as a word in the image or as a
+# lis/addi pair in the code, so both may be dead; both are kept, each covering the shared tail.
 functions = [
-    { address = 0x825CD5A0, size = 0xA0 },
+    { address = 0x826D1F18, size = 0x54 },
+    { address = 0x826D1F28, size = 0x44 },
 ]
 # [[midasm_hook]]      # game patches go here later

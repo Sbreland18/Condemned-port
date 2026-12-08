@@ -100,3 +100,22 @@ The library is 229,062,556 bytes and builds in about 45 s.
 unique, real functions. The last 3,836 (from 0x82161138) are all-zero padding. Upstream turned
 each one into a size-0 function at address 0, which meant 3,836 duplicate
 `PPC_FUNC_IMPL(__imp__sub_0)` definitions. Fixed in the fork (cb1c0a1).
+
+## Functions cut short (split tails)
+`tools/find_split_functions.py <xex> recomp/generated tools/switch_tables.toml` lists code that
+the analysis gave to a "function" of its own although the function before it reaches it, by
+fallthrough or by a branch. The recompiled function then returns where it should continue.
+- **Counter-conditional returns.** `Function::Analyze` treated a bclr/bcctr as unconditional
+  when BO 0x10 (ignore the condition) was set, but `bdzlr`/`bdnzlr` set 0x10 and still test the
+  counter (BO 0x04 clear). It ended the CRT memset (0x825CD5A0) at its first tail-byte
+  `bdzlr`, so memset stored at most one tail byte and broke the WMV9 intro movies. Fixed in the
+  fork: unconditional only when BO & 0x14 == 0x14. memset is the only function in the image
+  with such an instruction, and the output with the fix and no config entry is identical to
+  the earlier config-entry workaround.
+- **Shared tail.** 0x826D1F18 ends in `b 0x826D1F38`, into the middle of 0x826D1F28; it was
+  emitted as a bare return (the only `// ERROR` in the output). Two `functions` entries in
+  config.toml give both functions the shared tail. Neither address is referenced from the image,
+  so both may be dead code.
+- After both: 0 splits, 0 `// ERROR` lines. 3 hits are left for review and are benign: a call
+  to 0x82CE5380 (an error path that ends in longjmp and never returns) followed by an unrelated
+  leaf function (0x82D27910, 0x82D38030, 0x82D39E98).
