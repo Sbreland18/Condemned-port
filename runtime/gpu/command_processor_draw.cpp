@@ -12,6 +12,7 @@
 #include "command_processor.h"
 #include "guest_memory.h"
 #include "log.h"
+#include "port_config.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -26,7 +27,10 @@
 namespace
 {
     constexpr uint32_t PM4_DRAW_INDX = 0x22;
-    constexpr uint32_t kRenderWidth = 1280, kRenderHeight = 720; // the title's back buffer
+    // The title's back buffer: 1280x720, or wider with AspectRatio (graphics.ini,
+    // patches/widescreen.cpp). Fixed before the title creates its device.
+    uint32_t RenderWidth() { return Port::Config::Get().render_width; }
+    uint32_t RenderHeight() { return Port::Config::Get().render_height; }
 
     namespace Reg
     {
@@ -814,8 +818,8 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
             LOG_GPU(INFO, "  draw %u not rendered (line %d)", m_draw_in_frame, __LINE__);
         return;
     }
-    if (const uint32_t pitch = R(RB_SURFACE_INFO) & 0x3FFF; pitch != kRenderWidth)
-        LogOnce("Render target pitch %u drawn into the %ux%u logical target", pitch, kRenderWidth, kRenderHeight);
+    if (const uint32_t pitch = R(RB_SURFACE_INFO) & 0x3FFF; pitch != RenderWidth())
+        LogOnce("Render target pitch %u drawn into the %ux%u logical target", pitch, RenderWidth(), RenderHeight());
     if (const uint32_t format = (R(RB_COLOR_INFO) >> 16) & 0xF; format > 1)
         LogOnce("Render target format %u drawn as 8_8_8_8", format);
     // RB_DEPTHCONTROL (registers.h): stencil_enable 0, z_enable 1, z_write_enable 2, zfunc 4-6
@@ -935,8 +939,9 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         if (Tracing())
         {
             const uint32_t base = R(Reg::FETCH_CONSTANTS + 6 * n + 1) & 0x1FFFF000;
-            LOG_GPU(INFO, "  tf%u: base %08X%s, %s texture %u, sampler %u", n, base, m_resolved.count(base) ? " (resolved)" : "",
-                    kind == 0 ? "2D" : kind == 1 ? "3D" : "cube", index, shared[48 + n]);
+            const uint32_t size = R(Reg::FETCH_CONSTANTS + 6 * n + 2);
+            LOG_GPU(INFO, "  tf%u: base %08X%s, %s texture %u, sampler %u, guest size %ux%u", n, base, m_resolved.count(base) ? " (resolved)" : "",
+                    kind == 0 ? "2D" : kind == 1 ? "3D" : "cube", index, shared[48 + n], (size & 0x1FFF) + 1, ((size >> 13) & 0x1FFF) + 1);
         }
     }
     // Alpha test (RB_COLORCONTROL alpha_func bits 0-2, enable bit 3; the translated shader
@@ -973,7 +978,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         offset[a] = (vte & (2u << (2 * a))) != 0 ? RegFloat(PA_CL_VPORT_XSCALE + 2 * a + 1) : 0.0f;
     }
     const float half = (R(PA_SU_VTX_CNTL) & 1) == 0 ? 0.5f : 0.0f;
-    const float W = float(kRenderWidth), H = float(kRenderHeight);
+    const float W = float(RenderWidth()), H = float(RenderHeight());
     shared[70] = ((vte >> 8) & 1) | (((vte >> 9) & 1) << 1) | (((vte >> 10) & 1) << 2); // c17.z
     const float ndc_scale[4] = {2.0f * scale[0] / W, -2.0f * scale[1] / H, scale[2], 0.0f};
     const float ndc_offset[4] = {2.0f * (offset[0] + half) / W - 1.0f, 1.0f - 2.0f * (offset[1] + half) / H, offset[2], 0.0f};
@@ -989,8 +994,8 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
 
     // Scissor (logical coordinates; the window offset is not applied, see the file comment).
     const uint32_t tl = R(PA_SC_WINDOW_SCISSOR_TL), br = R(PA_SC_WINDOW_SCISSOR_BR);
-    const int32_t left = int32_t(std::min(tl & 0x3FFF, kRenderWidth)), top = int32_t(std::min((tl >> 16) & 0x3FFF, kRenderHeight));
-    const int32_t right = int32_t(std::min(br & 0x3FFF, kRenderWidth)), bottom = int32_t(std::min((br >> 16) & 0x3FFF, kRenderHeight));
+    const int32_t left = int32_t(std::min(tl & 0x3FFF, RenderWidth())), top = int32_t(std::min((tl >> 16) & 0x3FFF, RenderHeight()));
+    const int32_t right = int32_t(std::min(br & 0x3FFF, RenderWidth())), bottom = int32_t(std::min((br >> 16) & 0x3FFF, RenderHeight()));
     if (right <= left || bottom <= top)
     {
         if (Tracing())
@@ -1034,21 +1039,22 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         if (m_draw_snapshot == nullptr)
         {
             Rhi::TextureDesc td;
-            td.width = kRenderWidth;
-            td.height = kRenderHeight;
+            td.width = RenderWidth();
+            td.height = RenderHeight();
             td.render_target = true;
             td.name = "draw snapshot";
             m_draw_snapshot = m_device->CreateTexture(td);
         }
         if (m_draw_snapshot != nullptr)
         {
-            m_device->CopyTexture(*m_draw_snapshot, 0, 0, *m_rt, 0, 0, kRenderWidth, kRenderHeight);
+            m_device->CopyTexture(*m_draw_snapshot, 0, 0, *m_rt, 0, 0, RenderWidth(), RenderHeight());
             m_front = m_draw_snapshot.get();
         }
     }
     if (Tracing())
-        LOG_GPU(INFO, "  draw %u rendered: %u %s, scissor (%d,%d)-(%d,%d)", m_draw_in_frame, g.count, g.indexed ? "indices" : "vertices",
-                left, top, right, bottom);
+        LOG_GPU(INFO, "  draw %u rendered: %u %s, scissor (%d,%d)-(%d,%d), vs c255 (%g %g %g %g)", m_draw_in_frame, g.count,
+                g.indexed ? "indices" : "vertices", left, top, right, bottom, RegFloat(ALU_CONSTANTS_VS + 4 * 255),
+                RegFloat(ALU_CONSTANTS_VS + 4 * 255 + 1), RegFloat(ALU_CONSTANTS_VS + 4 * 255 + 2), RegFloat(ALU_CONSTANTS_VS + 4 * 255 + 3));
 }
 
 uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& kind)
@@ -1254,8 +1260,8 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     if (surface_pitch != 0)
         lx0 = std::max(lx0, -wx), lx1 = std::min(lx1, surface_pitch - wx);
     ly0 = std::max(ly0, -wy);
-    lx0 = std::clamp(lx0, 0, int32_t(kRenderWidth)), lx1 = std::clamp(lx1, 0, int32_t(kRenderWidth));
-    ly0 = std::clamp(ly0, 0, int32_t(kRenderHeight)), ly1 = std::clamp(ly1, 0, int32_t(kRenderHeight));
+    lx0 = std::clamp(lx0, 0, int32_t(RenderWidth())), lx1 = std::clamp(lx1, 0, int32_t(RenderWidth()));
+    ly0 = std::clamp(ly0, 0, int32_t(RenderHeight())), ly1 = std::clamp(ly1, 0, int32_t(RenderHeight()));
     if (lx1 <= lx0 || ly1 <= ly0)
         return; // VERIFIED_NOOP: an empty resolve rectangle copies nothing.
     const Rhi::Rect rect{lx0, ly0, lx1, ly1};
@@ -1430,8 +1436,8 @@ bool CommandProcessor::EnsureTargets()
     if (m_rt != nullptr)
         return true;
     Rhi::TextureDesc td;
-    td.width = kRenderWidth;
-    td.height = kRenderHeight;
+    td.width = RenderWidth();
+    td.height = RenderHeight();
     td.format = Rhi::Format::R8G8B8A8_UNORM;
     td.render_target = true;
     td.name = "eDRAM colour (logical)";

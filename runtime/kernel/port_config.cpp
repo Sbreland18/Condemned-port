@@ -2,7 +2,9 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -26,6 +28,10 @@ FrameRateLimit = 0
 # Wait for the display's refresh. off: present at once (tearing unless the display has VRR,
 # G-Sync or FreeSync).
 VSync = on
+
+# Picture aspect ratio: auto (the desktop display's), 16:9, 21:9, 32:9 or W:H. Wider than 16:9
+# shows more to the sides (Hor+); 16:9 and narrower keep the original 1280x720 picture.
+AspectRatio = auto
 )";
 
         std::string Trim(const std::string& s)
@@ -52,6 +58,32 @@ VSync = on
             else
                 return false;
             return true;
+        }
+
+        // "auto" -> 0, "W:H" -> W / H, or a plain ratio ("2.39").
+        bool ParseAspect(const std::string& value, float& out)
+        {
+            if (Is(value, "auto"))
+            {
+                out = 0.0f;
+                return true;
+            }
+            char* end = nullptr;
+            const float w = strtof(value.c_str(), &end);
+            if (end == value.c_str() || w <= 0)
+                return false;
+            float h = 1.0f;
+            if (*end == ':')
+            {
+                const char* start = end + 1;
+                h = strtof(start, &end);
+                if (end == start || h <= 0)
+                    return false;
+            }
+            if (*end != 0)
+                return false;
+            out = w / h;
+            return out >= 0.5f && out <= 8.0f;
         }
 
         void Apply(std::istream& in, const char* source, Config& c)
@@ -82,6 +114,8 @@ VSync = on
                 }
                 else if (Is(name, "VSync"))
                     ok = ParseBool(value, c.vsync);
+                else if (Is(name, "AspectRatio"))
+                    ok = ParseAspect(value, c.aspect);
                 else
                 {
                     LOG_PATCH(WARN, "%s:%d: unknown setting \"%s\"", source, number, name.c_str());
@@ -116,5 +150,21 @@ VSync = on
         g_config = c;
         LOG_PATCH(INFO, "Graphics settings: unlocked frame rate %s, limit %.0f fps, vsync %s",
                   c.unlock_fps ? "on" : "off", static_cast<double>(c.fps_limit), c.vsync ? "on" : "off");
+    }
+
+    void ResolveRenderSize(int display_width, int display_height)
+    {
+        Config& c = g_config;
+        float aspect = c.aspect;
+        const bool from_display = aspect <= 0.0f;
+        if (from_display)
+            aspect = display_width > 0 && display_height > 0 ? float(display_width) / float(display_height) : 16.0f / 9.0f;
+        const float clamped = std::clamp(aspect, 16.0f / 9.0f, 32.0f / 9.0f);
+        c.render_height = 720;
+        c.render_width = unsigned(std::lround(720.0f * clamped / 32.0f)) * 32;
+        LOG_PATCH(INFO, "Aspect ratio %.3f (%s)%s: back buffer %u x %u", static_cast<double>(aspect),
+                  from_display ? "desktop display" : "graphics.ini",
+                  clamped != aspect ? (aspect < clamped ? ", below 16:9 kept at 16:9" : ", above 32:9 kept at 32:9") : "",
+                  c.render_width, c.render_height);
     }
 }

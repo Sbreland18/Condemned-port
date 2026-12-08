@@ -121,8 +121,16 @@ int main(int argc, char** argv)
         const char* base = SDL_GetBasePath(); // graphics.ini next to the executable (port_config.h)
         Port::LoadConfig(std::string(base != nullptr ? base : "") + "graphics.ini"); // problems logged
     }
+    {
+        // Back-buffer size from AspectRatio (graphics.ini) or the desktop display's shape.
+        int display_w = 0, display_h = 0;
+        if (SDL_Init(SDL_INIT_VIDEO))
+            if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay()); mode != nullptr)
+                display_w = mode->w, display_h = mode->h;
+        Port::ResolveRenderSize(display_w, display_h);
+    }
     Presenter presenter;
-    if (!presenter.Init(1280, 720, gpu_validation))
+    if (!presenter.Init(Port::Config::Get().render_width, Port::Config::Get().render_height, gpu_validation))
         return 5;
     HostInput input;
     {

@@ -120,7 +120,8 @@ if(CONDEMNED_RHI_D3D12)
     # every patch is linked and replaces the recompiled function's weak definition.
     add_library(CondemnedPatches OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mouse_aim.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mods_archive.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/frame_rate.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/frame_rate.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/widescreen.cpp")
     target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel winmm)
 
     add_executable(Condemned condemned_main.cpp)

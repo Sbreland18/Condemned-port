@@ -7,6 +7,7 @@
 #include "imports.h"
 #include "kernel_video.h"
 #include "log.h"
+#include "port_config.h"
 
 #include <ppc_context.h>
 
@@ -15,7 +16,11 @@
 
 namespace
 {
-    constexpr uint32_t kWidth = 1280, kHeight = 720;
+    // 1280x720, or wider with AspectRatio (graphics.ini): the title sizes its post-processing
+    // passes from the display mode (device+20420, see VdQueryVideoMode), so a widened back
+    // buffer needs a display mode of the same width (patches/widescreen.cpp).
+    uint32_t Width() { return Port::Config::Get().render_width; }
+    constexpr uint32_t kHeight = 720;
     constexpr float kRefreshRate = 60.0f;
 
     void Zero(uint32_t addr, uint32_t size)
@@ -30,7 +35,7 @@ namespace
     void WriteVideoMode(uint32_t mode)
     {
         Zero(mode, 0x30);
-        GuestMemory::Write32(mode + 0x00, kWidth);
+        GuestMemory::Write32(mode + 0x00, Width());
         GuestMemory::Write32(mode + 0x04, kHeight);
         GuestMemory::Write32(mode + 0x08, 0);
         GuestMemory::Write32(mode + 0x0C, 1);
@@ -66,7 +71,7 @@ PPC_FUNC(__imp__VdQueryVideoFlags)
 {
     (void)base;
     IMPORT_ENTER(VdQueryVideoFlags);
-    ctx.r3.u64 = 1 | (kWidth >= 1024 ? 2 : 0) | (kWidth >= 1920 ? 4 : 0);
+    ctx.r3.u64 = 1 | (Width() >= 1024 ? 2 : 0) | (Width() >= 1920 ? 4 : 0);
 }
 
 // void VdGetCurrentDisplayInformation(X_DISPLAY_INFO* info), 0x58 bytes (Xenia):
@@ -80,11 +85,11 @@ PPC_FUNC(__imp__VdGetCurrentDisplayInformation)
     IMPORT_ENTER(VdGetCurrentDisplayInformation);
     const uint32_t info = ctx.r3.u32;
     Zero(info, 0x58);
-    GuestMemory::Write16(info + 0x00, kWidth);
+    GuestMemory::Write16(info + 0x00, Width());
     GuestMemory::Write16(info + 0x02, kHeight);
-    GuestMemory::Write32(info + 0x08 + 0x08, kWidth);  // scaler source rect x2
+    GuestMemory::Write32(info + 0x08 + 0x08, Width());  // scaler source rect x2
     GuestMemory::Write32(info + 0x08 + 0x0C, kHeight); // scaler source rect y2
-    GuestMemory::Write32(info + 0x08 + 0x10, kWidth);  // scaled output width
+    GuestMemory::Write32(info + 0x08 + 0x10, Width());  // scaled output width
     GuestMemory::Write32(info + 0x08 + 0x14, kHeight); // scaled output height
     GuestMemory::Write32(info + 0x08 + 0x18, 1);       // vertical filter type
     GuestMemory::Write32(info + 0x08 + 0x28, 1);       // horizontal filter type
@@ -92,10 +97,10 @@ PPC_FUNC(__imp__VdGetCurrentDisplayInformation)
     GuestMemory::Write16(info + 0x42, 180);
     GuestMemory::Write16(info + 0x44, 320);
     GuestMemory::Write16(info + 0x46, 180);
-    GuestMemory::Write16(info + 0x48, kWidth);
+    GuestMemory::Write16(info + 0x48, Width());
     GuestMemory::Write16(info + 0x4A, kHeight);
     GuestMemory::Write32(info + 0x4C, std::bit_cast<uint32_t>(kRefreshRate));
-    GuestMemory::Write16(info + 0x56, kWidth);
+    GuestMemory::Write16(info + 0x56, Width());
 }
 
 // void VdGetCurrentDisplayGamma(u32* type, float* power): type 2 (BT.709), power 2.22222233

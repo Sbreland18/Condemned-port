@@ -32,7 +32,52 @@ Verification (no input but Enter at 36 s and Space at 42 s, New Game, then scree
   and unlocked uncapped (runs walkL, walkU3, walkU4).
 - Holding W for 2.5 s from 125 s moves the player to the same spot at 30 fps and uncapped
   (runs mv30, mv0).
-- Two earlier uncapped runs showed the player walking on through the taped door with no
-  scripted input; this did not repeat in the next three runs at either rate, and the movement
-  followed the level path (crouching under the tape), which the test script cannot produce, so
-  it is treated as outside input rather than a frame-rate effect.
+- Two earlier uncapped runs showed the player walking on through the taped door. That was
+  keyboard input from a person at the PC during those runs (confirmed), not a frame-rate or
+  stuck-input effect; it did not occur in the later runs at either rate.
+- The scripted runs send keys to the game window, and someone at the PC can add input during
+  a run, so a result that depends on scripted input alone is checked by repeating it.
+
+## Milestone 2: Hor+ widescreen
+
+`graphics.ini`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `AspectRatio` | `auto` | `auto` (the desktop display's shape), `16:9`, `21:9`, `32:9`, `W:H` or a number. Wider than 16:9 keeps the height and shows more at the sides (Hor+); 16:9 and narrower keep 1280x720. |
+
+The back buffer stays 720 lines high and grows to `720 x aspect`, rounded to 32 pixels and
+clamped to 1280..2560 (21:9 gives 1696x720, a 3440x1440 display 1728x720, 32:9 2560x720).
+The window opens at that size; the presenter scales it to the window with its aspect kept.
+
+What changes (`patches/widescreen.cpp`, `runtime/kernel/port_config.cpp`):
+
+- **Device size.** The renderer creates its D3D device in `sub_8227D2A8` from a mode of
+  1280x720 (presentation parameters at renderer+352: width, height, format 0x18280186). The
+  hook writes the wider width into that mode. The XDK's device then sizes its back and front
+  buffers and its predicated tiling from it: 1696 wide draws three eDRAM tiles (scissors
+  0-584, 576-1160, 1152-1696) instead of two.
+- **Display mode.** `VdQueryVideoMode` / `XGetVideoMode` / `VdGetCurrentDisplayInformation`
+  report the same width. The title's post-processing passes take their screen size from the
+  display mode (device+20420): with a 1280 mode and a 1696 back buffer the bloom downsample and
+  the final composite (vertex constant c255 = (1280, 720, 0.5, -0.5): texel coordinates of the
+  scene) sampled only the left 1280 columns, stretched.
+- **Host target.** The command processor's logical render target follows the back buffer
+  (`RenderWidth()` in `command_processor_draw.cpp`).
+- **Field of view.** No patch: `sub_828F8DE0` already derives the horizontal FOV from the
+  vertical one and the screen rectangle. Logged at 21:9: rect 1696x720, FovY 1.1234 rad, FovX
+  1.9547 rad (the same formula gives 1.68 rad at 16:9).
+
+Results at 21:9 (1696x720):
+
+- Gameplay and the in-engine cutscenes are Hor+: the same vertical framing as 16:9 with more
+  of the alley at both sides; no stretching.
+- The HUD (health bar, objective note, subtitles) uses the title's own XUI layout, which
+  places it across the wide frame (health bar near the left edge, subtitles centred).
+
+Known issues (left for a follow-up):
+
+- The front-end menus and the pause menu are XUI scenes authored at 1280x720 and are drawn at
+  the left of the wide frame instead of centred.
+- The opening title cards (the 3D "Sega ... and Warner Bros. present" sequence) are framed off
+  centre.
