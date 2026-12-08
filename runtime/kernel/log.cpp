@@ -4,6 +4,10 @@
 #include <chrono>
 #include <mutex>
 
+#ifdef _WIN32
+#include <share.h>
+#endif
+
 namespace
 {
     std::mutex g_log_mutex;
@@ -31,8 +35,9 @@ void LogOpenFile(const char* path)
         fclose(g_log_file);
     g_log_file = nullptr;
 #ifdef _WIN32
-    if (fopen_s(&g_log_file, path, "w") != 0)
-        g_log_file = nullptr;
+    // Shared for reading, so the log can be followed (or a test script can wait for a line)
+    // while the game runs; fopen_s would open it unshared.
+    g_log_file = _fsopen(path, "w", _SH_DENYWR);
 #else
     g_log_file = fopen(path, "w");
 #endif
