@@ -93,6 +93,7 @@ namespace
                 break;
             ctx.r1.u64 = stack_top;
             ctx.r3.u64 = client.wrapped_arg;
+            ctx.ctr.u64 = client.callback; // as a bctrl would leave it (--trace-lr relies on ctr)
             PPCFunc* fn = PPC_LOOKUP_FUNC(base, client.callback);
             fn(ctx, base);
             const uint64_t n = client.callbacks.fetch_add(1) + 1;

@@ -289,6 +289,7 @@ namespace
         {
             try
             {
+                ctx->ctr.u64 = t->entry; // as a bctrl would leave it (--trace-lr relies on ctr)
                 PPCFunc* fn = PPC_LOOKUP_FUNC(base, t->entry);
                 fn(*ctx, base);
                 exit_code = ctx->r3.u32;

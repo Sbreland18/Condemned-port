@@ -126,6 +126,7 @@ namespace
             ctx->r1.u64 = stack_top;
             ctx->r3.u64 = source;
             ctx->r4.u64 = callback_user;
+            ctx->ctr.u64 = callback; // as a bctrl would leave it (--trace-lr relies on ctr)
             PPCFunc* fn = PPC_LOOKUP_FUNC(base, callback);
             fn(*ctx, base);
         }

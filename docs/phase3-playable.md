@@ -55,6 +55,20 @@ from the title screen, Space starts New Game.
   starts (1.8 s). The movie soundtracks are WMA (format 0x161/0x162), decoded by the title.
 - Movie timing is not fixed by this: the intro movies still end after ~0.9 s / 0.25 s / ~0 s
   (play durations 8.97 / 14.54 / 11.01 s). Still being traced.
+- Movie early end, traced (not fixed): the player's decode thread (vtable slot 136,
+  0x82752BC0) gets E_UNEXPECTED (0x8000FFFF) from sub_82743D40 and calls slot 92, which stops
+  the movie. The error comes from the title's WMV9 (WMV3, 1280x720, main profile) video decoder,
+  not from audio: internal error 4 from sub_8288D9C0 (per-macroblock decode), raised when the
+  bit reader at decoder+80 overruns its input (+16 set). The bytes the decoder is fed
+  (sub_82755F30) hash-match the ASF video payloads of the file, so input delivery is correct.
+  For segalogo.wmv the failure is in frame 32, the first P frame with coded (non-skipped)
+  macroblocks; the only decoder function first called in that frame is sub_82868490, which
+  reads the escape-mode-3 level/run sizes (it matches FFmpeg's vc1 logic). Next step: compare
+  per-macroblock parsing against a reference VC-1 decoder to find the mistranslated step.
+- Debug aid: `--trace-lr ADDR` (repeatable, plus `--trace-lr-unique`) wraps every indirect-call
+  target and logs the calls returning to ADDR with the target and the returned r3/f1. It finds
+  which function a `bctrl` reaches. Host-to-guest calls (thread entry, audio and graphics
+  callbacks) now set ctr to the target, as a `bctrl` would.
 ## Portable saves (milestone 3)
 
 - Profile (`runtime/kernel/kernel_xam_user.cpp`): one local profile signed in as user 0, as

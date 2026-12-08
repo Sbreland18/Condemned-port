@@ -5,7 +5,7 @@
 //
 // Options: [path\to\default_unpacked.xex] [--log boot.log] [--timeout seconds] [--trace]
 //          [--game-dir source/extracted] [--save-dir dir] [--mods-dir dir] [--watch hexaddr] [--dump [*]hexaddr[+off][:count]]...
-//          [--trace-call hexaddr]... [--exit-after-swaps N] [--exit-on-open text]
+//          [--trace-call hexaddr]... [--trace-lr hexaddr]... [--trace-lr-unique] [--exit-after-swaps N] [--exit-on-open text]
 //          [--press BUTTON[+BUTTON]@seconds[:hold]]... (debug input script, kernel_input.cpp)
 //
 // Exit codes: 0 = guest main thread exited or a requested milestone (--exit-after-swaps,
@@ -21,10 +21,12 @@
 
 #include <ppc_recomp_shared.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -79,6 +81,41 @@ namespace
             ExitProcess(3);
         }
         original(ctx, base);
+    }
+
+    // --trace-lr LR: debugging aid. Wraps every indirect-call target and logs the calls whose
+    // return address is LR, with the target and the r3/f1 it returns. Finds which function a
+    // given bctrl reaches when its vtable is not known statically.
+    std::vector<uint32_t> g_trace_lrs;
+    std::vector<PPCFunc*> g_lr_originals; // indexed by (guest - PPC_CODE_BASE) / 4
+    std::atomic<uint32_t> g_trace_lr_calls{0};
+    bool g_trace_lr_unique = false; // --trace-lr-unique: log each (lr, target) pair once
+    void TraceLrCall(PPCContext& ctx, uint8_t* base)
+    {
+        const uint32_t target = ctx.ctr.u32;
+        const uint32_t lr = uint32_t(ctx.lr);
+        PPCFunc* original = g_lr_originals[(target - PPC_CODE_BASE) / 4];
+        bool hit = false;
+        for (uint32_t want : g_trace_lrs)
+            hit |= want == lr;
+        if (!hit)
+            return original(ctx, base);
+        const uint32_t in3 = ctx.r3.u32, in4 = ctx.r4.u32, in5 = ctx.r5.u32;
+        original(ctx, base);
+        if (g_trace_lr_unique)
+        {
+            // Log each (lr, target) pair once: shows which targets a call site reaches.
+            static std::mutex m;
+            static std::vector<uint64_t> seen;
+            const uint64_t key = (uint64_t(lr) << 32) | target;
+            std::lock_guard lock(m);
+            if (std::find(seen.begin(), seen.end(), key) != seen.end())
+                return;
+            seen.push_back(key);
+        }
+        if (g_trace_lr_calls.fetch_add(1) < 2000)
+            LOG_KERNEL(INFO, "LRCALL lr=%08X -> 0x%08X thread %u (r3=%08X r4=%08X r5=%08X) returned r3=%08X f1=%g", lr, target,
+                       Kernel::CurrentThreadId(), in3, in4, in5, ctx.r3.u32, ctx.f1.f64);
     }
 
     LONG CALLBACK CrashHandler(EXCEPTION_POINTERS* info)
@@ -149,6 +186,10 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
             g_dumps.push_back(argv[++i]);
         else if (strcmp(argv[i], "--trace-call") == 0 && i + 1 < argc)
             g_traced.emplace_back(uint32_t(strtoul(argv[++i], nullptr, 16)), nullptr);
+        else if (strcmp(argv[i], "--trace-lr") == 0 && i + 1 < argc)
+            g_trace_lrs.push_back(uint32_t(strtoul(argv[++i], nullptr, 16)));
+        else if (strcmp(argv[i], "--trace-lr-unique") == 0)
+            g_trace_lr_unique = true;
         else if (strcmp(argv[i], "--exit-after-swaps") == 0 && i + 1 < argc)
             Kernel::SetExitAfterSwaps(strtoull(argv[++i], nullptr, 10));
         else if (strcmp(argv[i], "--exit-on-open") == 0 && i + 1 < argc)
@@ -194,6 +235,17 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
         return 1;
     GuestMemory::InstallFunctionTable(PPCFuncMappings, UnmappedIndirectCall);
     Imports::InstallVariableImports();
+    if (!g_trace_lrs.empty())
+    {
+        g_lr_originals.assign(PPC_CODE_SIZE / 4, nullptr);
+        for (const PPCFuncMapping* m = PPCFuncMappings; m->host != nullptr; ++m)
+        {
+            g_lr_originals[(m->guest - PPC_CODE_BASE) / 4] = PPC_LOOKUP_FUNC(GuestMemory::Base(), m->guest);
+            PPC_LOOKUP_FUNC(GuestMemory::Base(), m->guest) = TraceLrCall;
+        }
+        for (uint32_t lr : g_trace_lrs)
+            LOG_KERNEL(INFO, "Tracing indirect calls returning to %08X", lr);
+    }
     for (auto& [addr, fn] : g_traced)
     {
         fn = PPC_LOOKUP_FUNC(GuestMemory::Base(), addr);
