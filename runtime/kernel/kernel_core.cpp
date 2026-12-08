@@ -573,3 +573,213 @@ namespace Kernel
         LOG_KERNEL(INFO, "KeTimeStampBundle at 0x%08X: millisecond tick (+16) and times updated by a host thread", block);
     }
 }
+// ---------------------------------------------------------------------------------------
+// Pool, virtual memory queries and loader exits (stub audit, second batch: imports the title
+// has not reached in play, given real behaviour so a later caller gets correct outputs)
+// ---------------------------------------------------------------------------------------
+
+// void* ExAllocatePool(u32 size), ExAllocatePoolWithTag(u32 size, u32 tag) -> guest block or 0;
+// void ExFreePool(void*). Served by the guest heap (Xenia uses its system heap; blocks of
+// 4 KB and more are page aligned). Callers: sub_82B5ADD0 and sub_82C3EBE8 check for 0.
+namespace
+{
+    uint32_t PoolAlloc(uint32_t size)
+    {
+        return GuestMemory::Alloc(size == 0 ? 1 : size, size >= 0x1000 ? 0x1000 : 16);
+    }
+}
+
+PPC_FUNC(__imp__ExAllocatePool)
+{
+    (void)base;
+    IMPORT_ENTER(ExAllocatePool);
+    ctx.r3.u64 = PoolAlloc(ctx.r3.u32);
+}
+
+PPC_FUNC(__imp__ExAllocatePoolWithTag)
+{
+    (void)base;
+    IMPORT_ENTER(ExAllocatePoolWithTag);
+    ctx.r3.u64 = PoolAlloc(ctx.r3.u32);
+}
+
+PPC_FUNC(__imp__ExFreePool)
+{
+    (void)base;
+    IMPORT_ENTER(ExFreePool);
+    if (ctx.r3.u32 != 0 && GuestMemory::Free(ctx.r3.u32) == 0)
+        LOG_KERNEL(WARN, "ExFreePool: 0x%08X is not a pool block (lr=%08X)", ctx.r3.u32, uint32_t(ctx.lr));
+}
+
+// NTSTATUS NtQueryVirtualMemory(u32 address, MEMORY_BASIC_INFORMATION* info): seven BE u32s
+// (base, allocation base, allocation protect, region size, state, protect, type), as Xenia:
+// committed heap or physical allocations report their start and size, MEM_COMMIT 0x1000,
+// PAGE_READWRITE (plus a physical block's cache flags) and MEM_PRIVATE 0x20000; other heap
+// addresses are MEM_FREE 0x10000. The caller sub_82176CB0 checks the status first.
+PPC_FUNC(__imp__NtQueryVirtualMemory)
+{
+    (void)base;
+    IMPORT_ENTER(NtQueryVirtualMemory);
+    const uint32_t addr = ctx.r3.u32, info = ctx.r4.u32;
+    uint32_t start = 0, size = 0, protect = 0x4, state = 0x1000;
+    bool found = false;
+    if (addr >= 0xA0000000)
+    {
+        std::lock_guard lock(g_physical_mutex);
+        auto it = g_physical_regions.upper_bound(addr);
+        if (it != g_physical_regions.begin() && addr - std::prev(it)->first < std::prev(it)->second.size)
+        {
+            --it;
+            start = it->first, size = it->second.size, protect |= it->second.protect & 0x600;
+            found = true;
+        }
+    }
+    else if (GuestMemory::FindAllocation(addr, &start, &size))
+        found = true;
+    else if (addr >= GuestMemory::kHeapBegin && addr < GuestMemory::kHeapEnd)
+    {
+        start = addr & ~0xFFFu, size = 0x1000, protect = 0, state = 0x10000;
+        found = true;
+    }
+    if (!found)
+    {
+        LOG_KERNEL(WARN, "NtQueryVirtualMemory: 0x%08X is outside the heap and physical memory (lr=%08X)", addr,
+                   uint32_t(ctx.lr));
+        ctx.r3.u64 = X_STATUS_INVALID_PARAMETER;
+        return;
+    }
+    const uint32_t values[7] = {start, state == 0x10000 ? 0 : start, protect, size, state, protect,
+                                state == 0x10000 ? 0 : 0x20000u};
+    for (int i = 0; i < 7; i++)
+        GuestMemory::Write32(info + 4 * i, values[i]);
+    ctx.r3.u64 = X_STATUS_SUCCESS;
+}
+
+// VERIFIED_NOOP: MmSetAddressProtect(address, size, protect). Guest memory is always read-write
+// on the host; the only caller (sub_826BB8A8) ignores the result.
+PPC_FUNC(__imp__MmSetAddressProtect)
+{
+    (void)base;
+    IMPORT_ENTER(MmSetAddressProtect);
+}
+
+// VERIFIED_NOOP: KeLockL2 / KeUnlockL2 lock and unlock part of the L2 cache for the GPU
+// (XPS); the host has nothing to lock. The callers (sub_826DED38, sub_826DED90 / 0x826DF910)
+// do not read a result.
+PPC_FUNC(__imp__KeLockL2)
+{
+    (void)base;
+    IMPORT_ENTER(KeLockL2);
+    ctx.r3.u64 = 0;
+}
+
+PPC_FUNC(__imp__KeUnlockL2)
+{
+    (void)base;
+    IMPORT_ENTER(KeUnlockL2);
+}
+
+// void RtlInitUnicodeString(UNICODE_STRING* dest, const wchar* src): be16 Length (bytes),
+// be16 MaximumLength (Length + 2), be32 Buffer; all zero for a null source (Xenia).
+PPC_FUNC(__imp__RtlInitUnicodeString)
+{
+    (void)base;
+    IMPORT_ENTER(RtlInitUnicodeString);
+    const uint32_t dest = ctx.r3.u32, src = ctx.r4.u32;
+    uint32_t chars = 0;
+    if (src != 0)
+        while (chars < 0x7FFE && GuestMemory::Read16(src + 2 * chars) != 0)
+            chars++;
+    GuestMemory::Write16(dest, uint16_t(chars * 2));
+    GuestMemory::Write16(dest + 2, src != 0 ? uint16_t(chars * 2 + 2) : 0);
+    GuestMemory::Write32(dest + 4, src);
+}
+
+// NTSTATUS RtlUnicodeStringToAnsiString(ANSI_STRING* dest, const UNICODE_STRING* src, BOOL alloc)
+// Characters above 0xFF become '?', as RtlUnicodeToMultiByteN. alloc: a new buffer of
+// length + 1 from the pool (freed with RtlFreeAnsiString). Otherwise copies what fits in
+// MaximumLength - 1 and returns STATUS_BUFFER_OVERFLOW (0x80000005) when truncated (Xenia).
+// The caller sub_826BD010 checks the status (mr. r31,r3; bge).
+PPC_FUNC(__imp__RtlUnicodeStringToAnsiString)
+{
+    (void)base;
+    IMPORT_ENTER(RtlUnicodeStringToAnsiString);
+    const uint32_t dest = ctx.r3.u32, src = ctx.r4.u32, alloc = ctx.r5.u32;
+    const uint32_t chars = GuestMemory::Read16(src) / 2u, src_buf = GuestMemory::Read32(src + 4);
+    if (chars > 0xFFFE)
+    {
+        ctx.r3.u64 = 0xC00000F0; // STATUS_INVALID_PARAMETER_2
+        return;
+    }
+    uint32_t buffer = 0, capacity = 0, status = X_STATUS_SUCCESS;
+    if (alloc != 0)
+    {
+        capacity = chars + 1;
+        buffer = PoolAlloc(capacity);
+        if (buffer == 0)
+        {
+            ctx.r3.u64 = X_STATUS_NO_MEMORY;
+            return;
+        }
+        GuestMemory::Write16(dest + 2, uint16_t(capacity));
+        GuestMemory::Write32(dest + 4, buffer);
+    }
+    else
+    {
+        capacity = GuestMemory::Read16(dest + 2);
+        buffer = GuestMemory::Read32(dest + 4);
+        if (capacity == 0 || buffer == 0)
+        {
+            ctx.r3.u64 = 0x80000005; // STATUS_BUFFER_OVERFLOW
+            return;
+        }
+    }
+    uint32_t n = chars;
+    if (n + 1 > capacity)
+    {
+        n = capacity - 1;
+        status = 0x80000005; // STATUS_BUFFER_OVERFLOW
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const uint16_t c = GuestMemory::Read16(src_buf + 2 * i);
+        GuestMemory::Write8(buffer + i, c < 0x100 ? uint8_t(c) : uint8_t('?'));
+    }
+    GuestMemory::Write8(buffer + n, 0);
+    GuestMemory::Write16(dest, uint16_t(n));
+    ctx.r3.u64 = status;
+}
+
+// void RtlFreeAnsiString(ANSI_STRING* str): frees the buffer (allocated above) and zeroes the
+// string (Xenia).
+PPC_FUNC(__imp__RtlFreeAnsiString)
+{
+    (void)base;
+    IMPORT_ENTER(RtlFreeAnsiString);
+    const uint32_t str = ctx.r3.u32;
+    if (const uint32_t buffer = GuestMemory::Read32(str + 4); buffer != 0)
+        GuestMemory::Free(buffer);
+    GuestMemory::Write32(str, 0);
+    GuestMemory::Write32(str + 4, 0);
+}
+
+// void XamLoaderTerminateTitle() and XamLoaderLaunchTitle(path, flags): the title leaves for
+// the dashboard or another executable, which on the PC means the program ends. Callers: the
+// XAPI start-up checks in sub_82173F18 (region / media) and sub_82B5B1D8 (after the dirty-disc
+// message). Logged, then a normal exit.
+PPC_FUNC(__imp__XamLoaderTerminateTitle)
+{
+    (void)base;
+    IMPORT_ENTER(XamLoaderTerminateTitle);
+    LOG_KERNEL(ERROR, "XamLoaderTerminateTitle: the title asked to exit (lr=%08X)", uint32_t(ctx.lr));
+    ExitProcess(0);
+}
+
+PPC_FUNC(__imp__XamLoaderLaunchTitle)
+{
+    (void)base;
+    IMPORT_ENTER(XamLoaderLaunchTitle);
+    LOG_KERNEL(ERROR, "XamLoaderLaunchTitle(%08X, flags %08X): the title asked to launch another executable; exiting (lr=%08X)",
+               ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
+    ExitProcess(0);
+}

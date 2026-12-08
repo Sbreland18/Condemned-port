@@ -215,3 +215,29 @@ call site and replaced, following Xenia's behaviour and values:
 - Checked: a run from boot to the first level hits no stub at all; the intro, menus and the
   level render as before; ctest 4/4. Two XGI messages the title sends once after this
   (0xB0013, 0xB0025) fail as they do in Xenia, logged.
+
+Second batch: the 170 stubs the title has not reached. Each import's call sites were listed
+(`bl` to its thunk, with the instructions that follow) to see how the result is used:
+
+- Implemented (29): ExAllocatePool(WithTag) / ExFreePool and XamAlloc / XamFree on the guest
+  heap, NtQueryVirtualMemory, RtlInitUnicodeString / RtlUnicodeStringToAnsiString /
+  RtlFreeAnsiString, XeCryptSha and XeCryptShaInit/Update/Final (SHA-1, checked against the
+  FIPS test vectors), XeCryptRc4Key/Ecb (the title's RC4 state is 258 bytes), XeCryptRandom,
+  XNetRandom, XNetStartup / XNetCleanup / XNetGetEthernetLinkStatus / XNetGetTitleXnAddr
+  (Xenia's values: no link), WSAGetLastError (WSAENETDOWN), inet_addr, documented no-ops for
+  KeLockL2 / KeUnlockL2 / MmSetAddressProtect, and exits for XamLoaderTerminateTitle,
+  XamLoaderLaunchTitle and XamShowDirtyDiscErrorUI (the title is leaving).
+- Failing (107, `kStubResults` in `runtime/kernel/imports.cpp`, still logged): system UI
+  (X_ERROR_FUNCTION_FAILED, so no overlapped is left pending), enumerators, tiles, content
+  install, I/O completion ports, APCs, module loading (STATUS_NOT_IMPLEMENTED / NOT_FOUND),
+  Winsock (SOCKET_ERROR), XNet address and QoS calls (WSAENETDOWN) and the system-side Xnp*
+  calls. The callers test these results.
+- Left returning 0 (34): calls where 0 already is the failure or "none" answer (BOOL and
+  event Winsock calls, RSA crypt and signature checks, RtlImageXexHeaderField "absent",
+  release calls without outputs), the exception and debugger calls (RtlRaiseException,
+  RtlUnwind, __C_specific_handler, DbgBreakPoint), and six with outputs that remain gaps:
+  XeCryptAesKey/Ecb, XeCryptBnQw_SwapDwQwLeBe, XeCryptRotSumSha (signature code reached only
+  after the RSA calls above, which fail), RtlCaptureContext and XAudioQueryDriverPerformance.
+  Also unclear and untouched: `Refresh`, VdSet/QuerySystemCommandBuffer,
+  XNetGetConnectStatus, XNetGetDebugXnAddr, XNetGetBroadcastVersionStatus.
+- Checked: boot to the first level hits no stub, ctest 4/4.

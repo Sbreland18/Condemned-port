@@ -13,6 +13,7 @@
 #include <ppc_context.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -284,4 +285,130 @@ PPC_FUNC(__imp__NetDll_WSAStartup)
         GuestMemory::Write16(data + 0x188, 1024);
     }
     ctx.r3.u64 = 0;
+}
+
+// ---- Not reached in play so far (stub audit, second batch) ----
+
+// void XamShowDirtyDiscErrorUI(user): the console shows "the disc is unreadable" and the title
+// cannot continue; Xenia exits as well. Reached only after a failed read (sub_82B5AC30 then
+// launches the dashboard).
+PPC_FUNC(__imp__XamShowDirtyDiscErrorUI)
+{
+    (void)base;
+    IMPORT_ENTER(XamShowDirtyDiscErrorUI);
+    LOG_KERNEL(ERROR, "XamShowDirtyDiscErrorUI: the title hit an unreadable file and cannot continue (lr=%08X)",
+               uint32_t(ctx.lr));
+    std::exit(1);
+}
+
+// Networking: no network is offered. Winsock calls fail (see imports.cpp); these return what
+// Xenia returns so the title sees a machine without a link.
+// int XNetStartup(caller, params) / XNetCleanup(caller) -> 0.
+PPC_FUNC(__imp__NetDll_XNetStartup)
+{
+    (void)base;
+    IMPORT_ENTER(NetDll_XNetStartup);
+    ctx.r3.u64 = 0;
+}
+
+PPC_FUNC(__imp__NetDll_XNetCleanup)
+{
+    (void)base;
+    IMPORT_ENTER(NetDll_XNetCleanup);
+    ctx.r3.u64 = 0;
+}
+
+// u32 XNetGetEthernetLinkStatus(caller) -> 0: no cable (Xenia).
+PPC_FUNC(__imp__NetDll_XNetGetEthernetLinkStatus)
+{
+    (void)base;
+    IMPORT_ENTER(NetDll_XNetGetEthernetLinkStatus);
+    ctx.r3.u64 = 0;
+}
+
+// u32 XNetGetTitleXnAddr(caller, XNADDR* addr) -> 4 (XNET_GET_XNADDR_STATIC), Xenia's values:
+// ina 127.0.0.1 (+0, network order), inaOnline 0 (+4), wPortOnline 0 (+8), abEnet six 0xCC
+// bytes (+0xA), abOnline 20 zero bytes (+0x10).
+PPC_FUNC(__imp__NetDll_XNetGetTitleXnAddr)
+{
+    (void)base;
+    IMPORT_ENTER(NetDll_XNetGetTitleXnAddr);
+    const uint32_t addr = ctx.r4.u32;
+    if (addr != 0)
+    {
+        GuestMemory::Write32(addr + 0, 0x7F000001);
+        GuestMemory::Write32(addr + 4, 0);
+        GuestMemory::Write16(addr + 8, 0);
+        for (uint32_t i = 0; i < 6; i++)
+            GuestMemory::Write8(addr + 0xA + i, 0xCC);
+        for (uint32_t i = 0; i < 20; i++)
+            GuestMemory::Write8(addr + 0x10 + i, 0);
+    }
+    ctx.r3.u64 = 4;
+}
+
+// int WSAGetLastError() -> WSAENETDOWN (10050): the error every failing Winsock call stands for.
+PPC_FUNC(__imp__NetDll_WSAGetLastError)
+{
+    (void)base;
+    IMPORT_ENTER(NetDll_WSAGetLastError);
+    ctx.r3.u64 = 10050;
+}
+
+// u32 inet_addr(const char* text): dotted-quad parse to a network-order address (the value
+// the guest stores, big-endian like the console); INADDR_NONE (0xFFFFFFFF) if malformed, 0
+// for an empty string (Xenia).
+PPC_FUNC(__imp__NetDll_inet_addr)
+{
+    IMPORT_ENTER(NetDll_inet_addr);
+    const uint32_t text = ctx.r3.u32;
+    if (text == 0)
+    {
+        ctx.r3.u64 = 0xFFFFFFFF;
+        return;
+    }
+    const char* p = reinterpret_cast<const char*>(base + text);
+    if (*p == 0)
+    {
+        ctx.r3.u64 = 0;
+        return;
+    }
+    uint32_t result = 0;
+    for (int part = 0; part < 4; part++)
+    {
+        uint32_t v = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 4)
+            v = v * 10 + uint32_t(*p++ - '0'), digits++;
+        if (digits == 0 || v > 255 || (part < 3 ? *p++ != '.' : *p != 0))
+        {
+            ctx.r3.u64 = 0xFFFFFFFF;
+            return;
+        }
+        result = result << 8 | v;
+    }
+    ctx.r3.u64 = result;
+}
+
+// u32 XamAlloc(u32 flags, u32 size, u32* out) -> X_ERROR_SUCCESS with *out = a zeroed guest
+// block, or X_ERROR_NOT_ENOUGH_MEMORY (8); void XamFree(void*) (Xenia: system heap). The
+// caller sub_82CD1818 asks for 1088 bytes with flags 0, tests the result (< 0) and frees the
+// block with XamFree.
+PPC_FUNC(__imp__XamAlloc)
+{
+    (void)base;
+    IMPORT_ENTER(XamAlloc);
+    const uint32_t size = ctx.r4.u32, out = ctx.r5.u32;
+    const uint32_t block = GuestMemory::Alloc(size == 0 ? 1 : size, 16);
+    if (out != 0)
+        GuestMemory::Write32(out, block);
+    ctx.r3.u64 = block != 0 ? Xam::X_ERROR_SUCCESS : 8;
+}
+
+PPC_FUNC(__imp__XamFree)
+{
+    (void)base;
+    IMPORT_ENTER(XamFree);
+    if (ctx.r3.u32 != 0 && GuestMemory::Free(ctx.r3.u32) == 0)
+        LOG_KERNEL(WARN, "XamFree: 0x%08X is not an XamAlloc block (lr=%08X)", ctx.r3.u32, uint32_t(ctx.lr));
 }
