@@ -28,6 +28,7 @@
 // +16 data pointer.
 
 #include "xui_pc_settings.h"
+#include "xui_menu_input.h"
 
 #include "guest_memory.h"
 #include "log.h"
@@ -302,6 +303,8 @@ void XuiPcSettingsSceneCreated(const std::string& file, uint32_t scene, PPCConte
 PPC_FUNC(sub_82C86090)
 {
     const uint32_t handle = ctx.r3.u32, msg = ctx.r4.u32;
+    if (msg != 0)
+        XuiMenuMessage(handle, PPC_LOAD_U32(msg + 4));
     if (g_scene == 0 || msg == 0)
     {
         __imp__sub_82C86090(ctx, base);

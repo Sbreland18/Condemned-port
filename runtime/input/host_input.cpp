@@ -1,5 +1,6 @@
 #include "host_input.h"
 #include "log.h"
+#include "port_config.h"
 
 #include <SDL3/SDL.h>
 
@@ -300,11 +301,23 @@ Kernel::PadState HostInput::ReadKeyboardMouse(uint64_t now_ns)
     const SDL_MouseButtonFlags mouse = m_captured ? SDL_GetMouseState(nullptr, nullptr) : 0;
     // Alt+Enter toggles borderless fullscreen (presenter.cpp): Enter held with Alt is not a press.
     const bool alt = keys[SDL_SCANCODE_LALT] || keys[SDL_SCANCODE_RALT];
+    // In menus the MenuBack inputs are B and nothing else (Escape is also Start by default).
+    const bool menu = Port::MenuActive();
+    auto is_menu_back = [&](const Binding& x) {
+        for (const Binding& m : m_bindings.list)
+            if (m.control == Control::MenuBack && m.mouse == x.mouse && m.code == x.code)
+                return true;
+        return false;
+    };
     for (const Binding& b : m_bindings.list)
     {
         if (!b.mouse && alt && (b.code == SDL_SCANCODE_RETURN || b.code == SDL_SCANCODE_KP_ENTER))
             continue;
-        if (b.mouse ? (mouse & SDL_BUTTON_MASK(b.code)) != 0 : keys[b.code])
+        if (!(b.mouse ? (mouse & SDL_BUTTON_MASK(b.code)) != 0 : keys[b.code]))
+            continue;
+        if (b.control == Control::MenuBack)
+            held[size_t(Control::B)] |= menu;
+        else if (!menu || !is_menu_back(b))
             held[size_t(b.control)] = true;
     }
     for (size_t c = 0; c < std::size(kControlButtons); c++)

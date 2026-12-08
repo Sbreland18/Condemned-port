@@ -13,7 +13,7 @@ namespace
     constexpr const char* kControlNames[size_t(Control::Count)] = {
         "A", "B", "X", "Y", "LB", "RB", "LeftStickClick", "RightStickClick", "Start", "Back",
         "DpadUp", "DpadDown", "DpadLeft", "DpadRight", "LeftTrigger", "RightTrigger",
-        "MoveForward", "MoveBack", "MoveLeft", "MoveRight", "Walk", "LookUp", "LookDown", "LookLeft", "LookRight",
+        "MoveForward", "MoveBack", "MoveLeft", "MoveRight", "Walk", "LookUp", "LookDown", "LookLeft", "LookRight", "MenuBack",
     };
     constexpr const char* kMouseButtonNames[] = {"", "Mouse Left", "Mouse Middle", "Mouse Right", "Mouse X1", "Mouse X2"};
 
@@ -53,6 +53,10 @@ LookUp =
 LookDown =
 LookLeft =
 LookRight =
+
+# Menus: these go back a screen (as B) while a menu is up, instead of what else they are bound
+# to; in the game Escape stays Start, which opens the pause menu.
+MenuBack = Escape
 
 # Mouse aim. direct: each mouse count turns the camera by 0.066 degrees times
 # MouseSensitivity (no dead zone, no acceleration). stick: the mouse drives the right stick

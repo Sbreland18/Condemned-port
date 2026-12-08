@@ -60,6 +60,11 @@ namespace Port
     // True and `on` set when a request is pending (cleared by the call).
     bool TakeBorderlessRequest(bool& on);
 
+    // A menu has the focus (patches/xui_menu_input.cpp): the input layer then turns the
+    // MenuBack keys (bindings.ini; Escape) into the B button, so they go back a screen.
+    void SetMenuActive(bool active);
+    bool MenuActive();
+
     // Back-buffer width for `aspect` (or, when it is 0, for display_width : display_height),
     // rounded to a multiple of 32 pixels: from 1280 (16:9) to 2560 (32:9). Call after
     // LoadConfig and before the title starts; the headless runner keeps 1280.

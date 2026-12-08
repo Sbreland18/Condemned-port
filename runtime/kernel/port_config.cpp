@@ -21,6 +21,7 @@ namespace Port
         std::string g_xui_schema_names, g_xui_schema_out; // set before the title starts
         std::string g_config_path;                         // set by LoadConfig
         std::atomic<int> g_borderless_request{-1};         // -1 none, else 0 / 1
+        std::atomic<bool> g_menu_active{false};
 
         constexpr char kDefaultFile[] = R"(# Condemned PC port graphics and frame-rate options. Edit and restart the game, or change them
 # in the game: Options > PC Settings (saved here).
@@ -274,6 +275,16 @@ BackgroundFrameRate = 30
             return false;
         on = r != 0;
         return true;
+    }
+
+    void SetMenuActive(bool active)
+    {
+        g_menu_active = active;
+    }
+
+    bool MenuActive()
+    {
+        return g_menu_active.load();
     }
 
     const Config& Config::Get()

@@ -21,6 +21,7 @@
 
 #include "log.h"
 #include "port_config.h"
+#include "xui_menu_input.h"
 #include "xui_pc_settings.h"
 
 #include <ppc_recomp_shared.h>
@@ -75,6 +76,7 @@ PPC_FUNC(sub_82C92B40)
     if (int32_t(ctx.r3.u32) >= 0 && out != 0 && PPC_LOAD_U32(out) != 0)
     {
         const uint64_t result = ctx.r3.u64;
+        XuiMenuSceneCreated(FileName(file, base), PPC_LOAD_U32(out));
         XuiPcSettingsSceneCreated(FileName(file, base), PPC_LOAD_U32(out), ctx, base);
         ctx.r3.u64 = result;
     }

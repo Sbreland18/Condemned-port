@@ -11,6 +11,7 @@ enum class Control : uint8_t
     A, B, X, Y, LeftShoulder, RightShoulder, LeftThumb, RightThumb, Start, Back,
     DpadUp, DpadDown, DpadLeft, DpadRight, LeftTrigger, RightTrigger,
     MoveForward, MoveBack, MoveLeft, MoveRight, Walk, LookUp, LookDown, LookLeft, LookRight,
+    MenuBack, // B while a menu is up (Port::MenuActive), else nothing of its own
     Count
 };
 

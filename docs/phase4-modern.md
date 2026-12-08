@@ -378,5 +378,26 @@ each run):
 - Pause menu (in a level, Esc, then A on Options): the same Options page with the button, the
   page opens (`PC Settings page open: 7 of 7 rows`), frame rate limit right: `-> 30`; the
   capture shows the page over the paused level.
-- Keyboard note: in these menus A is Space and B is C (input.ini defaults; Escape and Return
-  are Start, which closes the pause menu).
+
+### Escape goes back a screen
+
+`bindings.ini` has a new control, `MenuBack = Escape` (the default; a file without the line
+gets it). While a menu has the focus, its inputs act as B (back) and nothing else; otherwise
+they do what else they are bound to, so in the game Escape is still Start and opens the pause
+menu. A is Space, as before.
+
+Which screen is in front (`patches/xui_menu_input.cpp`): XUI gives the focus to a scene before
+one of its elements (message 12 to the scene's handle), seen for every change: the main menu,
+the loading screen, HUDScene when the level starts, inGameMenu on pause, HUDScene on resume.
+Each scene's kind comes from its file name when XuiSceneCreate returns: HUDScene, the logos,
+attract mode, the video player, the loading screen and the credits are not menus; all other
+scenes are. The log says `Menu input on: Escape goes back (frontEndMenu.xur has the focus)` /
+`Menu input off (HUDScene.xur has the focus)`.
+
+Verified with scripted keys:
+
+- Main menu > Options > PC Settings, then Escape, Escape: back to Options (PC Settings still
+  highlighted), then the main menu; Escape on the main menu does nothing (it has no Back).
+- In a level: Escape opens the pause menu (`Menu input on ... inGameMenu.xur`); Options,
+  then Escape: back to the pause menu; Escape again resumes (`Menu input off (HUDScene.xur
+  has the focus)`); Escape again pauses.
