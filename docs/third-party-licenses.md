@@ -20,6 +20,18 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   submodule, re-run `runtime/thirdparty/ffmpeg_build/configure.cmd`, rebuild.
 - Used by `runtime/audio/xma_codec.cpp` (see `docs/phase3-playable.md`, XMA decoding).
 
+## Dear ImGui (performance overlay)
+
+- Source: <https://github.com/ocornut/imgui>, submodule `runtime/thirdparty/imgui`, shallow,
+  pinned to release tag `v1.93.1` (commit 1ddd7ee13d12cf2663ca175141e38398fab39711).
+- License: MIT (`LICENSE.txt` in the submodule). Ship its copyright and permission notice with
+  binary builds.
+- What is built: the core (`imgui.cpp`, `imgui_draw.cpp`, `imgui_tables.cpp`,
+  `imgui_widgets.cpp`) as `CondemnedImGui`, and the D3D12 backend
+  (`backends/imgui_impl_dx12.cpp`) as `CondemnedImGuiD3D12`, unmodified, with warnings off.
+- Used by `runtime/gpu/perf_overlay.cpp` and the D3D12 device's overlay pass (see
+  `docs/phase4-modern.md`, performance overlay).
+
 ## Other submodules
 
 SDL3 (`runtime/thirdparty/SDL`, zlib license), XenonRecomp and XenosRecomp (`tools/`, MIT,

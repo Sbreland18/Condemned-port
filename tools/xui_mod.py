@@ -597,6 +597,7 @@ PC_ROWS = [
     ('PC_BackgroundFps', 'list', 'Background frame rate'),
     ('PC_HDR', 'check', 'HDR output *'),
     ('PC_Aspect', 'list', 'Aspect ratio *'),
+    ('PC_PerfOverlay', 'check', 'Performance overlay'),
     ('PC_Effects', 'button', 'Effects', FX_SCENE),
 ]
 PC_NOTE = '* Applies after restarting the game'

@@ -13,3 +13,7 @@
 	path = runtime/thirdparty/FFmpeg
 	url = https://github.com/FFmpeg/FFmpeg.git
 	shallow = true
+[submodule "runtime/thirdparty/imgui"]
+	path = runtime/thirdparty/imgui
+	url = https://github.com/ocornut/imgui.git
+	shallow = true

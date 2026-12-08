@@ -65,6 +65,10 @@ CameraShake = on
 DamageBlur = on
 Bloom = on
 Letterbox = on
+
+# Performance overlay in the top-left corner: frame rate, frame times, 1% and 0.1% lows, video
+# memory. F3 shows or hides it while playing.
+PerformanceOverlay = off
 )";
 
         std::string Trim(const std::string& s)
@@ -195,6 +199,8 @@ Letterbox = on
                     ok = ParseBool(value, c.bloom);
                 else if (Is(name, "Letterbox"))
                     ok = ParseBool(value, c.letterbox);
+                else if (Is(name, "PerformanceOverlay"))
+                    ok = ParseBool(value, c.performance_overlay);
                 else
                 {
                     LOG_PATCH(WARN, "%s:%d: unknown setting \"%s\"", source, number, name.c_str());

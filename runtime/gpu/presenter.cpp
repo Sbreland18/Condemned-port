@@ -11,6 +11,7 @@
 Presenter::~Presenter()
 {
     m_device.reset();
+    m_overlay.reset(); // after the device: its Dear ImGui backend needs the context
     if (m_window != nullptr)
         SDL_DestroyWindow(m_window);
 }
@@ -50,6 +51,7 @@ bool Presenter::Init(uint32_t width, uint32_t height, bool gpu_validation)
     m_device = Rhi::CreateDevice(Rhi::Backend::D3D12, desc);
     if (m_device == nullptr)
         return false;
+    m_overlay = std::make_unique<PerfOverlay>(*m_device);
     m_title_time_ns = SDL_GetTicksNS();
     m_init_time_ns = SDL_GetTicksNS();
     if (Port::Config::Get().borderless)
@@ -83,6 +85,12 @@ bool Presenter::PumpEvents(const std::function<void(const SDL_Event&)>& on_event
              ((e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT) != 0)))
         {
             SetBorderless((SDL_GetWindowFlags(m_window) & SDL_WINDOW_FULLSCREEN) == 0);
+            continue;
+        }
+        // F3: performance overlay on or off for this session (graphics.ini PerformanceOverlay).
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.scancode == SDL_SCANCODE_F3 && m_overlay != nullptr)
+        {
+            m_overlay->Toggle();
             continue;
         }
         if (on_event)
@@ -128,6 +136,7 @@ void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
         m_device->CaptureNextPresent(path);
         m_capture_seconds.pop_back();
     }
+    m_overlay->OnFrame(SDL_GetTicksNS());
     // VSync on (graphics.ini): present on the host's vertical blank, like the console's swap.
     // Off: at once (tearing where supported).
     if (m_device->EndFrame(frame, Port::Config::Get().vsync ? 1 : 0))

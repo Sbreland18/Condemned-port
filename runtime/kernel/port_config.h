@@ -42,6 +42,9 @@ namespace Port
         // camera kick when hit, the blur and distortion of melee hits, bloom, and the black
         // bars of scripted scenes. On = the game's own behaviour.
         bool head_bob = true, camera_shake = true, damage_blur = true, bloom = true, letterbox = true;
+        // Performance overlay (runtime/gpu/perf_overlay.h): frame rate, frame-time graph, 1% and
+        // 0.1% lows, video memory. F3 shows or hides it for the session.
+        bool performance_overlay = false;
 
         static const Config& Get();
     };

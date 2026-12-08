@@ -82,6 +82,23 @@ if(CONDEMNED_RHI_D3D12)
         target_compile_options(fmt PRIVATE -w)
     endif()
 
+    # Dear ImGui (runtime/thirdparty/imgui, submodule pinned to a release; MIT, see
+    # docs/third-party-licenses.md): the core, API-neutral, for the performance overlay; its
+    # D3D12 backend is compiled into CondemnedGpuD3D12's helper below. Third-party code: -w.
+    set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/imgui")
+    add_library(CondemnedImGui STATIC
+        "${IMGUI_DIR}/imgui.cpp"
+        "${IMGUI_DIR}/imgui_draw.cpp"
+        "${IMGUI_DIR}/imgui_tables.cpp"
+        "${IMGUI_DIR}/imgui_widgets.cpp"
+    )
+    target_include_directories(CondemnedImGui SYSTEM PUBLIC "${IMGUI_DIR}")
+    target_compile_options(CondemnedImGui PRIVATE -w)
+    add_library(CondemnedImGuiD3D12 STATIC "${IMGUI_DIR}/backends/imgui_impl_dx12.cpp")
+    target_include_directories(CondemnedImGuiD3D12 SYSTEM PUBLIC "${IMGUI_DIR}/backends")
+    target_link_libraries(CondemnedImGuiD3D12 PUBLIC CondemnedImGui PRIVATE d3d12 dxgi)
+    target_compile_options(CondemnedImGuiD3D12 PRIVATE -w)
+
     # D3D12 RHI backend: the only target that includes D3D12/DXGI headers or links their
     # libraries (CLAUDE.md §2, RHI boundary). A Vulkan backend would be a sibling target.
     add_library(CondemnedGpuD3D12 STATIC
@@ -92,12 +109,13 @@ if(CONDEMNED_RHI_D3D12)
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
-    target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel d3d12 dxgi dxguid)
+    target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel CondemnedImGuiD3D12 d3d12 dxgi dxguid)
 
     # API-neutral renderer: RHI backend selection, command processor, presenter.
     add_library(CondemnedGpu STATIC
         gpu/command_processor.cpp
         gpu/command_processor_draw.cpp
+        gpu/perf_overlay.cpp
         gpu/presenter.cpp
         gpu/scene_buffers.cpp
         gpu/rhi.cpp
@@ -105,7 +123,7 @@ if(CONDEMNED_RHI_D3D12)
     )
     target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     target_include_directories(CondemnedGpu SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
-    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuD3D12)
+    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuD3D12 CondemnedImGui)
 
     # Host input (SDL3): gamepads, keyboard and mouse behind Kernel::InputProvider.
     add_library(CondemnedInput STATIC input/bindings.cpp input/host_input.cpp)

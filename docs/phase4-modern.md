@@ -616,3 +616,53 @@ afterwards.
   - the alpha-tested chain-link fence is noisy, as expected for a 1-pixel lattice.
 - **Build.** `cmake --build build` reports no warnings, and `ctest --test-dir build` passes
   8 of 8.
+
+## Performance overlay (Dear ImGui)
+
+The first SDK is Dear ImGui. It draws the performance overlay that CLAUDE.md §5.5 lists:
+frame-time graph, 1% / 0.1% lows and a VRAM meter. The settings themselves stay in the game's
+own menus (PC Settings), as decided for the native menu.
+
+- **Version.** `runtime/thirdparty/imgui`, a submodule pinned to `v1.93.1`. The licence is
+  recorded in `docs/third-party-licenses.md`.
+- **Switching it on.** `graphics.ini` `PerformanceOverlay = on`, or the "Performance overlay"
+  row on the PC Settings page. F3 shows or hides it for the session. A change of the setting
+  cancels an earlier F3.
+- **Contents.** Shown in the top-left corner (`runtime/gpu/perf_overlay.cpp`):
+  - frame rate and frame time, averaged over the last second;
+  - 1% and 0.1% lows: 1000 divided by the 99th and 99.9th percentile frame time of the last
+    10 s;
+  - the last 240 frame times as a graph;
+  - video memory in use by the game and its budget (`IDXGIAdapter3::QueryVideoMemoryInfo`,
+    local segment);
+  - the adapter name.
+
+  A frame time is the time between two presents, so VSync and the frame-rate limit count.
+  The values refresh twice a second. The text scales with the window height (1.0 up to
+  780 px).
+- **Drawing (RHI boundary).** The overlay module is API-neutral. It uses Dear ImGui's core
+  and three new `Rhi::Device` calls: `InitOverlay`, `BeginOverlayFrame` and `SetOverlay`, plus
+  `QueryVideoMemory`. The D3D12 device does the following:
+  - initialises the Dear ImGui DX12 backend with descriptors from the last 16 slots of its
+    bindless heap (reserved for it);
+  - renders the draw data into a transparent R8G8B8A8 target of the window's size;
+  - restores its own root signature;
+  - blends the target over the back buffer.
+
+  With HDR10 output the blend pass places the overlay's colours at paper white (PQ /
+  Rec.2020), like the picture's SDR white. The overlay pipeline goes through `CreatePipeline`,
+  so the pipeline manifest records it.
+
+Verified (HDR10 display, 240 nits paper white):
+
+- **Overlay on.** With `PerformanceOverlay = on` the main menu shows the overlay: `139 fps
+  7.20 ms`, `1% low 58 0.1% low 56`, the graph, `VRAM 73 / 11316 MB` and the adapter. The log
+  has `Performance overlay on (Dear ImGui 1.93.1)`. The colours are right in HDR.
+- **F3.** Pressing F3 hides the overlay.
+- **PC Settings.** Main menu > Options > PC Settings lists "Performance overlay" after Aspect
+  ratio, and the page still fits. Selecting it logs `Graphics settings: PerformanceOverlay =
+  on saved to ...graphics.ini` and `PC Settings: PC_PerfOverlay -> on`, and the overlay
+  appears at once.
+- **Menu frame pacing.** The graph shows a regular frame-time spike in the menus, which the
+  1% low (58 against a 139 average) reflects. This is the menu's own pacing as presented.
+  The overlay only makes it visible; it is not caused by it.

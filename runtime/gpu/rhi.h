@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+struct ImDrawData; // Dear ImGui (runtime/thirdparty/imgui), for the overlay
+
 namespace Rhi
 {
     struct NativeWindow
@@ -227,6 +229,24 @@ namespace Rhi
         // first_vertex / base_vertex are added to the generated or fetched index.
         virtual void Draw(uint32_t vertex_count, uint32_t first_vertex = 0) = 0;
         virtual void DrawIndexed(uint32_t index_count, int32_t base_vertex = 0) = 0;
+
+        // Overlay drawn over the presented picture (runtime/gpu/perf_overlay.h), with Dear
+        // ImGui: its context is current on the calling thread (the GPU thread). InitOverlay
+        // once; BeginOverlayFrame before each ImGui::NewFrame (sets the display size to the
+        // window's); SetOverlay hands the next EndFrame the frame's draw data (nullptr: none).
+        // HDR10 output places the overlay's colours at paper white. Backends without one
+        // return false from InitOverlay.
+        virtual bool InitOverlay() { return false; }
+        virtual void BeginOverlayFrame() {}
+        virtual void SetOverlay(ImDrawData* draw_data) { (void)draw_data; }
+
+        // Video memory in use by this process and the budget the OS gives it (bytes, the
+        // adapter's local memory). False if unknown.
+        virtual bool QueryVideoMemory(uint64_t& used, uint64_t& budget)
+        {
+            (void)used, (void)budget;
+            return false;
+        }
     };
 
     // RAII debug marker: the RHI-level PIXScopedEvent.

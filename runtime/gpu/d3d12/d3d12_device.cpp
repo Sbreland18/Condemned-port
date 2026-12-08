@@ -31,6 +31,9 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <imgui.h>
+#include <imgui_impl_dx12.h>
+
 using Microsoft::WRL::ComPtr;
 
 namespace
@@ -41,6 +44,7 @@ namespace
     constexpr uint64_t kUploadRingSize = 64ull << 20;   // per frame in flight
     constexpr uint32_t kDepthStencilViewCount = 64;
     constexpr uint32_t kShaderViewCount = 16384;        // bindless texture views
+    constexpr uint32_t kOverlayViewCount = 16;          // the heap's last views: Dear ImGui's textures
     constexpr uint32_t kSamplerCount = 256;
     constexpr uint32_t kRenderTargetViewCount = 256;    // back buffers + render target textures
 
@@ -243,13 +247,18 @@ float4 main(V i) : SV_Target
     // SDR white is placed at g_PaperWhite nits; luminance above a knee (0.75) is expanded
     // smoothly so that full white reaches g_Peak nits (highlights: lamps, muzzle flashes), with
     // the colour's ratios kept. Then Rec.709 -> Rec.2020 primaries and the ST.2084 (PQ) curve.
-    constexpr char kBlitPixelHdr[] = R"HLSL(
+    constexpr char kPq[] = R"HLSL(
 float3 Pq(float3 nits)
 {
     const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
     float3 y = pow(saturate(nits / 10000.0), m1);
     return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
 }
+static const float3x3 kRec709To2020 = float3x3(0.6274040, 0.3292820, 0.0433136,
+                                               0.0690970, 0.9195400, 0.0113612,
+                                               0.0163916, 0.0880132, 0.8955950);
+)HLSL";
+    constexpr char kBlitPixelHdr[] = R"HLSL(
 float4 main(V i) : SV_Target
 {
     float3 sdr = saturate(g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb);
@@ -260,10 +269,28 @@ float4 main(V i) : SV_Target
     float ratio = max(g_Peak / g_PaperWhite, 1.0);
     float boost = 1.0 + (ratio - 1.0) * t * t;
     float3 nits = lin * g_PaperWhite * boost;
-    const float3x3 to2020 = float3x3(0.6274040, 0.3292820, 0.0433136,
-                                     0.0690970, 0.9195400, 0.0113612,
-                                     0.0163916, 0.0880132, 0.8955950);
-    return float4(Pq(max(mul(to2020, nits), 0.0)), 1.0);
+    return float4(Pq(max(mul(kRec709To2020, nits), 0.0)), 1.0);
+}
+)HLSL";
+
+    // The overlay (Dear ImGui, drawn into a transparent R8G8B8A8 target: colour premultiplied
+    // by coverage) blended over the presented picture. HDR10: its colours at paper white, like
+    // the picture's SDR white, without the highlight expansion.
+    constexpr char kOverlayPixel[] = R"HLSL(
+float4 main(V i) : SV_Target
+{
+    float4 c = g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv);
+    return c.a > 0.0 ? float4(saturate(c.rgb / c.a), c.a) : 0.0;
+}
+)HLSL";
+    constexpr char kOverlayPixelHdr[] = R"HLSL(
+float4 main(V i) : SV_Target
+{
+    float4 c = g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv);
+    if (c.a <= 0.0)
+        return 0.0;
+    float3 nits = pow(saturate(c.rgb / c.a), 2.2) * g_PaperWhite;
+    return float4(Pq(max(mul(kRec709To2020, nits), 0.0)), c.a);
 }
 )HLSL";
 
@@ -310,6 +337,8 @@ float4 main(V i) : SV_Target
             if (m_prebuild.joinable())
                 m_prebuild.join();
             WaitIdle();
+            if (m_overlay_ready)
+                ImGui_ImplDX12_Shutdown();
             SavePipelineLibrary();
             if (m_fence_event != nullptr)
                 CloseHandle(m_fence_event);
@@ -430,6 +459,61 @@ float4 main(V i) : SV_Target
 
         std::string AdapterName() const override { return m_adapter_name; }
 
+        // Overlay: Dear ImGui's DX12 backend draws into m_overlay_target with its own root
+        // signature and pipeline, using views from the last kOverlayViewCount slots of the
+        // bindless heap (bound for the whole frame); the target is then blended over the back
+        // buffer by m_overlay_blit (SDR or HDR10 output).
+        bool InitOverlay() override
+        {
+            if (m_overlay_ready)
+                return true;
+            ImGui_ImplDX12_InitInfo info;
+            info.Device = m_device.Get();
+            info.CommandQueue = m_queue.Get();
+            info.NumFramesInFlight = int(kFramesInFlight);
+            info.RTVFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            info.DSVFormat = DXGI_FORMAT_UNKNOWN;
+            info.UserData = this;
+            info.SrvDescriptorHeap = m_srv_heap.Get();
+            info.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo* i, D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu) {
+                static_cast<D3D12Device*>(i->UserData)->AllocOverlayView(*cpu, *gpu);
+            };
+            info.SrvDescriptorFreeFn = [](ImGui_ImplDX12_InitInfo* i, D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE) {
+                static_cast<D3D12Device*>(i->UserData)->FreeOverlayView(cpu);
+            };
+            if (!CreateOverlayPipeline())
+                return false;
+            if (!ImGui_ImplDX12_Init(&info))
+            {
+                LOG_GPU(ERROR, "D3D12: Dear ImGui DX12 backend initialisation failed; no overlay");
+                return false;
+            }
+            m_overlay_ready = true;
+            return true;
+        }
+
+        void BeginOverlayFrame() override
+        {
+            if (!m_overlay_ready)
+                return;
+            ImGui_ImplDX12_NewFrame();
+            ImGui::GetIO().DisplaySize = ImVec2(float(m_width), float(m_height));
+        }
+
+        void SetOverlay(ImDrawData* draw_data) override { m_overlay_data = m_overlay_ready ? draw_data : nullptr; }
+
+        bool QueryVideoMemory(uint64_t& used, uint64_t& budget) override
+        {
+            if (m_adapter3 == nullptr && FAILED(m_factory->EnumAdapterByLuid(m_device->GetAdapterLuid(), IID_PPV_ARGS(&m_adapter3))))
+                return false;
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if (FAILED(m_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+                return false;
+            used = info.CurrentUsage;
+            budget = info.Budget;
+            return true;
+        }
+
         bool EndFrame(Rhi::Texture* present, uint32_t sync_interval) override
         {
             if (!EnsureOpen())
@@ -464,6 +548,9 @@ float4 main(V i) : SV_Target
                     SetConstants(Rhi::ConstantBlock::Shared, &constants, sizeof(constants));
                     m_list->DrawInstanced(3, 1, 0, 0);
                 }
+                if (m_overlay_data != nullptr && m_overlay_data->CmdListsCount > 0)
+                    DrawOverlay(rtv);
+                m_overlay_data = nullptr;
                 if (!m_capture_path.empty())
                 {
                     Barrier(back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1088,7 +1175,7 @@ float4 main(V i) : SV_Target
             for (const auto& [s, index] : t.views)
                 if (s == swizzle)
                     return index;
-            if (m_srv_next >= kShaderViewCount)
+            if (m_srv_next >= kShaderViewCount - kOverlayViewCount)
             {
                 LOG_GPU(ERROR, "D3D12: out of bindless texture views");
                 return 0;
@@ -1557,6 +1644,20 @@ float4 main(V i) : SV_Target
 
         // Open the frame's command list if it is not recording: wait until the frame slot's
         // previous use has finished, then reset its allocator and upload ring.
+        // Descriptor heaps, root signature and the bindless tables (at the start of a frame, and
+        // after Dear ImGui has drawn with its own root signature).
+        void BindRootState()
+        {
+            ID3D12DescriptorHeap* heaps[] = {m_srv_heap.Get(), m_sampler_heap.Get()};
+            m_list->SetDescriptorHeaps(2, heaps);
+            m_list->SetGraphicsRootSignature(m_root_signature.Get());
+            const D3D12_GPU_DESCRIPTOR_HANDLE srv = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
+            m_list->SetGraphicsRootDescriptorTable(kRootTextures2D, srv);
+            m_list->SetGraphicsRootDescriptorTable(kRootTextures3D, srv);
+            m_list->SetGraphicsRootDescriptorTable(kRootTexturesCube, srv);
+            m_list->SetGraphicsRootDescriptorTable(kRootSamplers, m_sampler_heap->GetGPUDescriptorHandleForHeapStart());
+        }
+
         bool EnsureOpen()
         {
             if (m_open)
@@ -1570,14 +1671,7 @@ float4 main(V i) : SV_Target
             f.overflow.clear();
             m_open = true;
             PIXBeginEvent(m_list.Get(), "Frame");
-            ID3D12DescriptorHeap* heaps[] = {m_srv_heap.Get(), m_sampler_heap.Get()};
-            m_list->SetDescriptorHeaps(2, heaps);
-            m_list->SetGraphicsRootSignature(m_root_signature.Get());
-            const D3D12_GPU_DESCRIPTOR_HANDLE srv = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
-            m_list->SetGraphicsRootDescriptorTable(kRootTextures2D, srv);
-            m_list->SetGraphicsRootDescriptorTable(kRootTextures3D, srv);
-            m_list->SetGraphicsRootDescriptorTable(kRootTexturesCube, srv);
-            m_list->SetGraphicsRootDescriptorTable(kRootSamplers, m_sampler_heap->GetGPUDescriptorHandleForHeapStart());
+            BindRootState();
             m_current_rt = nullptr;
             m_current_depth = nullptr;
             m_current_pipeline = nullptr;
@@ -1745,12 +1839,109 @@ float4 main(V i) : SV_Target
             return true;
         }
 
+        void AllocOverlayView(D3D12_CPU_DESCRIPTOR_HANDLE& cpu, D3D12_GPU_DESCRIPTOR_HANDLE& gpu)
+        {
+            uint32_t n = 0;
+            while (n < kOverlayViewCount && (m_overlay_views & (1u << n)) != 0)
+                n++;
+            if (n == kOverlayViewCount)
+            {
+                LOG_GPU(ERROR, "D3D12: out of overlay texture views (%u); the overlay shows a black texture", kOverlayViewCount);
+                cpu = CpuHandle(m_srv_heap.Get(), m_srv_size, 0); // index 0: the black texture
+                gpu = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
+                return;
+            }
+            m_overlay_views |= 1u << n;
+            const uint32_t index = kShaderViewCount - kOverlayViewCount + n;
+            cpu = CpuHandle(m_srv_heap.Get(), m_srv_size, index);
+            gpu = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += uint64_t(index) * m_srv_size;
+        }
+
+        void FreeOverlayView(D3D12_CPU_DESCRIPTOR_HANDLE cpu)
+        {
+            const size_t start = m_srv_heap->GetCPUDescriptorHandleForHeapStart().ptr;
+            const size_t index = (cpu.ptr - start) / m_srv_size;
+            if (index >= kShaderViewCount - kOverlayViewCount && index < kShaderViewCount)
+                m_overlay_views &= ~(1u << (index - (kShaderViewCount - kOverlayViewCount)));
+        }
+
+        bool CreateOverlayPipeline()
+        {
+            std::vector<uint8_t> vs, ps;
+            std::string error;
+            if (!Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitVertex, false, vs, error) ||
+                !Rhi::CompileD3D12Shader(std::string(kBlitCommon) + (m_hdr ? std::string(kPq) + kOverlayPixelHdr : std::string(kOverlayPixel)),
+                                         true, ps, error))
+            {
+                LOG_GPU(ERROR, "D3D12: overlay shader compilation failed: %s", error.c_str());
+                return false;
+            }
+            Rhi::PipelineDesc pd;
+            pd.vertex_shader = &vs;
+            pd.pixel_shader = &ps;
+            pd.color_format = m_hdr ? Rhi::Format::R10G10B10A2_UNORM : Rhi::Format::R8G8B8A8_UNORM;
+            pd.blend = true;
+            pd.src = Rhi::BlendFactor::SrcAlpha;
+            pd.dst = Rhi::BlendFactor::InvSrcAlpha;
+            pd.src_alpha = Rhi::BlendFactor::Zero;
+            pd.dst_alpha = Rhi::BlendFactor::One;
+            auto pipeline = CreatePipeline(pd);
+            if (pipeline == nullptr)
+                return false;
+            m_overlay_blit = static_cast<D3D12Pipeline&>(*pipeline).state;
+            return true;
+        }
+
+        // Within EndFrame's present pass: the overlay into its target, then blended onto the
+        // back buffer (render target view back_rtv, in the render-target state).
+        void DrawOverlay(D3D12_CPU_DESCRIPTOR_HANDLE back_rtv)
+        {
+            PIXScopedEvent event(m_list.Get(), "Overlay");
+            if (m_overlay_target == nullptr || m_overlay_target->Width() != m_width || m_overlay_target->Height() != m_height)
+            {
+                Rhi::TextureDesc td;
+                td.width = m_width;
+                td.height = m_height;
+                td.format = Rhi::Format::R8G8B8A8_UNORM;
+                td.render_target = true;
+                td.name = "overlay";
+                m_overlay_target = CreateTexture(td);
+                if (m_overlay_target == nullptr)
+                    return;
+            }
+            auto& target = static_cast<D3D12Texture&>(*m_overlay_target);
+            Use(target, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(uint32_t(target.rtv));
+            const float clear[4] = {0, 0, 0, 0};
+            m_list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            ImGui_ImplDX12_RenderDrawData(m_overlay_data, m_list.Get());
+            BindRootState(); // Dear ImGui set its own root signature
+            m_current_pipeline = nullptr;
+            const struct
+            {
+                uint32_t texture, sampler;
+                float paper_white, peak;
+            } constants{TextureIndex(*m_overlay_target, Rhi::Swizzle{}), 0 /* point clamp */, m_paper_white, m_peak};
+            TransitionPending();
+            m_list->OMSetRenderTargets(1, &back_rtv, FALSE, nullptr);
+            const D3D12_VIEWPORT vp{0.0f, 0.0f, float(m_width), float(m_height), 0.0f, 1.0f};
+            const D3D12_RECT sc{0, 0, LONG(m_width), LONG(m_height)};
+            m_list->RSSetViewports(1, &vp);
+            m_list->RSSetScissorRects(1, &sc);
+            m_list->SetPipelineState(m_overlay_blit.Get());
+            m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            SetConstants(Rhi::ConstantBlock::Shared, &constants, sizeof(constants));
+            m_list->DrawInstanced(3, 1, 0, 0);
+        }
+
         bool CreateBlitPipeline()
         {
             std::vector<uint8_t> vs, ps;
             std::string error;
             if (!Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitVertex, false, vs, error) ||
-                !Rhi::CompileD3D12Shader(std::string(kBlitCommon) + (m_hdr ? kBlitPixelHdr : kBlitPixel), true, ps, error))
+                !Rhi::CompileD3D12Shader(std::string(kBlitCommon) + (m_hdr ? std::string(kPq) + kBlitPixelHdr : std::string(kBlitPixel)), true, ps, error))
             {
                 LOG_GPU(ERROR, "D3D12: present shader compilation failed: %s", error.c_str());
                 return false;
@@ -1936,6 +2127,13 @@ float4 main(V i) : SV_Target
         uint8_t m_stencil_ref = 0;
         uint32_t m_width = 0, m_height = 0;
         std::string m_adapter_name;
+        // Overlay (Dear ImGui).
+        bool m_overlay_ready = false;
+        uint32_t m_overlay_views = 0; // bit n: view kShaderViewCount - kOverlayViewCount + n in use
+        ImDrawData* m_overlay_data = nullptr;
+        std::unique_ptr<Rhi::Texture> m_overlay_target;
+        ComPtr<ID3D12PipelineState> m_overlay_blit;
+        ComPtr<IDXGIAdapter3> m_adapter3; // video memory queries
     };
 }
 
@@ -1954,5 +2152,7 @@ bool Rhi::CompileD3D12PresentShaders(std::string& error)
     std::vector<uint8_t> bytecode;
     return Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitVertex, false, bytecode, error) &&
            Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitPixel, true, bytecode, error) &&
-           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitPixelHdr, true, bytecode, error);
+           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kPq + kBlitPixelHdr, true, bytecode, error) &&
+           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kOverlayPixel, true, bytecode, error) &&
+           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kPq + kOverlayPixelHdr, true, bytecode, error);
 }

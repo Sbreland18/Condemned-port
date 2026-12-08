@@ -83,7 +83,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 12> g_rows = {{
+    std::array<Row, 13> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -91,6 +91,7 @@ namespace
         {kPcPage, "PC_BackgroundFps", "BackgroundFrameRate", true, {}},
         {kPcPage, "PC_HDR", "HDR", false, {}},
         {kPcPage, "PC_Aspect", "AspectRatio", true, {}},
+        {kPcPage, "PC_PerfOverlay", "PerformanceOverlay", false, {}},
         {kEffectsPage, "FX_HeadBob", "HeadBob", false, {}},
         {kEffectsPage, "FX_CameraShake", "CameraShake", false, {}},
         {kEffectsPage, "FX_DamageBlur", "DamageBlur", false, {}},
@@ -171,6 +172,8 @@ namespace
             return c.bloom;
         if (strcmp(row.setting, "Letterbox") == 0)
             return c.letterbox;
+        if (strcmp(row.setting, "PerformanceOverlay") == 0)
+            return c.performance_overlay;
         return c.hdr;
     }
 

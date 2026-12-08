@@ -4,6 +4,7 @@
 // the frame's rendering and presents the texture the title resolved its frame to.
 
 #include "kernel_video.h"
+#include "perf_overlay.h"
 #include "rhi.h"
 
 #include <atomic>
@@ -48,6 +49,7 @@ public:
 
 private:
     SDL_Window* m_window = nullptr;
+    std::unique_ptr<PerfOverlay> m_overlay; // F3 / PerformanceOverlay
     std::unique_ptr<Rhi::Device> m_device;
     std::atomic<uint32_t> m_pending_width{0}, m_pending_height{0}; // resize requested by the main thread
     std::atomic<uint64_t> m_presented{0};
