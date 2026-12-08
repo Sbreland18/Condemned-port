@@ -73,7 +73,7 @@ from the title screen, Space starts New Game.
     (FL, FR, FC, LFE, BL, BR), 48 kHz. Converted to interleaved floats for the sink.
   - Category volume imports return Xenia's values (mask 0, volume 1.0).
 - Output: `runtime/audio/xaudio2_output.cpp`, an XAudio2 5.1 float source voice; XAudio2 mixes it
-  to the device layout. About 6 frames (32 ms) are kept queued. `--mute` keeps the output running
+  to the device layout (or the spatial backend, part 3 below). About 6 frames (32 ms) are kept queued. `--mute` keeps the output running
   at volume 0 (the ctest windowed runs use it). The headless runner has no output: the client
   thread paces itself at 187.5 callbacks a second and the frames are dropped (logged).
 - Checked: the callback runs at ~190/s, and the first non-silent frame arrives as wblogo.wmv
@@ -138,6 +138,33 @@ from the title screen, Space starts New Game.
   every second from 2.7 s through 40 s; with contexts never enabled it is 0 after the first
   movie. Dumped context output: continuous across frame boundaries (mean sample step at frame
   edges 208 vs 194 mid-frame), read offsets advance packet by packet to the loop end.
+## Audio: spatial output, dynamic range, focus mute (milestone 2, part 3)
+
+- `audio.ini` next to the executable (written with the defaults on first run;
+  `runtime/audio/audio_settings.cpp`): `Output = auto | spatial | xaudio2`,
+  `DynamicRange = home_theater | headphones | night`, `MuteOnFocusLoss = on | off`, `Volume`.
+- `runtime/audio/host_audio.cpp` is the sink the render driver sees. Each 256-sample frame goes
+  through the dynamic-range preset and the master gain, then to the backend.
+- Spatial backend (`runtime/audio/spatial_output.cpp`): an `ISpatialAudioClient` stream on the
+  default render device with six static objects (FrontLeft, FrontRight, FrontCenter,
+  LowFrequency, BackLeft, BackRight), mono float 48 kHz, category GameEffects, event-driven
+  on its own MTA thread from a 32-frame sample ring. The renderer turned on for the device
+  (Windows Sonic for Headphones, Dolby Atmos, DTS:X) places those speakers in 3D. If the stream
+  is invalidated (device or format change) it is reopened twice a second.
+  - Why a static bed and not per-emitter objects: the title positions and mixes its 3D sounds
+    to 5.1 in guest code (its XAudio engine) before the render driver hands the frame over, so
+    no emitter positions reach the host. Per-emitter objects would need hooks in that engine.
+  - `auto` uses it only when a spatial format is on (`GetMaxDynamicObjectCount() > 0`), else
+    XAudio2 (unchanged). `spatial` uses it whenever the client activates (Windows then renders
+    the bed as plain surround/stereo) and falls back to XAudio2 if it cannot.
+- Dynamic-range presets (`runtime/audio/dynamic_range.cpp`), a peak compressor linked across
+  the six channels plus make-up gain and a 0.98 ceiling (values are this port's choice):
+  home_theater = untouched; headphones = 2:1 above -20 dBFS, +4 dB, 10/200 ms; night = 4:1
+  above -30 dBFS, +10 dB, 5/300 ms, LFE at half level. Unit test `audio_dynamic_range`.
+- Master gain = `Volume`, x0 with `--mute`, x0 while the window is unfocused with
+  `MuteOnFocusLoss = on` (SDL focus events). Gain changes ramp over one frame (5.3 ms). The
+  title keeps running and its audio clock keeps advancing while muted.
+
 ## Portable saves (milestone 3)
 
 - Profile (`runtime/kernel/kernel_xam_user.cpp`): one local profile signed in as user 0, as

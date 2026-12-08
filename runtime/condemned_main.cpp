@@ -19,7 +19,7 @@
 #include "log.h"
 #include "presenter.h"
 #include "runner.h"
-#include "xaudio2_output.h"
+#include "host_audio.h"
 
 #define SDL_MAIN_HANDLED // console program: plain main(), SDL_SetMainReady below
 #include <SDL3/SDL_filesystem.h>
@@ -125,14 +125,16 @@ int main(int argc, char** argv)
         input.Init(presenter.Window(), std::string(base != nullptr ? base : "") + "bindings.ini"); // failures logged
     }
     Kernel::SetInputProvider(&input);
-    // Audio output for the XAudio render driver; --mute keeps it (and so the title's audio
-    // clock) running at volume 0, as the ctest runs do.
-    Audio::XAudio2Output audio;
-    if (audio.Init()) // failures logged; the render driver then paces itself without output
+    // Audio output for the XAudio render driver (audio.ini next to the executable: backend,
+    // dynamic-range preset, mute on focus loss, volume); --mute keeps it (and so the title's
+    // audio clock) running at volume 0, as the ctest runs do.
+    Audio::HostAudio audio;
     {
-        if (mute)
-            audio.SetVolume(0.0f);
-        Kernel::SetAudioSink(&audio);
+        const char* base = SDL_GetBasePath();
+        const Audio::Settings audio_settings =
+            Audio::LoadSettings(std::string(base != nullptr ? base : "") + "audio.ini"); // problems logged
+        if (audio.Init(audio_settings, mute)) // failures logged; the render driver then paces itself
+            Kernel::SetAudioSink(&audio);
     }
     CommandProcessor command_processor(&presenter.GetDevice());
     command_processor.SetDrawTrace(trace_draw_frames, trace_draw_first);
@@ -154,7 +156,11 @@ int main(int argc, char** argv)
     const auto start = std::chrono::steady_clock::now();
     for (;;)
     {
-        const bool open = presenter.PumpEvents([&](const SDL_Event& e) { input.HandleEvent(e); });
+        const bool open = presenter.PumpEvents([&](const SDL_Event& e) {
+            if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+                audio.SetFocused(e.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
+            input.HandleEvent(e);
+        });
         input.Update();
         if (!open)
         {

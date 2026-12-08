@@ -1,6 +1,6 @@
 #pragma once
 // Host audio output as the XAudio render-driver imports see it (kernel_audio.cpp). The
-// windowed runner installs a sink (runtime/audio, XAudio2); without one (headless runner)
+// windowed runner installs a sink (runtime/audio: spatial audio or XAudio2); without one (headless runner)
 // frames are paced by a timer and dropped.
 //
 // A render-driver frame is 256 samples of 6 channels at 48 kHz (Xenia

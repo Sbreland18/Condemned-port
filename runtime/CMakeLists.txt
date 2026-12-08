@@ -108,8 +108,9 @@ if(CONDEMNED_RHI_D3D12)
     target_include_directories(CondemnedInput PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/input")
     target_link_libraries(CondemnedInput PUBLIC CondemnedKernel PRIVATE SDL3::SDL3-static)
 
-    # Host audio output (XAudio2, Windows) behind Kernel::AudioSink.
-    add_library(CondemnedAudio STATIC audio/xaudio2_output.cpp)
+    # Host audio output (spatial audio or XAudio2, Windows) behind Kernel::AudioSink.
+    add_library(CondemnedAudio STATIC audio/xaudio2_output.cpp audio/spatial_output.cpp audio/host_audio.cpp
+        audio/audio_settings.cpp audio/dynamic_range.cpp)
     target_include_directories(CondemnedAudio PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/audio")
     target_compile_definitions(CondemnedAudio PRIVATE _WIN32_WINNT=0x0A00)
     target_link_libraries(CondemnedAudio PUBLIC CondemnedKernel PRIVATE xaudio2 ole32)
@@ -174,3 +175,7 @@ if(TARGET Condemned)
         TIMEOUT 120
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 endif()
+
+# Dynamic-range presets (audio/dynamic_range.h): portable, no game data needed.
+add_executable(DynamicRangeTest audio/dynamic_range_test.cpp audio/dynamic_range.cpp)
+add_test(NAME audio_dynamic_range COMMAND DynamicRangeTest)
