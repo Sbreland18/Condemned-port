@@ -32,6 +32,7 @@ namespace Rhi
         R8G8B8A8_UNORM,
         R8G8B8A8_SNORM,
         R8G8B8A8_UINT,
+        R10G10B10A2_UNORM, // HDR10 back buffers
         R16G16_FLOAT,
         R16G16B16A16_FLOAT,
         R32_FLOAT,
@@ -248,6 +249,12 @@ namespace Rhi
         // Folder for the backend's on-disk shader and pipeline caches (created if missing);
         // empty: no disk cache.
         std::string cache_dir;
+        // HDR10 output (Phase 4): when the window's display is in HDR mode the swap chain is
+        // 10-bit ST.2084 / Rec.2020 and the present pass expands the title's SDR picture
+        // (paper_white_nits for SDR white, highlights up to peak_nits; 0 = the display's
+        // reported peak). Otherwise SDR, logged.
+        bool hdr = false;
+        float peak_nits = 0.0f, paper_white_nits = 200.0f;
     };
 
     // Create a device of the given backend (rhi.cpp). Returns nullptr on failure (logged).

@@ -23,6 +23,7 @@ uint32_t Rhi::FormatBytes(Format format)
     case Format::R8G8B8A8_UNORM:
     case Format::R8G8B8A8_SNORM:
     case Format::R8G8B8A8_UINT:
+    case Format::R10G10B10A2_UNORM:
     case Format::R16G16_FLOAT:
     case Format::R32_FLOAT: return 4;
     case Format::R16G16B16A16_FLOAT:

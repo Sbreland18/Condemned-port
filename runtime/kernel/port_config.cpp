@@ -32,6 +32,13 @@ VSync = on
 # Picture aspect ratio: auto (the desktop display's), 16:9, 21:9, 32:9 or W:H. Wider than 16:9
 # shows more to the sides (Hor+); 16:9 and narrower keep the original 1280x720 picture.
 AspectRatio = auto
+
+# HDR10 output when Windows HDR is on for the game's display (off: always SDR). The game's
+# picture is SDR; PaperWhite sets how bright its white is (nits), and PeakBrightness how far
+# the brightest highlights are expanded (nits; auto = the display's reported peak).
+HDR = on
+PaperWhite = 200
+PeakBrightness = auto
 )";
 
         std::string Trim(const std::string& s)
@@ -57,6 +64,22 @@ AspectRatio = auto
                 out = false;
             else
                 return false;
+            return true;
+        }
+
+        // Nits from 80 to 10000 (the ST.2084 range); "auto" -> 0 where allowed.
+        bool ParseNits(const std::string& value, bool allow_auto, float& out)
+        {
+            if (allow_auto && Is(value, "auto"))
+            {
+                out = 0.0f;
+                return true;
+            }
+            char* end = nullptr;
+            const float v = strtof(value.c_str(), &end);
+            if (end == value.c_str() || *end != 0 || v < 80.0f || v > 10000.0f)
+                return false;
+            out = v;
             return true;
         }
 
@@ -116,6 +139,12 @@ AspectRatio = auto
                     ok = ParseBool(value, c.vsync);
                 else if (Is(name, "AspectRatio"))
                     ok = ParseAspect(value, c.aspect);
+                else if (Is(name, "HDR"))
+                    ok = ParseBool(value, c.hdr);
+                else if (Is(name, "PaperWhite"))
+                    ok = ParseNits(value, false, c.paper_white);
+                else if (Is(name, "PeakBrightness"))
+                    ok = ParseNits(value, true, c.peak_brightness);
                 else
                 {
                     LOG_PATCH(WARN, "%s:%d: unknown setting \"%s\"", source, number, name.c_str());
@@ -148,8 +177,9 @@ AspectRatio = auto
         else
             Apply(file, path.c_str(), c);
         g_config = c;
-        LOG_PATCH(INFO, "Graphics settings: unlocked frame rate %s, limit %.0f fps, vsync %s",
-                  c.unlock_fps ? "on" : "off", static_cast<double>(c.fps_limit), c.vsync ? "on" : "off");
+        LOG_PATCH(INFO, "Graphics settings: unlocked frame rate %s, limit %.0f fps, vsync %s; HDR %s, paper white %.0f, peak %s",
+                  c.unlock_fps ? "on" : "off", static_cast<double>(c.fps_limit), c.vsync ? "on" : "off", c.hdr ? "on" : "off",
+                  static_cast<double>(c.paper_white), c.peak_brightness > 0 ? std::to_string(int(c.peak_brightness)).c_str() : "auto");
     }
 
     void ResolveRenderSize(int display_width, int display_height)

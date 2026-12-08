@@ -40,6 +40,9 @@ bool Presenter::Init(uint32_t width, uint32_t height, bool gpu_validation)
     desc.width = uint32_t(pixel_w);
     desc.height = uint32_t(pixel_h);
     desc.validation = gpu_validation;
+    desc.hdr = Port::Config::Get().hdr; // graphics.ini; SDR unless the display is in HDR mode
+    desc.peak_nits = Port::Config::Get().peak_brightness;
+    desc.paper_white_nits = Port::Config::Get().paper_white;
     if (const char* base = SDL_GetBasePath(); base != nullptr)
         desc.cache_dir = std::string(base) + "shader_cache"; // next to the executable (build output, never committed)
     m_device = Rhi::CreateDevice(Rhi::Backend::D3D12, desc);

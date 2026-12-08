@@ -81,3 +81,43 @@ Known issues (left for a follow-up):
   the left of the wide frame instead of centred.
 - The opening title cards (the 3D "Sega ... and Warner Bros. present" sequence) are framed off
   centre.
+
+## Milestone 3: HDR10 output
+
+`graphics.ini`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `HDR` | `on` | HDR10 output when Windows HDR is on for the display that holds the window; `off` always presents SDR. |
+| `PaperWhite` | `200` | Nits for the game's SDR white (80 to 10000). |
+| `PeakBrightness` | `auto` | Nits that the brightest highlights are expanded to; `auto` uses the display's reported peak (DXGI `MaxLuminance`). |
+
+How it works (`runtime/gpu/d3d12/d3d12_device.cpp`):
+
+- At device creation the backend finds the DXGI output whose monitor holds the window and
+  reads `IDXGIOutput6::GetDesc1`. If its colour space is `RGB_FULL_G2084_NONE_P2020` (Windows
+  HDR on), the swap chain is `R10G10B10A2_UNORM` with colour space G2084/P2020 (checked with
+  `CheckColorSpaceSupport`) and HDR10 metadata (Rec.2020 primaries, D65, max luminance = peak,
+  MaxCLL = peak, MaxFALL = paper white). Otherwise it stays `R8G8B8A8_UNORM` SDR, as before,
+  and the log says why.
+- The game's frame is SDR (8-bit, BT.709, gamma 2.2; the title's own `VdGetCurrentDisplayGamma`
+  is 2.22). The HDR present shader decodes it to linear light and puts SDR white at
+  `PaperWhite`. Luminance above 0.75 (linear) is expanded smoothly (quadratic in the part above
+  the knee) so that full white reaches `PeakBrightness`. Colour ratios are kept. It then
+  converts Rec.709 to Rec.2020 and encodes ST.2084 (PQ).
+- Reference code values (10-bit PQ): 40 nits 429, 200 nits 592, 418 nits 672, 1000 nits 769.
+
+The game's lighting buffers are 8-bit (the eDRAM targets it renders are 8_8_8_8), so this is
+SDR-to-HDR presentation, not a wider rendering range; 16-bit lighting would need the title's
+render targets changed, which is not part of this milestone.
+
+Verification:
+
+- `present_shaders` (ctest) compiles the SDR and HDR present shaders with dxcompiler.dll.
+- On the development PC (3440x1440 display, Windows HDR off) the log reads: display
+  `\.\DISPLAY1: SDR mode (Windows HDR off), 418 nits peak`, then "presenting SDR"; the SDR
+  path is unchanged (title_screen_renders passes).
+- Not yet seen on screen with Windows HDR on.
+
+Moving the window to a display in another mode, or switching Windows HDR while the game runs,
+keeps the mode chosen at start-up (restart the game).

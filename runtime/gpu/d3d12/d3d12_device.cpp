@@ -116,6 +116,7 @@ namespace
         case Rhi::Format::R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM;
         case Rhi::Format::R8G8B8A8_SNORM: return DXGI_FORMAT_R8G8B8A8_SNORM;
         case Rhi::Format::R8G8B8A8_UINT: return DXGI_FORMAT_R8G8B8A8_UINT;
+        case Rhi::Format::R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
         case Rhi::Format::R16G16_FLOAT: return DXGI_FORMAT_R16G16_FLOAT;
         case Rhi::Format::R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
         case Rhi::Format::R32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
@@ -209,7 +210,7 @@ namespace
     // Present blit: a full-screen triangle sampling one bindless texture (indices in the shared
     // constants block), on the same root signature as the translated shaders.
     constexpr char kBlitCommon[] = R"HLSL(
-cbuffer SharedConstants : register(b2, space4) { uint g_Texture; uint g_Sampler; };
+cbuffer SharedConstants : register(b2, space4) { uint g_Texture; uint g_Sampler; float g_PaperWhite; float g_Peak; };
 Texture2D<float4> g_Textures[] : register(t0, space0);
 SamplerState g_Samplers[] : register(s0, space3);
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -227,6 +228,35 @@ V main(uint id : SV_VertexID)
 float4 main(V i) : SV_Target
 {
     return float4(g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb, 1.0);
+}
+)HLSL";
+
+    // HDR10 present (DeviceDesc::hdr): the title's picture is SDR (BT.709 primaries, display
+    // gamma 2.2, the Xbox 360's VdGetCurrentDisplayGamma power 2.22). Decoded to linear light,
+    // SDR white is placed at g_PaperWhite nits; luminance above a knee (0.75) is expanded
+    // smoothly so that full white reaches g_Peak nits (highlights: lamps, muzzle flashes), with
+    // the colour's ratios kept. Then Rec.709 -> Rec.2020 primaries and the ST.2084 (PQ) curve.
+    constexpr char kBlitPixelHdr[] = R"HLSL(
+float3 Pq(float3 nits)
+{
+    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float3 y = pow(saturate(nits / 10000.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+float4 main(V i) : SV_Target
+{
+    float3 sdr = saturate(g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb);
+    float3 lin = pow(sdr, 2.2);
+    float y = dot(lin, float3(0.2126, 0.7152, 0.0722));
+    const float knee = 0.75;
+    float t = saturate((y - knee) / (1.0 - knee));
+    float ratio = max(g_Peak / g_PaperWhite, 1.0);
+    float boost = 1.0 + (ratio - 1.0) * t * t;
+    float3 nits = lin * g_PaperWhite * boost;
+    const float3x3 to2020 = float3x3(0.6274040, 0.3292820, 0.0433136,
+                                     0.0690970, 0.9195400, 0.0113612,
+                                     0.0163916, 0.0880132, 0.8955950);
+    return float4(Pq(max(mul(to2020, nits), 0.0)), 1.0);
 }
 )HLSL";
 
@@ -328,7 +358,8 @@ float4 main(V i) : SV_Target
             DXGI_SWAP_CHAIN_DESC1 sc{};
             sc.Width = width;
             sc.Height = height;
-            sc.Format = kBackBufferFormat;
+            ChooseOutputFormat();
+            sc.Format = m_back_format;
             sc.SampleDesc.Count = 1;
             sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             sc.BufferCount = kBackBufferCount;
@@ -347,6 +378,16 @@ float4 main(V i) : SV_Target
                 !Check(swap_chain.As(&m_swap_chain), "IDXGISwapChain3"))
                 return false;
             m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER); // SDL handles fullscreen
+            if (m_hdr && !SetHdrColorSpace())
+            {
+                // The display reported HDR but the swap chain refused the colour space: SDR.
+                m_hdr = false;
+                m_back_format = kBackBufferFormat;
+                if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, m_back_format,
+                                                        m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0),
+                           "ResizeBuffers (SDR fallback)"))
+                    return false;
+            }
 
             if (!CreateHeaps())
                 return false;
@@ -399,8 +440,9 @@ float4 main(V i) : SV_Target
                     const float w = float(present->Width()) * s, h = float(present->Height()) * s;
                     const struct
                     {
-                        uint32_t texture, sampler, pad[2];
-                    } constants{TextureIndex(*present, Rhi::Swizzle{}), m_linear_clamp, {}};
+                        uint32_t texture, sampler;
+                        float paper_white, peak;
+                    } constants{TextureIndex(*present, Rhi::Swizzle{}), m_linear_clamp, m_paper_white, m_peak};
                     TransitionPending();
                     m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                     const D3D12_VIEWPORT vp{(float(m_width) - w) * 0.5f, (float(m_height) - h) * 0.5f, w, h, 0.0f, 1.0f};
@@ -507,7 +549,7 @@ float4 main(V i) : SV_Target
             WaitIdle();
             for (auto& b : m_back_buffers)
                 b.Reset();
-            if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, kBackBufferFormat,
+            if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, m_back_format,
                                                     m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0), "ResizeBuffers") ||
                 !CreateBackBufferViews())
                 return false;
@@ -1349,7 +1391,7 @@ float4 main(V i) : SV_Target
             std::vector<uint8_t> vs, ps;
             std::string error;
             if (!Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitVertex, false, vs, error) ||
-                !Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitPixel, true, ps, error))
+                !Rhi::CompileD3D12Shader(std::string(kBlitCommon) + (m_hdr ? kBlitPixelHdr : kBlitPixel), true, ps, error))
             {
                 LOG_GPU(ERROR, "D3D12: present shader compilation failed: %s", error.c_str());
                 return false;
@@ -1357,10 +1399,90 @@ float4 main(V i) : SV_Target
             Rhi::PipelineDesc pd;
             pd.vertex_shader = &vs;
             pd.pixel_shader = &ps;
+            pd.color_format = m_hdr ? Rhi::Format::R10G10B10A2_UNORM : Rhi::Format::R8G8B8A8_UNORM;
             auto pipeline = CreatePipeline(pd);
             if (pipeline == nullptr)
                 return false;
             m_blit = static_cast<D3D12Pipeline&>(*pipeline).state;
+            return true;
+        }
+
+    public:
+        // Before Init: the HDR request (DeviceDesc::hdr, peak_nits, paper_white_nits).
+        void RequestHdr(bool hdr, float peak_nits, float paper_white_nits)
+        {
+            m_hdr_requested = hdr;
+            m_peak = peak_nits;
+            m_paper_white = paper_white_nits > 0.0f ? paper_white_nits : 200.0f;
+        }
+
+    private:
+        // HDR10 when requested and the display that holds the window is in HDR mode
+        // (IDXGIOutput6 colour space G2084 / P2020, i.e. Windows HDR on). Peak 0 = the display's
+        // reported MaxLuminance. Logs the choice.
+        void ChooseOutputFormat()
+        {
+            m_hdr = false;
+            m_back_format = kBackBufferFormat;
+            if (!m_hdr_requested)
+                return;
+            const HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY);
+            ComPtr<IDXGIAdapter1> adapter;
+            for (UINT a = 0; m_factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++)
+            {
+                ComPtr<IDXGIOutput> output;
+                for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++)
+                {
+                    ComPtr<IDXGIOutput6> output6;
+                    DXGI_OUTPUT_DESC1 desc{};
+                    if (FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&desc)) || desc.Monitor != monitor)
+                        continue;
+                    const bool hdr_mode = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                    LOG_GPU(INFO, "D3D12: display %ls: %s, %.0f nits peak, %.0f nits full-frame", desc.DeviceName,
+                            hdr_mode ? "HDR mode" : "SDR mode (Windows HDR off)", double(desc.MaxLuminance),
+                            double(desc.MaxFullFrameLuminance));
+                    if (!hdr_mode)
+                    {
+                        LOG_GPU(WARN, "D3D12: HDR requested but the display is not in HDR mode; presenting SDR");
+                        return;
+                    }
+                    if (m_peak <= 0.0f)
+                        m_peak = desc.MaxLuminance > 0.0f ? desc.MaxLuminance : 1000.0f;
+                    m_peak = std::max(m_peak, m_paper_white);
+                    m_hdr = true;
+                    m_back_format = DXGI_FORMAT_R10G10B10A2_UNORM;
+                    return;
+                }
+            }
+            LOG_GPU(WARN, "D3D12: HDR requested but the window's display was not found; presenting SDR");
+        }
+
+        bool SetHdrColorSpace()
+        {
+            ComPtr<IDXGISwapChain4> sc4;
+            UINT support = 0;
+            if (FAILED(m_swap_chain.As(&sc4)) ||
+                FAILED(sc4->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support)) ||
+                (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0 ||
+                FAILED(sc4->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
+            {
+                LOG_GPU(WARN, "D3D12: the swap chain does not accept the HDR10 colour space; presenting SDR");
+                return false;
+            }
+            // Mastering metadata: Rec.2020 primaries, D65 white (units of 0.00002), luminance in
+            // nits (max) and 0.0001 nits (min); content light levels from the peak and paper white.
+            DXGI_HDR_METADATA_HDR10 md{};
+            md.RedPrimary[0] = 35400, md.RedPrimary[1] = 14600;
+            md.GreenPrimary[0] = 8500, md.GreenPrimary[1] = 39850;
+            md.BluePrimary[0] = 6550, md.BluePrimary[1] = 2300;
+            md.WhitePoint[0] = 15635, md.WhitePoint[1] = 16450;
+            md.MaxMasteringLuminance = UINT(m_peak);
+            md.MinMasteringLuminance = 1; // 0.0001 nits
+            md.MaxContentLightLevel = UINT16(std::min(m_peak, 10000.0f));
+            md.MaxFrameAverageLightLevel = UINT16(std::min(m_paper_white, 10000.0f));
+            sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(md), &md);
+            LOG_GPU(INFO, "D3D12: HDR10 output (ST.2084, Rec.2020), paper white %.0f nits, peak %.0f nits",
+                    double(m_paper_white), double(m_peak));
             return true;
         }
 
@@ -1381,6 +1503,9 @@ float4 main(V i) : SV_Target
         }
 
         HWND m_hwnd = nullptr;
+        bool m_hdr_requested = false, m_hdr = false;
+        float m_peak = 0.0f, m_paper_white = 200.0f;
+        DXGI_FORMAT m_back_format = kBackBufferFormat;
         std::filesystem::path m_cache_dir;          // empty: no disk cache
         ComPtr<ID3D12PipelineLibrary> m_library;
         std::vector<uint8_t> m_library_blob;       // backs m_library while it lives
@@ -1425,8 +1550,17 @@ float4 main(V i) : SV_Target
 std::unique_ptr<Rhi::Device> Rhi::CreateD3D12Device(const DeviceDesc& desc)
 {
     auto device = std::make_unique<D3D12Device>();
+    device->RequestHdr(desc.hdr, desc.peak_nits, desc.paper_white_nits);
     if (!device->Init(desc.window, desc.width, desc.height, desc.validation))
         return nullptr;
     device->OpenDiskCache(desc.cache_dir);
     return device;
+}
+
+bool Rhi::CompileD3D12PresentShaders(std::string& error)
+{
+    std::vector<uint8_t> bytecode;
+    return Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitVertex, false, bytecode, error) &&
+           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitPixel, true, bytecode, error) &&
+           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitPixelHdr, true, bytecode, error);
 }

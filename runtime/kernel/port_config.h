@@ -25,6 +25,11 @@ namespace Port
         // Derived at startup by ResolveRenderSize: the back buffer the title creates and the
         // host's logical render target (1280 x 720 unless widened).
         unsigned render_width = 1280, render_height = 720;
+        // HDR10 output (runtime/gpu/d3d12): used when the display is in HDR mode (Windows HDR on);
+        // otherwise SDR. paper_white: nits for the title's SDR white; peak: nits that the
+        // brightest highlights are expanded to (0 = the display's reported peak).
+        bool hdr = true;
+        float paper_white = 200.0f, peak_brightness = 0.0f;
 
         static const Config& Get();
     };

@@ -133,6 +133,13 @@ if(CONDEMNED_RHI_D3D12)
             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxcompiler.dll"
             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxil.dll"
             "$<TARGET_FILE_DIR:Condemned>")
+
+    # Present-pass shaders (SDR and HDR10) compile; uses the dxcompiler.dll copied above.
+    add_executable(PresentShaderTest gpu/present_shader_test.cpp)
+    target_link_libraries(PresentShaderTest PRIVATE CondemnedGpuD3D12 CondemnedKernel)
+    target_include_directories(PresentShaderTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    add_dependencies(PresentShaderTest Condemned)
+    add_test(NAME present_shaders COMMAND PresentShaderTest WORKING_DIRECTORY "$<TARGET_FILE_DIR:Condemned>")
 endif()
 
 # Boot tests (Phase 1 definition of done). They run the real title, so they need the local
