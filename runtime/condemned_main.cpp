@@ -7,6 +7,8 @@
 //   --shader-dump DIR  write each translated shader's HLSL to DIR
 //   --show-resolve A   present the resolve target at guest address A (hex) instead of the frame
 //   --show-draw N      present the logical render target as it is after draw N of each frame
+//   --check-frame N    at VdSwap N read back the presented frame and exit: 0 if it looks rendered
+//                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 // Closing the window ends the process with exit code 0.
 
 #include "command_processor.h"
@@ -20,12 +22,48 @@
 #include <SDL3/SDL_main.h>
 
 #include <chrono>
+#include <unordered_set>
+#include <vector>
 #include <cstdlib>
 #include <cstring>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
 #include <windows.h>
+
+namespace
+{
+    // Render test (ctest title_screen_renders): the frame must not be blank or flat. Thresholds
+    // are well below the title screen's (logged), which before the renderer drew it was black
+    // or a single colour.
+    [[noreturn]] void CheckFrame(Rhi::Device& device, Rhi::Texture* frame, uint64_t swap)
+    {
+        constexpr size_t kMinColours = 5000;
+        constexpr double kMinLit = 0.2; // fraction of pixels with any channel above 16/255
+        std::vector<uint8_t> rgba;
+        if (frame == nullptr || !device.ReadTexture(*frame, rgba) || rgba.empty())
+        {
+            LOG_GPU(ERROR, "Frame check at VdSwap #%llu: no frame could be read back; exiting with code 6",
+                    static_cast<unsigned long long>(swap));
+            ExitProcess(6);
+        }
+        std::unordered_set<uint32_t> colours;
+        size_t lit = 0;
+        const size_t pixels = rgba.size() / 4;
+        for (size_t i = 0; i < pixels; i++)
+        {
+            const uint8_t* p = &rgba[i * 4];
+            colours.insert(uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16);
+            lit += (p[0] > 16 || p[1] > 16 || p[2] > 16) ? 1 : 0;
+        }
+        const double lit_fraction = double(lit) / double(pixels);
+        const bool pass = colours.size() >= kMinColours && lit_fraction >= kMinLit;
+        LOG_GPU(INFO, "Frame check at VdSwap #%llu: %ux%u, %zu distinct colours (need %zu), %.1f%% lit (need %.0f%%): %s",
+                static_cast<unsigned long long>(swap), frame->Width(), frame->Height(), colours.size(), kMinColours,
+                lit_fraction * 100.0, kMinLit * 100.0, pass ? "pass" : "FAIL");
+        ExitProcess(pass ? 0 : 6);
+    }
+}
 
 int main(int argc, char** argv)
 {
@@ -34,6 +72,7 @@ int main(int argc, char** argv)
     uint32_t trace_draw_frames = 0, trace_draw_first = 0;
     const char* shader_dump_dir = "";
     uint32_t show_resolve = 0, show_draw = 0;
+    uint64_t check_frame = 0;
     for (int i = 1; i < argc;)
     {
         int consumed = 0;
@@ -53,6 +92,8 @@ int main(int argc, char** argv)
             show_resolve = uint32_t(strtoul(argv[i + 1], nullptr, 16)), consumed = 2;
         else if (strcmp(argv[i], "--show-draw") == 0 && i + 1 < argc)
             show_draw = uint32_t(strtoul(argv[i + 1], nullptr, 10)), consumed = 2;
+        else if (strcmp(argv[i], "--check-frame") == 0 && i + 1 < argc)
+            check_frame = strtoull(argv[i + 1], nullptr, 10), consumed = 2;
         if (consumed == 0)
         {
             i++;
@@ -81,6 +122,8 @@ int main(int argc, char** argv)
     Video::SetSwapHandler([&](const Video::SwapInfo& swap) {
         command_processor.EndFrame(swap.index);
         presenter.OnSwap(swap, command_processor.FrontBuffer());
+        if (check_frame != 0 && swap.index >= check_frame)
+            CheckFrame(presenter.GetDevice(), command_processor.FrontBuffer(), swap.index);
     });
 
     if (!Kernel::StartMainThread(entry))

@@ -420,6 +420,54 @@ float4 main(V i) : SV_Target
             return Check(result, "Present");
         }
 
+        bool ReadTexture(Rhi::Texture& texture, std::vector<uint8_t>& rgba) override
+        {
+            auto& t = static_cast<D3D12Texture&>(texture);
+            if (t.format != Rhi::Format::R8G8B8A8_UNORM || t.kind != Rhi::TextureKind::Texture2D || !EnsureOpen())
+                return false;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+            UINT64 bytes = 0;
+            const D3D12_RESOURCE_DESC rd = t.resource->GetDesc();
+            m_device->GetCopyableFootprints(&rd, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = bytes;
+            bd.Height = 1;
+            bd.DepthOrArraySize = 1;
+            bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ComPtr<ID3D12Resource> buffer;
+            if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&buffer)),
+                       "CreateCommittedResource (readback)"))
+                return false;
+            Use(t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION dst{buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            dst.PlacedFootprint = footprint;
+            D3D12_TEXTURE_COPY_LOCATION src{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            src.SubresourceIndex = 0;
+            m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            PIXEndEvent(m_list.Get()); // "Frame"
+            if (!Check(m_list->Close(), "CommandList::Close"))
+                return false;
+            m_open = false;
+            ID3D12CommandList* lists[] = {m_list.Get()};
+            m_queue->ExecuteCommandLists(1, lists);
+            WaitIdle();
+            void* mapped = nullptr;
+            if (!Check(buffer->Map(0, nullptr, &mapped), "Map (readback)"))
+                return false;
+            rgba.resize(size_t(t.width) * t.height * 4);
+            for (uint32_t y = 0; y < t.height; y++)
+                memcpy(rgba.data() + size_t(y) * t.width * 4, static_cast<const uint8_t*>(mapped) + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch,
+                       size_t(t.width) * 4);
+            buffer->Unmap(0, nullptr);
+            return true;
+        }
+
         void PushMarker(const char* name) override
         {
             if (EnsureOpen())

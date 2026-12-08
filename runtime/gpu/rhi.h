@@ -167,6 +167,10 @@ namespace Rhi
         // with its aspect ratio kept, and present it. False on failure (logged).
         virtual bool EndFrame(Texture* present, uint32_t sync_interval) = 0;
 
+        // Copy an R8G8B8A8 texture back to the CPU (rows of width * 4 bytes), waiting for the GPU.
+        // For tests and debugging; call between frames (after EndFrame).
+        virtual bool ReadTexture(Texture& texture, std::vector<uint8_t>& rgba) = 0;
+
         // Debug markers around passes (PIX / RenderDoc / Nsight, CLAUDE.md §8).
         virtual void PushMarker(const char* name) = 0;
         virtual void PopMarker() = 0;

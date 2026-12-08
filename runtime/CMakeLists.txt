@@ -129,7 +129,14 @@ if(TARGET Condemned)
         COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
                 --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_windowed.log"
                 --timeout 40 --exit-after-swaps 120)
-    set_tests_properties(windowed_presents_swaps PROPERTIES
+    # The title screen renders: the frame presented at VdSwap 300 (the "Press START" screen has
+    # faded in from about swap 90) is read back and must have at least 5000 distinct colours
+    # and 20% lit pixels (about 41000 and 53% when it passes; CheckFrame in condemned_main.cpp).
+    add_test(NAME title_screen_renders
+        COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
+                --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_title_screen.log"
+                --timeout 40 --check-frame 300)
+    set_tests_properties(windowed_presents_swaps title_screen_renders PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 120
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")

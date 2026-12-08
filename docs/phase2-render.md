@@ -156,6 +156,9 @@ Open:
   float depth is not resolved yet (cleared only).
 
 Fixed in this milestone, found with the debugging aids below:
+- ctest `title_screen_renders`: `--check-frame 300` reads back the frame presented at VdSwap 300
+  (RHI ReadTexture) and exits 0 only if it has at least 5000 distinct colours and 20% lit pixels
+  (the title screen: about 41000 and 53%; a blank frame: 2 and 0%, exit 6).
 - Texture cache: guest textures are hashed (XXH3 over the guest bytes) at most once a frame and
   detiled and uploaded only when the hash changes; the frame summary counts buffer and texture
   uploads. The opening cutscene runs at about 32 fps (was about 20).
