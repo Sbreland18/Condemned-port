@@ -34,3 +34,24 @@ headless runner installs none: every pad reads as connected and idle, as before.
 
 Checked with real key presses (Win32 `keybd_event` into the window): Enter opens the main menu
 from the title screen, Space starts New Game.
+
+## Audio: XAudio render driver (milestone 2, part 1)
+
+- The title mixes all of its audio in guest code (its XAudio engine) and hands the kernel one
+  frame at a time through the render-driver imports (`runtime/kernel/kernel_audio.cpp`, after
+  Xenia's `xboxkrnl_audio.cc` / `audio_system.cc`).
+  - `XAudioRegisterRenderDriverClient(u32 pair[2], u32* handle)`: pair = {callback, argument}
+    (built on the stack in sub_82C381D8). Handle `0x41550000 | client`.
+  - A runtime thread per client calls the callback whenever the output has room. The callback
+    (0x82C48DC8) ignores r3 and tail-calls 0x82C3B9F0 with a global.
+  - `XAudioSubmitRenderDriverFrame(handle, samples)`: 6 planes of 256 big-endian floats
+    (FL, FR, FC, LFE, BL, BR), 48 kHz. Converted to interleaved floats for the sink.
+  - Category volume imports return Xenia's values (mask 0, volume 1.0).
+- Output: `runtime/audio/xaudio2_output.cpp`, an XAudio2 5.1 float source voice; XAudio2 mixes it
+  to the device layout. About 6 frames (32 ms) are kept queued. `--mute` keeps the output running
+  at volume 0 (the ctest windowed runs use it). The headless runner has no output: the client
+  thread paces itself at 187.5 callbacks a second and the frames are dropped (logged).
+- Checked: the callback runs at ~190/s, and the first non-silent frame arrives as wblogo.wmv
+  starts (1.8 s). The movie soundtracks are WMA (format 0x161/0x162), decoded by the title.
+- Movie timing is not fixed by this: the intro movies still end after ~0.9 s / 0.25 s / ~0 s
+  (play durations 8.97 / 14.54 / 11.01 s). Still being traced.

@@ -10,6 +10,7 @@ add_library(CondemnedKernel STATIC
     kernel/log.cpp
     kernel/guest_memory.cpp
     kernel/imports.cpp
+    kernel/kernel_audio.cpp
     kernel/kernel_core.cpp
     kernel/kernel_input.cpp
     kernel/kernel_io.cpp
@@ -94,8 +95,14 @@ if(CONDEMNED_RHI_D3D12)
     target_include_directories(CondemnedInput PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/input")
     target_link_libraries(CondemnedInput PUBLIC CondemnedKernel PRIVATE SDL3::SDL3-static)
 
+    # Host audio output (XAudio2, Windows) behind Kernel::AudioSink.
+    add_library(CondemnedAudio STATIC audio/xaudio2_output.cpp)
+    target_include_directories(CondemnedAudio PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/audio")
+    target_compile_definitions(CondemnedAudio PRIVATE _WIN32_WINNT=0x0A00)
+    target_link_libraries(CondemnedAudio PUBLIC CondemnedKernel PRIVATE xaudio2 ole32)
+
     add_executable(Condemned condemned_main.cpp)
-    target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedInput)
+    target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedInput CondemnedAudio)
     # The DirectX Shader Compiler (Microsoft-signed binaries from the XenosRecomp submodule)
     # is loaded at run time from the executable's folder.
     add_custom_command(TARGET Condemned POST_BUILD
@@ -134,14 +141,14 @@ if(TARGET Condemned)
     add_test(NAME windowed_presents_swaps
         COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
                 --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_windowed.log"
-                --timeout 40 --exit-after-swaps 120)
+                --timeout 40 --exit-after-swaps 120 --mute)
     # The title screen renders: the frame presented at VdSwap 300 (the "Press START" screen has
     # faded in from about swap 90) is read back and must have at least 5000 distinct colours
     # and 20% lit pixels (about 41000 and 53% when it passes; CheckFrame in condemned_main.cpp).
     add_test(NAME title_screen_renders
         COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
                 --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_title_screen.log"
-                --timeout 40 --check-frame 300)
+                --timeout 40 --check-frame 300 --mute)
     set_tests_properties(windowed_presents_swaps title_screen_renders PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 120

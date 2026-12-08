@@ -11,6 +11,7 @@
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 // Closing the window ends the process with exit code 0.
 
+#include "audio_sink.h"
 #include "command_processor.h"
 #include "host_input.h"
 #include "kernel_objects.h"
@@ -18,6 +19,7 @@
 #include "log.h"
 #include "presenter.h"
 #include "runner.h"
+#include "xaudio2_output.h"
 
 #define SDL_MAIN_HANDLED // console program: plain main(), SDL_SetMainReady below
 #include <SDL3/SDL_filesystem.h>
@@ -75,6 +77,7 @@ int main(int argc, char** argv)
     const char* shader_dump_dir = "";
     uint32_t show_resolve = 0, show_draw = 0;
     uint64_t check_frame = 0;
+    bool mute = false;
     for (int i = 1; i < argc;)
     {
         int consumed = 0;
@@ -94,6 +97,8 @@ int main(int argc, char** argv)
             show_resolve = uint32_t(strtoul(argv[i + 1], nullptr, 16)), consumed = 2;
         else if (strcmp(argv[i], "--show-draw") == 0 && i + 1 < argc)
             show_draw = uint32_t(strtoul(argv[i + 1], nullptr, 10)), consumed = 2;
+        else if (strcmp(argv[i], "--mute") == 0)
+            mute = true, consumed = 1;
         else if (strcmp(argv[i], "--check-frame") == 0 && i + 1 < argc)
             check_frame = strtoull(argv[i + 1], nullptr, 10), consumed = 2;
         if (consumed == 0)
@@ -120,6 +125,15 @@ int main(int argc, char** argv)
         input.Init(presenter.Window(), std::string(base != nullptr ? base : "") + "bindings.ini"); // failures logged
     }
     Kernel::SetInputProvider(&input);
+    // Audio output for the XAudio render driver; --mute keeps it (and so the title's audio
+    // clock) running at volume 0, as the ctest runs do.
+    Audio::XAudio2Output audio;
+    if (audio.Init()) // failures logged; the render driver then paces itself without output
+    {
+        if (mute)
+            audio.SetVolume(0.0f);
+        Kernel::SetAudioSink(&audio);
+    }
     CommandProcessor command_processor(&presenter.GetDevice());
     command_processor.SetDrawTrace(trace_draw_frames, trace_draw_first);
     command_processor.SetShaderDumpDir(shader_dump_dir);
