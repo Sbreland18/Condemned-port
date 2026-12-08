@@ -8,12 +8,14 @@
 // GetPad, PopKeystroke and SetVibration are called on guest threads and only touch the
 // snapshot that Update publishes.
 
+#include "bindings.h"
 #include "input_provider.h"
 
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <string>
 
 struct SDL_Window;
 struct SDL_Gamepad;
@@ -24,7 +26,8 @@ class HostInput final : public Kernel::InputProvider
 public:
     ~HostInput() override;
 
-    bool Init(SDL_Window* window);
+    // bindings_path: the keyboard and mouse bindings file (bindings.h).
+    bool Init(SDL_Window* window, const std::string& bindings_path);
     void HandleEvent(const SDL_Event& event);
     // Read the devices, publish the users' pads and queue keystrokes. Call after each event pump.
     void Update();
@@ -47,6 +50,7 @@ private:
     void QueueKeystrokes(uint32_t user, const Kernel::PadState& pad, uint64_t now_ns);
 
     SDL_Window* m_window = nullptr;
+    Bindings m_bindings;
     std::array<SDL_Gamepad*, kUsers> m_pads{};        // main thread
     bool m_focused = true, m_captured = false;
     float m_mouse_dx = 0, m_mouse_dy = 0;             // relative motion since the last Update

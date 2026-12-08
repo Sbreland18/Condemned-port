@@ -20,6 +20,7 @@
 #include "runner.h"
 
 #define SDL_MAIN_HANDLED // console program: plain main(), SDL_SetMainReady below
+#include <SDL3/SDL_filesystem.h>
 #include <SDL3/SDL_main.h>
 
 #include <chrono>
@@ -114,7 +115,10 @@ int main(int argc, char** argv)
     if (!presenter.Init(1280, 720, gpu_validation))
         return 5;
     HostInput input;
-    input.Init(presenter.Window()); // logged on failure: keyboard and mouse still work
+    {
+        const char* base = SDL_GetBasePath(); // next to the executable, like the shader cache
+        input.Init(presenter.Window(), std::string(base != nullptr ? base : "") + "bindings.ini"); // failures logged
+    }
     Kernel::SetInputProvider(&input);
     CommandProcessor command_processor(&presenter.GetDevice());
     command_processor.SetDrawTrace(trace_draw_frames, trace_draw_first);

@@ -20,21 +20,10 @@ namespace
                                               0,          kStart,      kLeftThumb,    kRightThumb,    kLeftShoulder,
                                               kRightShoulder, kUp,     kDown,         kLeft,          kRight};
 
-    // Keyboard and mouse defaults (user 0). WASD move, the mouse looks, as on PC shooters;
-    // left/right mouse buttons are the triggers (attack / block in this title).
-    struct KeyBinding
-    {
-        SDL_Scancode key;
-        uint16_t button;
-    };
-    constexpr KeyBinding kKeyButtons[] = {
-        {SDL_SCANCODE_SPACE, kA},       {SDL_SCANCODE_C, kB},          {SDL_SCANCODE_E, kX},
-        {SDL_SCANCODE_R, kY},           {SDL_SCANCODE_Q, kLeftShoulder}, {SDL_SCANCODE_F, kRightShoulder},
-        {SDL_SCANCODE_LSHIFT, kLeftThumb}, {SDL_SCANCODE_V, kRightThumb}, {SDL_SCANCODE_ESCAPE, kStart},
-        {SDL_SCANCODE_RETURN, kStart},  {SDL_SCANCODE_TAB, kBack},     {SDL_SCANCODE_UP, kUp},
-        {SDL_SCANCODE_DOWN, kDown},     {SDL_SCANCODE_LEFT, kLeft},    {SDL_SCANCODE_RIGHT, kRight},
-    };
-    constexpr float kMouseFullDeflection = 1500.0f; // mouse counts per second for a full right stick
+    constexpr float kMouseFullDeflection = 1500.0f; // mouse counts per second for a full right stick at sensitivity 1
+    // Keyboard and mouse controls that are gamepad buttons (bindings.h Control order).
+    constexpr uint16_t kControlButtons[] = {kA, kB, kX, kY, kLeftShoulder, kRightShoulder, kLeftThumb, kRightThumb, kStart, kBack,
+                                            kUp, kDown, kLeft, kRight};
     constexpr float kMouseSmoothingS = 0.03f;       // velocity smoothing time constant
 
     // Keystroke key slots (VK_PAD_* from XInput.h, as kernel_input.cpp's script uses them).
@@ -86,9 +75,10 @@ HostInput::~HostInput()
             SDL_CloseGamepad(pad), pad = nullptr;
 }
 
-bool HostInput::Init(SDL_Window* window)
+bool HostInput::Init(SDL_Window* window, const std::string& bindings_path)
 {
     m_window = window;
+    m_bindings = LoadBindings(bindings_path);
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
     {
         LOG_INPUT(ERROR, "SDL_InitSubSystem(GAMEPAD) failed: %s (keyboard and mouse only)", SDL_GetError());
@@ -204,30 +194,38 @@ Kernel::PadState HostInput::ReadKeyboardMouse(uint64_t now_ns)
     m_mouse_dx = m_mouse_dy = 0;
     if (!m_focused)
         return s;
-    if (m_captured)
-    {
-        s.thumb_rx = ClampAxis(m_mouse_vx / kMouseFullDeflection * 32767.0f);
-        s.thumb_ry = ClampAxis(-m_mouse_vy / kMouseFullDeflection * 32767.0f); // mouse down looks down
-        const SDL_MouseButtonFlags mouse = SDL_GetMouseState(nullptr, nullptr);
-        if (mouse & SDL_BUTTON_LMASK)
-            s.right_trigger = 255;
-        if (mouse & SDL_BUTTON_RMASK)
-            s.left_trigger = 255;
-    }
+    // Which controls are held (mouse buttons only while the mouse is captured).
+    bool held[size_t(Control::Count)] = {};
     const bool* keys = SDL_GetKeyboardState(nullptr);
-    for (const auto& k : kKeyButtons)
-        if (keys[k.key])
-            s.buttons |= k.button;
-    float x = float(keys[SDL_SCANCODE_D]) - float(keys[SDL_SCANCODE_A]);
-    float y = float(keys[SDL_SCANCODE_W]) - float(keys[SDL_SCANCODE_S]);
+    const SDL_MouseButtonFlags mouse = m_captured ? SDL_GetMouseState(nullptr, nullptr) : 0;
+    for (const Binding& b : m_bindings.list)
+        if (b.mouse ? (mouse & SDL_BUTTON_MASK(b.code)) != 0 : keys[b.code])
+            held[size_t(b.control)] = true;
+    for (size_t c = 0; c < std::size(kControlButtons); c++)
+        if (held[c])
+            s.buttons |= kControlButtons[c];
+    if (held[size_t(Control::LeftTrigger)])
+        s.left_trigger = 255;
+    if (held[size_t(Control::RightTrigger)])
+        s.right_trigger = 255;
+    auto axis = [&](Control negative, Control positive) { return float(held[size_t(positive)]) - float(held[size_t(negative)]); };
+    float x = axis(Control::MoveLeft, Control::MoveRight), y = axis(Control::MoveBack, Control::MoveForward);
     if (x != 0 && y != 0)
         x *= 0.70710678f, y *= 0.70710678f;
-    const float speed = keys[SDL_SCANCODE_LCTRL] ? 0.5f : 1.0f; // walk
+    const float speed = held[size_t(Control::Walk)] ? 0.5f : 1.0f;
     s.thumb_lx = ClampAxis(x * speed * 32767.0f);
     s.thumb_ly = ClampAxis(y * speed * 32767.0f);
+    float rx = axis(Control::LookLeft, Control::LookRight), ry = axis(Control::LookDown, Control::LookUp);
+    if (m_captured)
+    {
+        const float full = kMouseFullDeflection / m_bindings.mouse_sensitivity;
+        rx += m_mouse_vx / full;
+        ry += (m_bindings.invert_y ? m_mouse_vy : -m_mouse_vy) / full; // mouse down looks down
+    }
+    s.thumb_rx = ClampAxis(rx * 32767.0f);
+    s.thumb_ry = ClampAxis(ry * 32767.0f);
     return s;
 }
-
 void HostInput::QueueKeystrokes(uint32_t user, const Kernel::PadState& pad, uint64_t now_ns)
 {
     bool down[kSlotCount];

@@ -90,7 +90,7 @@ if(CONDEMNED_RHI_D3D12)
     target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuD3D12)
 
     # Host input (SDL3): gamepads, keyboard and mouse behind Kernel::InputProvider.
-    add_library(CondemnedInput STATIC input/host_input.cpp)
+    add_library(CondemnedInput STATIC input/bindings.cpp input/host_input.cpp)
     target_include_directories(CondemnedInput PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/input")
     target_link_libraries(CondemnedInput PUBLIC CondemnedKernel PRIVATE SDL3::SDL3-static)
 

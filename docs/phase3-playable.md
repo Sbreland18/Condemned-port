@@ -14,6 +14,10 @@ headless runner installs none: every pad reads as connected and idle, as before.
 - Keyboard and mouse are merged into user 0 together with its gamepad (buttons OR'd, the larger
   stick deflection wins), so both work at once. User 0 is always connected; users 1-3 only with
   a gamepad (`ERROR_DEVICE_NOT_CONNECTED` otherwise).
+- Bindings: `bindings.ini` next to the executable (written with the defaults on first run;
+  `runtime/input/bindings.cpp`): `Control = input[, input...]` with SDL key names or mouse
+  buttons, plus MouseSensitivity and InvertY. Unknown names are logged and skipped. Checked by
+  rebinding Start to Backspace: Enter no longer opens the menu, Backspace does.
 - Default keys: WASD left stick (Left Ctrl walks at half deflection), mouse right stick, left /
   right mouse button right / left trigger, Space A, C B, E X, R Y, Q LB, F RB, Left Shift LS,
   V RS, Esc or Enter START, Tab BACK, arrow keys d-pad. Clicking the window captures the mouse

@@ -1,0 +1,158 @@
+#include "bindings.h"
+#include "log.h"
+
+#include <SDL3/SDL.h>
+
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+namespace
+{
+    constexpr const char* kControlNames[size_t(Control::Count)] = {
+        "A", "B", "X", "Y", "LB", "RB", "LeftStickClick", "RightStickClick", "Start", "Back",
+        "DpadUp", "DpadDown", "DpadLeft", "DpadRight", "LeftTrigger", "RightTrigger",
+        "MoveForward", "MoveBack", "MoveLeft", "MoveRight", "Walk", "LookUp", "LookDown", "LookLeft", "LookRight",
+    };
+    constexpr const char* kMouseButtonNames[] = {"", "Mouse Left", "Mouse Middle", "Mouse Right", "Mouse X1", "Mouse X2"};
+
+    // The default file, also the source of the defaults.
+    constexpr char kDefaultFile[] = R"(# Condemned keyboard and mouse bindings (user 0). Edit and restart the game.
+# Each line: Control = input[, input...]. Inputs are SDL key names (W, Space, Left Ctrl,
+# Left Shift, Return, Escape, Up, ...) or Mouse Left / Mouse Right / Mouse Middle / Mouse X1 /
+# Mouse X2. A control left empty is unbound. A gamepad works at the same time.
+
+# Gamepad buttons
+A = Space
+B = C
+X = E
+Y = R
+LB = Q
+RB = F
+LeftStickClick = Left Shift
+RightStickClick = V
+Start = Escape, Return
+Back = Tab
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = Right
+LeftTrigger = Mouse Right
+RightTrigger = Mouse Left
+
+# Left stick (Walk halves the deflection)
+MoveForward = W
+MoveBack = S
+MoveLeft = A
+MoveRight = D
+Walk = Left Ctrl
+
+# Right stick from keys (the mouse also drives it)
+LookUp =
+LookDown =
+LookLeft =
+LookRight =
+
+# Mouse: the right stick follows the mouse's speed; full deflection at 1500 / sensitivity
+# counts per second.
+MouseSensitivity = 1.0
+InvertY = false
+)";
+
+    std::string Trim(const std::string& s)
+    {
+        size_t a = 0, b = s.size();
+        while (a < b && isspace(static_cast<unsigned char>(s[a])))
+            a++;
+        while (b > a && isspace(static_cast<unsigned char>(s[b - 1])))
+            b--;
+        return s.substr(a, b - a);
+    }
+
+    void Apply(std::istream& in, const char* source, Bindings& b)
+    {
+        bool replaced[size_t(Control::Count)] = {};
+        std::string line;
+        for (int number = 1; std::getline(in, line); number++)
+        {
+            line = Trim(line);
+            if (line.empty() || line[0] == '#')
+                continue;
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos)
+            {
+                LOG_INPUT(WARN, "%s:%d: expected Control = input", source, number);
+                continue;
+            }
+            const std::string name = Trim(line.substr(0, eq)), value = Trim(line.substr(eq + 1));
+            if (_stricmp(name.c_str(), "MouseSensitivity") == 0)
+            {
+                const float s = strtof(value.c_str(), nullptr);
+                if (s > 0)
+                    b.mouse_sensitivity = s;
+                else
+                    LOG_INPUT(WARN, "%s:%d: MouseSensitivity must be above 0", source, number);
+                continue;
+            }
+            if (_stricmp(name.c_str(), "InvertY") == 0)
+            {
+                b.invert_y = _stricmp(value.c_str(), "true") == 0 || value == "1";
+                continue;
+            }
+            size_t c = 0;
+            while (c < size_t(Control::Count) && _stricmp(name.c_str(), kControlNames[c]) != 0)
+                c++;
+            if (c == size_t(Control::Count))
+            {
+                LOG_INPUT(WARN, "%s:%d: unknown control \"%s\"", source, number, name.c_str());
+                continue;
+            }
+            if (!replaced[c]) // the file's line replaces the defaults of this control
+            {
+                std::erase_if(b.list, [&](const Binding& x) { return size_t(x.control) == c; });
+                replaced[c] = true;
+            }
+            std::stringstream inputs(value);
+            std::string input;
+            while (std::getline(inputs, input, ','))
+            {
+                input = Trim(input);
+                if (input.empty())
+                    continue;
+                bool found = false;
+                for (uint32_t m = 1; m < 6 && !found; m++)
+                    if (_stricmp(input.c_str(), kMouseButtonNames[m]) == 0)
+                        b.list.push_back({Control(c), true, m}), found = true;
+                if (!found)
+                {
+                    const SDL_Scancode key = SDL_GetScancodeFromName(input.c_str());
+                    if (key != SDL_SCANCODE_UNKNOWN)
+                        b.list.push_back({Control(c), false, uint32_t(key)}), found = true;
+                }
+                if (!found)
+                    LOG_INPUT(WARN, "%s:%d: unknown key or mouse button \"%s\"", source, number, input.c_str());
+            }
+        }
+    }
+}
+
+Bindings LoadBindings(const std::string& path)
+{
+    Bindings b;
+    std::istringstream defaults(kDefaultFile);
+    Apply(defaults, "default bindings", b);
+    std::ifstream file(path);
+    if (!file)
+    {
+        if (std::ofstream(path) << kDefaultFile)
+            LOG_INPUT(INFO, "Key bindings: wrote the defaults to %s", path.c_str());
+        else
+            LOG_INPUT(WARN, "Key bindings: %s could not be written; using the defaults", path.c_str());
+        return b;
+    }
+    Apply(file, path.c_str(), b);
+    LOG_INPUT(INFO, "Key bindings: %s (%zu inputs, mouse sensitivity %.2f%s)", path.c_str(), b.list.size(), b.mouse_sensitivity,
+              b.invert_y ? ", Y inverted" : "");
+    return b;
+}
