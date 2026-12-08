@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -12,6 +13,8 @@ namespace
 {
     std::filesystem::path g_game_dir = "source/extracted";
     std::filesystem::path g_save_dir;
+    std::mutex g_content_mutex;
+    std::map<std::string, std::filesystem::path> g_content_mounts; // lower-case root -> host
 
     std::string Lower(std::string s)
     {
@@ -77,6 +80,30 @@ namespace Vfs
         return root / "CondemnedPort" / "save";
     }
 
+    std::filesystem::path SaveDirectory()
+    {
+        if (g_save_dir.empty())
+            SetSaveDirectory(DefaultSaveDirectory());
+        std::error_code ec;
+        std::filesystem::create_directories(g_save_dir, ec);
+        return g_save_dir;
+    }
+
+    bool MountContent(const std::string& root, const std::filesystem::path& host)
+    {
+        std::lock_guard lock(g_content_mutex);
+        if (!g_content_mounts.emplace(Lower(root), host).second)
+            return false;
+        LOG_KERNEL(INFO, "VFS: %s:\\ -> %s (content package, writable)", root.c_str(), host.string().c_str());
+        return true;
+    }
+
+    bool UnmountContent(const std::string& root)
+    {
+        std::lock_guard lock(g_content_mutex);
+        return g_content_mounts.erase(Lower(root)) != 0;
+    }
+
     bool Resolve(const std::string& guest_path, std::filesystem::path& host, bool* writable)
     {
         host.clear();
@@ -85,6 +112,21 @@ namespace Vfs
         std::string p = guest_path;
         std::replace(p.begin(), p.end(), '/', '\\');
         const std::string lower = Lower(p);
+
+        if (const size_t colon = lower.find(':'); colon != std::string::npos && colon > 0)
+        {
+            std::lock_guard lock(g_content_mutex);
+            if (auto it = g_content_mounts.find(lower.substr(0, colon)); it != g_content_mounts.end())
+            {
+                std::string rest;
+                if (!Remainder(p, colon + 1, guest_path, rest))
+                    return false;
+                host = rest.empty() ? it->second : it->second / rest;
+                if (writable != nullptr)
+                    *writable = true;
+                return true;
+            }
+        }
 
         for (const Mount& m : kMounts)
         {
@@ -96,11 +138,8 @@ namespace Vfs
                 return false;
             if (m.writable)
             {
-                if (g_save_dir.empty())
-                    SetSaveDirectory(DefaultSaveDirectory());
-                std::error_code ec;
-                std::filesystem::create_directories(g_save_dir, ec);
-                host = rest.empty() ? g_save_dir : g_save_dir / rest;
+                const std::filesystem::path save = SaveDirectory();
+                host = rest.empty() ? save : save / rest;
             }
             else
             {

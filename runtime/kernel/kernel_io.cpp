@@ -18,6 +18,7 @@
 #include "kernel_objects.h"
 #include "log.h"
 #include "vfs.h"
+#include "xam_common.h"
 
 #include <ppc_context.h>
 
@@ -677,6 +678,10 @@ PPC_FUNC(__imp__NtClose)
     if (file != nullptr)
     {
         LOG_KERNEL(TRACE, "NtClose %08X (%s)", handle, file->guest_path.c_str());
+    }
+    else if (Xam::CloseHandle(handle))
+    {
+        LOG_KERNEL(TRACE, "NtClose %08X (xam enumerator)", handle);
     }
     else if (!Kernel::CloseObjectHandle(handle))
     {

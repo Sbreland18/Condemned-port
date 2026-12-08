@@ -55,3 +55,30 @@ from the title screen, Space starts New Game.
   starts (1.8 s). The movie soundtracks are WMA (format 0x161/0x162), decoded by the title.
 - Movie timing is not fixed by this: the intro movies still end after ~0.9 s / 0.25 s / ~0 s
   (play durations 8.97 / 14.54 / 11.01 s). Still being traced.
+## Portable saves (milestone 3)
+
+- Profile (`runtime/kernel/kernel_xam_user.cpp`): one local profile signed in as user 0, as
+  Xenia's `user_profile.cc` (XUID 0xB13EBABEBABEBABE, name "User"). Before this the title saw
+  no signed-in user and never saved. Profile settings read with Xenia's defaults; the
+  title-specific binary settings (the title writes 0x63E83FFF, 1000 bytes, at New Game) are
+  stored in `<save dir>\profile\534507D2\<setting id>.bin`.
+- Devices and content (`runtime/kernel/kernel_xam_content.cpp`, after Xenia's `xam_content.cc`,
+  `xam_content_device.cc`, `xam_enum.cc`, `xam_ui.cc`): one hard disk (id 1), selected by
+  XamShowDeviceSelectorUI without a dialog. Content packages are directories under
+  `<save dir>\content\<title id>\<content type>\<file name>\`, with the title's XCONTENT_DATA
+  beside them (`<file name>.xcontent`, keeps the display name). XamContentCreate(Ex) mounts a
+  package as `<root>:\` in the VFS until XamContentClose. Enumerators (XamEnumerate) are
+  runtime handles 0xFA000004 upward, closed by NtClose.
+- The title id 0x534507D2 is read from the XEX execution info header (0x40006, +0xC).
+- XamContentCreateEx's ninth argument (the XOVERLAPPED) is on the caller's stack at r1 + 0x54
+  (`stw r11,84(r1)` before the `bl` in sub_826BB910).
+- XOVERLAPPED completion writes result, extended error and length and signals the event
+  (Xenia CompleteOverlappedEx); completion routines (APCs) are logged, not called.
+- Rolling backups: when a package changed while it was open, XamContentClose copies it to
+  `<save dir>\backups\<title id>\<content type>\<file name>\<yyyymmdd-hhmmss-mmm>\`; the newest
+  5 are kept. Packages are also backed up before XamContentDelete or a create that replaces them.
+- The save directory is `%LOCALAPPDATA%\CondemnedPort\save` (or `--save-dir`).
+- Checked (three runs on one save directory): New Game creates `save:\checkpoint.sav` in
+  package `65535_65535_33568_52744_65535_65535` and backs it up; the next run's main menu offers
+  Load Game, which enumerates the package, opens it read-only (no backup) and loads into the
+  level; New Game over an existing save backs it up before deleting it.

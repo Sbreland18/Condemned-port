@@ -23,6 +23,7 @@ namespace
     // an 0xE0000000 allocation is visible through that view only.
     RangeHeap g_physical(0, GuestMemory::kPhysicalSize);
     std::mutex g_views_mutex;
+    uint32_t g_title_id = 0;
     std::map<uint32_t, uint32_t> g_physical_views; // physical start -> view base
 
     uint32_t BE32(const uint8_t* p)
@@ -102,6 +103,11 @@ namespace GuestMemory
         return g_base;
     }
 
+    uint32_t TitleId()
+    {
+        return g_title_id;
+    }
+
     uint32_t LoadXex(const std::string& path)
     {
         std::ifstream f(path, std::ios::binary);
@@ -129,8 +135,12 @@ namespace GuestMemory
             if (key == 0x00010100) entry = value;
             else if (key == 0x00010201) image_base = value;
             else if (key == 0x000003FF) file_format = value;
+            // Execution info (Xenia xex2_opt_execution_info): media id, version, base version,
+            // title id (+0xC), ...
+            else if (key == 0x00040006 && value + 0x10 <= d.size()) g_title_id = BE32(&d[value + 0xC]);
         }
 
+        LOG_KERNEL(INFO, "XEX title id %08X", g_title_id);
         const uint32_t image_size = BE32(&d[security_offset + 0x4]);
         const uint32_t load_address = BE32(&d[security_offset + 0x110]);
         if (image_base == 0)
@@ -315,5 +325,10 @@ namespace GuestMemory
     uint32_t Read32(uint32_t guest_addr)
     {
         return BE32(g_base + guest_addr);
+    }
+
+    uint64_t Read64(uint32_t guest_addr)
+    {
+        return (uint64_t(BE32(g_base + guest_addr)) << 32) | BE32(g_base + guest_addr + 4);
     }
 }

@@ -16,6 +16,8 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_io.cpp
     kernel/kernel_objects.cpp
     kernel/kernel_video.cpp
+    kernel/kernel_xam_content.cpp
+    kernel/kernel_xam_user.cpp
     kernel/runner.cpp
     kernel/vfs.cpp
 )

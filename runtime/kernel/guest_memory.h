@@ -23,6 +23,8 @@ namespace GuestMemory
     // Load an unencrypted, uncompressed XEX2 (default_unpacked.xex) at its load address.
     // Returns the entry point (0 on failure, logged).
     uint32_t LoadXex(const std::string& path);
+    // Title id from the loaded XEX's execution info header (0x40006, +0xC); 0 if none.
+    uint32_t TitleId();
 
     // Fill the indirect-call table: every code slot gets `unmapped`, then each
     // recompiled function start gets its host function.
@@ -77,4 +79,5 @@ namespace GuestMemory
     void Write64(uint32_t guest_addr, uint64_t value);
     uint16_t Read16(uint32_t guest_addr);
     uint32_t Read32(uint32_t guest_addr);
+    uint64_t Read64(uint32_t guest_addr);
 }

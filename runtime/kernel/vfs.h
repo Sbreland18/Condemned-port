@@ -19,6 +19,14 @@ namespace Vfs
     void SetSaveDirectory(const std::filesystem::path& dir);
     // %LOCALAPPDATA%\CondemnedPort\save (or .\save if LOCALAPPDATA is not set).
     std::filesystem::path DefaultSaveDirectory();
+    // The save directory in use (the default once anything asked for it), created on demand.
+    std::filesystem::path SaveDirectory();
+
+    // Content packages (xam content, kernel_xam_content.cpp): "root:\..." -> host directory,
+    // writable. `root` is the name without the colon, case-insensitive. False if `root` is
+    // already mounted.
+    bool MountContent(const std::string& root, const std::filesystem::path& host);
+    bool UnmountContent(const std::string& root);
 
     // Translate a guest path to a host path. Returns false (and logs) for devices that are
     // not mapped; `host` is left empty then. `writable` reports whether the mount is writable.
