@@ -38,6 +38,10 @@ namespace Port
         // cap the frame rate at background_fps (0 = no cap).
         bool pause_on_focus_loss = true;
         float background_fps = 30.0f;
+        // Effect toggles (patches/post_fx.cpp), read by the game on every use: head bob, the
+        // camera kick when hit, the blur and distortion of melee hits, bloom, and the black
+        // bars of scripted scenes. On = the game's own behaviour.
+        bool head_bob = true, camera_shake = true, damage_blur = true, bloom = true, letterbox = true;
 
         static const Config& Get();
     };

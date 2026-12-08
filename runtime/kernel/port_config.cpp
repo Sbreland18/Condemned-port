@@ -56,6 +56,15 @@ Borderless = off
 # off keeps it running, capped at BackgroundFrameRate (0 = no cap).
 PauseOnFocusLoss = on
 BackgroundFrameRate = 30
+
+# Effects (off removes them; on is the game's own look): the head bob while moving, the camera
+# kick when hit, the blur and distortion of melee hits, bloom around bright lights, and the
+# black bars of scripted scenes.
+HeadBob = on
+CameraShake = on
+DamageBlur = on
+Bloom = on
+Letterbox = on
 )";
 
         std::string Trim(const std::string& s)
@@ -176,6 +185,16 @@ BackgroundFrameRate = 30
                     ok = ParseNits(value, true, c.paper_white);
                 else if (Is(name, "PeakBrightness"))
                     ok = ParseNits(value, true, c.peak_brightness);
+                else if (Is(name, "HeadBob"))
+                    ok = ParseBool(value, c.head_bob);
+                else if (Is(name, "CameraShake"))
+                    ok = ParseBool(value, c.camera_shake);
+                else if (Is(name, "DamageBlur"))
+                    ok = ParseBool(value, c.damage_blur);
+                else if (Is(name, "Bloom"))
+                    ok = ParseBool(value, c.bloom);
+                else if (Is(name, "Letterbox"))
+                    ok = ParseBool(value, c.letterbox);
                 else
                 {
                     LOG_PATCH(WARN, "%s:%d: unknown setting \"%s\"", source, number, name.c_str());

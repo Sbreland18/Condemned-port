@@ -585,8 +585,10 @@ def float_of(bits):
 
 
 PC_SCENE = 'frontEnd_PC.xur'
+FX_SCENE = 'frontEnd_PCFx.xur'
 # The rows of the PC Settings page, top to bottom. The Ids are what patches/xui_pc_settings.cpp
-# looks up; it fills the choice lists and reads every row back.
+# looks up; it fills the choice lists and reads every row back. A 'button' row opens the scene
+# named in its fourth field.
 PC_ROWS = [
     ('PC_VSync', 'check', 'Vertical sync'),
     ('PC_FrameLimit', 'list', 'Frame rate limit'),
@@ -595,8 +597,18 @@ PC_ROWS = [
     ('PC_BackgroundFps', 'list', 'Background frame rate'),
     ('PC_HDR', 'check', 'HDR output *'),
     ('PC_Aspect', 'list', 'Aspect ratio *'),
+    ('PC_Effects', 'button', 'Effects', FX_SCENE),
 ]
 PC_NOTE = '* Applies after restarting the game'
+# The Effects page (PC Settings > Effects): the game's own effects, each on or off
+# (patches/post_fx.cpp).
+FX_ROWS = [
+    ('FX_HeadBob', 'check', 'Head bob'),
+    ('FX_CameraShake', 'check', 'Camera kick when hit'),
+    ('FX_DamageBlur', 'check', 'Blur when hit'),
+    ('FX_Bloom', 'check', 'Bloom'),
+    ('FX_Letterbox', 'check', 'Letterbox in scenes'),
+]
 
 
 def edit_options(scene):
@@ -630,19 +642,22 @@ def edit_options(scene):
     return scene
 
 
-def make_pc_scene(options_blob, schema):
-    """frontEnd_PC.xur, built from the Options scene so that it has its look: the same backdrop,
-    title, row label and control styles, and back / select buttons."""
+def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note_text=PC_NOTE):
+    """frontEnd_PC.xur (or, with FX_ROWS, the Effects page), built from the Options scene so
+    that it has its look: the same backdrop, title, row label, control and button styles, and
+    back / select buttons."""
+    row_defs = PC_ROWS if row_defs is None else row_defs
     scene = Scene(options_blob, schema)
     ed = Editor(scene)
     sc = ed.find(scene.root, 'XuiScene1')
     by_id = {scene.element_id(c): c for c in sc['children']}
     label_proto, list_proto, check_proto = by_id['XuiText27'], by_id['DifficultyList'], by_id['HelpText']
+    button_proto = by_id['AudioOptions']
     keep = [by_id['MenuLabel'], by_id['XuiBackButton1'], by_id['XuiButton1']]
-    ed.set(by_id['MenuLabel'], 'Text', 'PC Settings')
+    ed.set(by_id['MenuLabel'], 'Text', title)
     # No ClassOverride: OptionsScene would write the profile's game options on every press.
     ed.remove(sc, 'ClassOverride')
-    ed.set(sc, 'DefaultFocus', PC_ROWS[0][0])
+    ed.set(sc, 'DefaultFocus', row_defs[0][0])
     vect = scene.section('VECT')
 
     def vec(el, name):
@@ -651,18 +666,31 @@ def make_pc_scene(options_blob, schema):
     lx, _, lz = vec(label_proto, 'Position')
     cx, _, cz = vec(check_proto, 'Position')
     ix, _, iz = vec(list_proto, 'Position')
+    bx, by, bz = vec(button_proto, 'Position')
+    bpx, bpy, bpz = vec(button_proto, 'Pivot')
     # One line per checkbox; a choice list takes two: its label, then the chooser where the
     # Options page has Difficulty's (the notepad is too narrow for both on one line).
     # Lines are 34 units apart, as on the Options page.
     y, step = 165.0, 34.0
     rows = []
-    ids = [r[0] for r in PC_ROWS]
-    for n, (rid, kind, text) in enumerate(PC_ROWS):
+    ids = [r[0] for r in row_defs]
+    for n, (rid, kind, text, *target) in enumerate(row_defs):
         up, down = ids[n - 1], ids[(n + 1) % len(ids)]
         if kind == 'check':
             c = ed.clone(check_proto, rid)
             ed.set(c, 'Text', text)
             ed.set(c, 'Position', (cx, y, cz))
+        elif kind == 'button':
+            # Like PC Settings on the Options page: the button turns about its pivot, which
+            # moves with it (see edit_options).
+            # The button's text sits lower in its box than a checkbox's: 22 units up puts it on
+            # the notepad line.
+            c = ed.clone(button_proto, rid)
+            by_row = y - 22.0
+            ed.set(c, 'Text', text)
+            ed.set(c, 'PressPath', target[0])
+            ed.set(c, 'Position', (bx, by_row, bz))
+            ed.set(c, 'Pivot', (bpx, bpy - (by_row - by), bpz))
         else:
             label = ed.clone(label_proto, rid + 'Label')
             ed.set(label, 'Text', text)
@@ -677,18 +705,20 @@ def make_pc_scene(options_blob, schema):
         ed.set(c, 'NavDown', down)
         rows.append(c)
         y += step
-    note = ed.clone(label_proto, 'PC_Note')
-    ed.set(note, 'Text', PC_NOTE)
-    ed.set(note, 'Position', (lx, y + 6.0, lz))
-    ed.set(note, 'Width', 460.0)
-    ed.set(note, 'PointSize', 16.0)
-    rows.append(note)
+    if note_text:
+        note = ed.clone(label_proto, 'PC_Note')
+        ed.set(note, 'Text', note_text)
+        ed.set(note, 'Position', (lx, y + 12.0, lz))
+        ed.set(note, 'Width', 460.0)
+        ed.set(note, 'PointSize', 16.0)
+        rows.append(note)
     sc['children'] = rows + keep
     return scene
 
 
 def build_package(archive):
-    """The edited assets.xzp: Options gains the PC Settings button, and frontEnd_PC.xur is added."""
+    """The edited assets.xzp: Options gains the PC Settings button, and frontEnd_PC.xur and
+    frontEnd_PCFx.xur (its Effects page) are added."""
     schema = load_schema()
     header, files = xzp_read(read_archive_file(archive, PACKAGE))
     names = [n.lower() for n, _, _ in files]
@@ -697,11 +727,14 @@ def build_package(archive):
     i = names.index('frontend_options.xur')
     name, blob, trailer = files[i]
     pc = make_pc_scene(blob, schema).serialize()
+    fx = make_pc_scene(blob, schema, 'Effects', FX_ROWS, None).serialize()
     files[i] = (name, edit_options(Scene(blob, schema)).serialize(), trailer)
     files.insert(i + 1, (PC_SCENE, pc, trailer))
-    # Both edited scenes must read back.
+    files.insert(i + 2, (FX_SCENE, fx, trailer))
+    # The edited scenes must read back.
     Scene(files[i][1], schema)
     Scene(pc, schema)
+    Scene(fx, schema)
     return xzp_write(header, files)
 
 

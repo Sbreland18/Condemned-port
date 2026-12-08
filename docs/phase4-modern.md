@@ -451,3 +451,57 @@ Not done yet:
   microcode has been loaded from the level's archives; building them ahead of time needs the
   shaders pulled out of the archives at first launch, a later step.
 - Translation from microcode to HLSL (3.2 ms in the worst frame) is not cached.
+
+## Effect toggles (PC Settings > Effects)
+
+Five of the game's own effects can be turned off, in `graphics.ini` or on a new Effects page
+(the last row of PC Settings opens it). Changes apply at once, in menus and in the game:
+
+| Setting | Off does | Engine console variable(s), off value |
+|---|---|---|
+| `HeadBob` | no head bob of camera and weapon while moving | `HeadBob` 0 (disc autoexec.cfg: 1) |
+| `CameraShake` | no camera kick when the player is hit | `CamDamage` 0 |
+| `DamageBlur` | no overlay, blur and distortion when hit by a melee attack | `CameraMeleeDamageOverlay`, `CameraMeleeDamageOverlayBlur`, `CameraMeleeDamageDistortion` 0 |
+| `Bloom` | no bloom around bright lights | `ScreenBloom` 0 |
+| `Letterbox` | no black bars in scripted scenes | `LetterBoxDisabled` 1 |
+
+How (`patches/post_fx.cpp`): these are engine console variables that the game reads through
+its client interfaces, by handle (`GetConsoleVariable`, then `GetConsoleVariableFloat`, on
+the game's and on the engine's interface) or, for the server console, by name
+(`GetSConValueFloat`). The lookup by name (sub_821ADFE8) is hooked to note each variable's
+handles (ScreenBloom is in two consoles), and the three float getters answer the off value
+for them while the setting is off. Setting the variables in a file does not work: a
+`d:\settings.cfg` (which the engine opens after autoexec.cfg) or an edited autoexec.cfg is
+read at boot, yet HeadBob still read 1 in the level.
+
+What each variable does, from the code that reads it:
+
+- `HeadBob`: read each frame by sub_82A1F550 (with `sub_828FA628`, read-with-default).
+- `CamDamage`: the hit reaction sub_82957F70 applies the camera kick only when it is above 0.
+- `CameraMeleeDamage*`: read by the same hit reaction and the slow-motion code (sub_8295D5D0).
+- `ScreenBloom`: the bloom manager (sub_8299E798, once its blend material exists) reads it
+  each frame from the server console and passes it to its blend material as
+  `fBloomIntensity`, so 0 removes the bloom from the picture. (Its client-side copy, a
+  VarTrack read in sub_82427400, only feeds a bloom object's fade.)
+- `LetterBoxDisabled`: sub_82978478 shows the bars only when it is 0 (and the level or
+  `LetterBox` asks for them).
+
+Not found in this game: the executable has no strings or console variables for motion blur,
+film grain, chromatic aberration, vignette or depth of field (searched for blur, grain,
+vignet, chromatic, depthoffield, dof); the blur it has is the melee-hit effect above.
+
+Verified:
+
+- Main menu > Options > PC Settings: the page shows Effects as its last row; Effects opens the
+  page with five checkboxes, all on (`PC Settings page frontEnd_PCFx.xur open: 5 of 5 rows`).
+  Bloom pressed: `Graphics settings: Bloom = off saved to ...graphics.ini`; Escape: back to PC
+  Settings with Effects highlighted.
+- In the first level, through the pause menu (Options > PC Settings > Effects > Bloom, Escape
+  back to the game), screenshots of the same view before and after: the glow around the lamp
+  over the taped door is gone, the mean brightness of that part of the picture drops from 76
+  to 50 (of 255), and the next screenshot 3 s later is the same.
+- The log names each variable when the game first looks it up
+  (`Effect toggles: console variable HeadBob (handle 40111E60)`), and with `HeadBob = off`
+  the game's per-frame read returns 0.
+- Head bob, camera kick, blur when hit and letterbox were not seen on screen yet (they need
+  walking, being hit, or a scripted scene).

@@ -3,12 +3,14 @@
 // The page itself is a scene, frontEnd_PC.xur, that tools/xui_mod.py `build` adds to the
 // player's own assets.xzp (written to the git-ignored mods folder, loaded through
 // patches/mods_archive.cpp), together with a "PC Settings" button on frontEnd_Options.xur.
+// Its last row, Effects, opens a second page, frontEnd_PCFx.xur, with the effect toggles
+// (patches/post_fx.cpp); both pages work the same way.
 // Its rows are plain XUI checkboxes and choice lists with the Ids below and no class override
 // (the game's own option classes would write its profile settings). This file gives them
 // their values and applies what the player picks:
 //
 //   - XuiSceneCreate (hooked in patches/xui_center.cpp) calls XuiPcSettingsSceneCreated. For
-//     frontEnd_PC.xur the rows are found with XuiElementGetChildById = sub_82C8E128(r3 parent,
+//     either page the rows are found with XuiElementGetChildById = sub_82C8E128(r3 parent,
 //     r4 Id (UTF-16), r5 HXUIOBJ* out); each list gets its items (message 2013) and every row
 //     the current setting (2001 set check, 2008 set selection).
 //   - XuiSendMessage = sub_82C86090(r3 handle, r4 XUIMessage*) is hooked: a list asks its own
@@ -60,8 +62,17 @@ namespace
         uint32_t guest_text = 0;
     };
 
+    enum Page
+    {
+        kPcPage,
+        kEffectsPage,
+        kPageCount
+    };
+    constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur"};
+
     struct Row
     {
+        Page page;
         const char* id;
         const char* setting; // graphics.ini name
         bool list;
@@ -70,18 +81,25 @@ namespace
         int shown = -1; // the value last set or read: check 0/1, or the choice index
     };
 
-    // The page's rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
+    // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 7> g_rows = {{
-        {"PC_VSync", "VSync", false, {}},
-        {"PC_FrameLimit", "FrameRateLimit", true, {}},
-        {"PC_Borderless", "Borderless", false, {}},
-        {"PC_PauseUnfocused", "PauseOnFocusLoss", false, {}},
-        {"PC_BackgroundFps", "BackgroundFrameRate", true, {}},
-        {"PC_HDR", "HDR", false, {}},
-        {"PC_Aspect", "AspectRatio", true, {}},
+    std::array<Row, 12> g_rows = {{
+        {kPcPage, "PC_VSync", "VSync", false, {}},
+        {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
+        {kPcPage, "PC_Borderless", "Borderless", false, {}},
+        {kPcPage, "PC_PauseUnfocused", "PauseOnFocusLoss", false, {}},
+        {kPcPage, "PC_BackgroundFps", "BackgroundFrameRate", true, {}},
+        {kPcPage, "PC_HDR", "HDR", false, {}},
+        {kPcPage, "PC_Aspect", "AspectRatio", true, {}},
+        {kEffectsPage, "FX_HeadBob", "HeadBob", false, {}},
+        {kEffectsPage, "FX_CameraShake", "CameraShake", false, {}},
+        {kEffectsPage, "FX_DamageBlur", "DamageBlur", false, {}},
+        {kEffectsPage, "FX_Bloom", "Bloom", false, {}},
+        {kEffectsPage, "FX_Letterbox", "Letterbox", false, {}},
     }};
-    uint32_t g_scene = 0;
+    // Each page's scene while it is (or was last) open: the Effects page opens on top of the
+    // PC Settings page, which stays and is used again after Back.
+    std::array<uint32_t, kPageCount> g_scenes{};
     // True while the page is being filled: setting a row's selection sends notifications of its
     // own, which must not be read back as the player's choice.
     bool g_filling = false;
@@ -143,6 +161,16 @@ namespace
             return c.borderless;
         if (strcmp(row.setting, "PauseOnFocusLoss") == 0)
             return c.pause_on_focus_loss;
+        if (strcmp(row.setting, "HeadBob") == 0)
+            return c.head_bob;
+        if (strcmp(row.setting, "CameraShake") == 0)
+            return c.camera_shake;
+        if (strcmp(row.setting, "DamageBlur") == 0)
+            return c.damage_blur;
+        if (strcmp(row.setting, "Bloom") == 0)
+            return c.bloom;
+        if (strcmp(row.setting, "Letterbox") == 0)
+            return c.letterbox;
         return c.hdr;
     }
 
@@ -231,6 +259,14 @@ namespace
         return nullptr;
     }
 
+    bool IsPage(uint32_t handle)
+    {
+        for (uint32_t scene : g_scenes)
+            if (scene != 0 && scene == handle)
+                return true;
+        return false;
+    }
+
     void Apply(const Row& row, int value)
     {
         bool ok = true;
@@ -265,15 +301,21 @@ namespace
 
 void XuiPcSettingsSceneCreated(const std::string& file, uint32_t scene, PPCContext& ctx, uint8_t* base)
 {
-    if (_stricmp(file.c_str(), "frontEnd_PC.xur") != 0)
+    int page = 0;
+    while (page < kPageCount && _stricmp(file.c_str(), kPageFiles[page]) != 0)
+        page++;
+    if (page == kPageCount)
         return;
     const Scratch s{ctx, base};
     const Port::Config& c = Port::Config::Get();
-    g_scene = scene;
+    g_scenes[size_t(page)] = scene;
     g_filling = true;
-    int found = 0;
+    int found = 0, rows = 0;
     for (Row& row : g_rows)
     {
+        if (row.page != page)
+            continue;
+        rows++;
         row.handle = s.ChildById(scene, row.id);
         if (row.handle == 0)
         {
@@ -296,7 +338,7 @@ void XuiPcSettingsSceneCreated(const std::string& file, uint32_t scene, PPCConte
         }
     }
     g_filling = false;
-    LOG_PATCH(INFO, "PC Settings page open: %d of %zu rows (scene %08X)", found, g_rows.size(), scene);
+    LOG_PATCH(INFO, "PC Settings page %s open: %d of %d rows (scene %08X)", kPageFiles[page], found, rows, scene);
 }
 
 // XuiSendMessage(r3 handle, r4 XUIMessage*).
@@ -305,7 +347,7 @@ PPC_FUNC(sub_82C86090)
     const uint32_t handle = ctx.r3.u32, msg = ctx.r4.u32;
     if (msg != 0)
         XuiMenuMessage(handle, PPC_LOAD_U32(msg + 4));
-    if (g_scene == 0 || msg == 0)
+    if ((g_scenes[kPcPage] == 0 && g_scenes[kEffectsPage] == 0) || msg == 0)
     {
         __imp__sub_82C86090(ctx, base);
         return;
@@ -356,11 +398,11 @@ PPC_FUNC(sub_82C86090)
     // A checkbox pressed (action 1, sent to the page) or a list's selection changed (action 4,
     // sent to the list, then the page): data+0 action, data+4 the row. Only that row is read,
     // so the notifications while the page closes (from its buttons) change nothing.
-    if (id == kNotify && !g_filling && handle == g_scene && data != 0)
+    if (id == kNotify && !g_filling && IsPage(handle) && data != 0)
     {
         const uint32_t action = PPC_LOAD_U32(data);
         Row* source = RowOf(PPC_LOAD_U32(data + 4));
-        if (source != nullptr && (action == kNotifyPress || action == kNotifySelChanged))
+        if (source != nullptr && g_scenes[source->page] == handle && (action == kNotifyPress || action == kNotifySelChanged))
         {
             const uint64_t result = ctx.r3.u64;
             ReadBack(Scratch{ctx, base}, *source);
