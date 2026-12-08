@@ -57,5 +57,17 @@ invalid_instructions = [
     { data = 0x821700B0, size = 8 }, # __C_specific_handler import thunk, xboxkrnl ordinal 0x1A5 (106 functions)
 ]
 
-# functions = [ ]      # add manual boundaries here if analysis misses any
+# Manual function boundaries, for functions the analysis cuts short.
+# 0x825CD5A0 is the CRT memset (r3 = dst, r4 = byte, r5 = count): byte stores up to a
+# word boundary, 16-byte and 4-byte word stores, then up to three tail bytes:
+#   0x825CD628 stb r4,0(r6)  0x825CD62C bdzlr  0x825CD630 stb r4,1(r6)  0x825CD634 bdzlr
+#   0x825CD638 stb r4,2(r6)  0x825CD63C blr    (memmove starts at 0x825CD640)
+# The analysis ended it after the first bdzlr, so the tail became the separate functions
+# 0x825CD630/0x825CD638 and memset stored at most one tail byte: memset(p, 0, 6) left
+# p[5] alone. That left a stale coded-block flag in the WMV9 decoder's macroblock info
+# for skipped macroblocks, which decoded residual data that is not there and ran the
+# intro movies out of bits.
+functions = [
+    { address = 0x825CD5A0, size = 0xA0 },
+]
 # [[midasm_hook]]      # game patches go here later

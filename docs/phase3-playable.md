@@ -53,18 +53,32 @@ from the title screen, Space starts New Game.
   thread paces itself at 187.5 callbacks a second and the frames are dropped (logged).
 - Checked: the callback runs at ~190/s, and the first non-silent frame arrives as wblogo.wmv
   starts (1.8 s). The movie soundtracks are WMA (format 0x161/0x162), decoded by the title.
-- Movie timing is not fixed by this: the intro movies still end after ~0.9 s / 0.25 s / ~0 s
-  (play durations 8.97 / 14.54 / 11.01 s). Still being traced.
-- Movie early end, traced (not fixed): the player's decode thread (vtable slot 136,
-  0x82752BC0) gets E_UNEXPECTED (0x8000FFFF) from sub_82743D40 and calls slot 92, which stops
-  the movie. The error comes from the title's WMV9 (WMV3, 1280x720, main profile) video decoder,
-  not from audio: internal error 4 from sub_8288D9C0 (per-macroblock decode), raised when the
-  bit reader at decoder+80 overruns its input (+16 set). The bytes the decoder is fed
-  (sub_82755F30) hash-match the ASF video payloads of the file, so input delivery is correct.
-  For segalogo.wmv the failure is in frame 32, the first P frame with coded (non-skipped)
-  macroblocks; the only decoder function first called in that frame is sub_82868490, which
-  reads the escape-mode-3 level/run sizes (it matches FFmpeg's vc1 logic). Next step: compare
-  per-macroblock parsing against a reference VC-1 decoder to find the mistranslated step.
+- Intro movies (fixed): they used to end after ~0.9 s / 0.25 s / ~0 s. The title's WMV9
+  (WMV3, 1280x720, main profile) decoder raised internal error 4 in sub_8288D9C0 (per-macroblock
+  decode) when its bit reader at decoder+80 overran its input, and the player's decode thread
+  (vtable slot 136, 0x82752BC0) then stopped the movie on E_UNEXPECTED from sub_82743D40.
+- Root cause: the recompiled CRT memset (0x825CD5A0) was cut short. XenonAnalyse ended it at the
+  first `bdzlr` of its byte tail (0x825CD62C), so the stores at 0x825CD630 (`stb r4,1(r6)`) and
+  0x825CD638 (`stb r4,2(r6)`) were never translated (memmove starts at 0x825CD640). memset(p,0,6)
+  on the per-macroblock coded-block flags left p[5] stale, so a skipped macroblock after a coded
+  one still had its last chroma block marked coded: the decoder read residual bits that were not
+  there and ran out of bits. Fixed in `tools/config.toml` (`functions` entry: 0x825CD5A0, size
+  0xA0), no hand edits to `/recomp/`.
+- Found with `tools/vc1ref/` (debug-only, never linked into the game, see its README): FFmpeg's
+  WMV3 decoder built from the FFmpeg submodule with a probe that logs every macroblock's bit
+  position. Against a temporary hook in the game's MB loop, segalogo frame 32 matched
+  macroblock by macroblock until the first skipped MB after a coded one.
+- Checked: all three movies now play to their natural end (normal end status 0x00500004 from
+  sub_82749B50); AttractVideo.wmv opens ~44 s after boot. A 32 s macroblock trace
+  showed no decode errors.
+- Thread suspend/resume (fixed with it): the movie player's four threads (sub_82752958) set an
+  idle event, check a stop flag and NtSuspendThread themselves; at shutdown the player sets the
+  flag, NtResumeThread's them and waits for them to exit. On the host the resume can land in
+  the gap before the self-suspend, and one run in six hung there. Self-suspends now wait on the
+  kernel's dispatch lock (no host SuspendThread), and a resume of a running thread is kept and
+  makes its next self-suspend return at once. Checked: 6/6 headless runs to AttractVideo.
+- ctest timings follow the longer front end: `boot_reaches_front_end` has a 90 s timeout and
+  `title_screen_renders` checks swap 1000 (~34 s) instead of 300.
 - Debug aid: `--trace-lr ADDR` (repeatable, plus `--trace-lr-unique`) wraps every indirect-call
   target and logs the calls returning to ADDR with the target and the returned r3/f1. It finds
   which function a `bctrl` reaches. Host-to-guest calls (thread entry, audio and graphics
@@ -147,6 +161,6 @@ from the title screen, Space starts New Game.
   on the never-created achievement enumerator (XamUserCreateAchievementEnumerator is still a
   logged stub), and the XMsg/XamSession stubs (Live).
 - Not yet covered: a full playthrough of the level (needs a person at the controls), sound
-  effects and music (XMA, see above), and the intro movies' early end.
+  effects and music (XMA, see above).
 - Test-script note: arrow keys sent with `keybd_event` without KEYEVENTF_EXTENDEDKEY arrive as
   keypad keys, so the d-pad binding does not see them; WASD does.

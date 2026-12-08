@@ -132,12 +132,13 @@ add_test(NAME boot_reaches_main_loop
     COMMAND CondemnedHeadless "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
             --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_boot_main_loop.log"
             --timeout 40 --exit-after-swaps 300)
-# The front end runs: after the intro movies its attract mode opens AttractVideo.wmv (the
-# front-end config's AttractVideoScene, read in sub_828EA8D0), about 20 s after the last intro.
+# The front end runs: after the intro movies (segalogo, wblogo, monolithbumper: about 24 s)
+# its attract mode opens AttractVideo.wmv (the front-end config's AttractVideoScene, read in
+# sub_828EA8D0), about 20 s after the last intro: about 45 s in.
 add_test(NAME boot_reaches_front_end
     COMMAND CondemnedHeadless "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
             --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_boot_front_end.log"
-            --timeout 60 --exit-on-open AttractVideo.wmv)
+            --timeout 90 --exit-on-open AttractVideo.wmv)
 set_tests_properties(boot_reaches_main_loop boot_reaches_front_end PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 120
@@ -150,13 +151,14 @@ if(TARGET Condemned)
         COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
                 --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_windowed.log"
                 --timeout 40 --exit-after-swaps 120 --mute)
-    # The title screen renders: the frame presented at VdSwap 300 (the "Press START" screen has
-    # faded in from about swap 90) is read back and must have at least 5000 distinct colours
-    # and 20% lit pixels (about 41000 and 53% when it passes; CheckFrame in condemned_main.cpp).
+    # The title screen renders: the frame presented at VdSwap 1000 (about 34 s in; the
+    # "Press START" screen fades in after the intro movies end, about swap 720) is read back
+    # and must have at least 5000 distinct colours and 20% lit pixels (about 45000 and 53%
+    # when it passes; CheckFrame in condemned_main.cpp).
     add_test(NAME title_screen_renders
         COMMAND Condemned "${CONDEMNED_XEX}" --game-dir "${CONDEMNED_GAME_DIR}"
                 --save-dir "${CONDEMNED_TEST_SAVE_DIR}" --log "${CMAKE_CURRENT_BINARY_DIR}/test_title_screen.log"
-                --timeout 40 --check-frame 300 --mute)
+                --timeout 60 --check-frame 1000 --mute)
     set_tests_properties(windowed_presents_swaps title_screen_renders PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 120
