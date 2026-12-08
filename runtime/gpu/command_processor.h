@@ -90,7 +90,9 @@ private:
     void Resolve(const CompiledShader& vs);
     void ClearAfterResolve(uint32_t copy_control, const Rhi::Rect& rect);
     bool ReadVertexBuffer(uint32_t fetch_constant, std::vector<uint8_t>& out);
-    uint32_t BindTexture(uint32_t fetch_constant, uint32_t& sampler); // bindless index of the texture
+    // Bindless index of the texture; kind: 0 2D, 1 3D, 2 cube (its slot group in the shared
+    // constants: s{n}_Texture2D/3D/CubeDescriptorIndex).
+    uint32_t BindTexture(uint32_t fetch_constant, uint32_t& sampler, uint32_t& kind);
     void LogOnce(const char* format, ...);
 
     struct GuestBuffer

@@ -901,12 +901,14 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
             LogOnce("Texture fetch constant %u: only 0-15 are bound", n);
             continue;
         }
-        shared[n] = BindTexture(n, shared[48 + n]);
+        uint32_t kind = 0;
+        const uint32_t index = BindTexture(n, shared[48 + n], kind);
+        shared[16 * kind + n] = index;
         if (Tracing())
         {
             const uint32_t base = R(Reg::FETCH_CONSTANTS + 6 * n + 1) & 0x1FFFF000;
-            LOG_GPU(INFO, "  tf%u: base %08X%s, texture %u, sampler %u", n, base, m_resolved.count(base) ? " (resolved)" : "", shared[n],
-                    shared[48 + n]);
+            LOG_GPU(INFO, "  tf%u: base %08X%s, %s texture %u, sampler %u", n, base, m_resolved.count(base) ? " (resolved)" : "",
+                    kind == 0 ? "2D" : kind == 1 ? "3D" : "cube", index, shared[48 + n]);
         }
     }
     // Alpha test (RB_COLORCONTROL alpha_func bits 0-2, enable bit 3; the translated shader
@@ -1020,20 +1022,23 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
                 left, top, right, bottom);
 }
 
-uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
+uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& kind)
 {
     uint32_t d[6];
     for (uint32_t k = 0; k < 6; k++)
         d[k] = R(Reg::FETCH_CONSTANTS + 6 * n + k);
     sampler = 0;
+    // xenos.h DataDimension (dword 5 bits 9-10): 0 1D, 1 2D/stacked, 2 3D, 3 cube.
+    const uint32_t dimension = (d[5] >> 9) & 3;
+    kind = dimension == 2 ? 1 : dimension == 3 ? 2 : 0;
     if ((d[0] & 3) != 2) // xenos.h FetchConstantType::kTexture
     {
         LogOnce("Texture fetch constant %u is not a texture fetch constant (%08X)", n, d[0]);
         return 0;
     }
-    if (const uint32_t dimension = (d[5] >> 9) & 3; dimension != 1)
+    if (dimension == 0)
     {
-        LogOnce("Texture dimension %u is not supported yet", dimension);
+        LogOnce("1D textures are not supported yet (fetch constant %08X %08X)", d[0], d[1]);
         return 0;
     }
     if ((d[0] >> 2) & 0xFF)
@@ -1050,7 +1055,13 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
     sampler = m_device->SamplerIndex(sd);
 
     const uint32_t format = d[1] & 0x3F, endian = (d[1] >> 6) & 3, base = d[1] & 0xFFFFF000;
-    const uint32_t width = (d[2] & 0x1FFF) + 1, height = ((d[2] >> 13) & 0x1FFF) + 1, pitch = ((d[0] >> 22) & 0x1FF) * 32;
+    // Size (xenos.h xe_gpu_texture_fetch_t dword 2): 2D and cube 13/13 bits (cube: 6 faces),
+    // 3D 11/11/10 bits; each field holds size - 1. Stacked 2D textures use their first slice.
+    const bool volume = dimension == 2;
+    const uint32_t width = volume ? (d[2] & 0x7FF) + 1 : (d[2] & 0x1FFF) + 1;
+    const uint32_t height = volume ? ((d[2] >> 11) & 0x7FF) + 1 : ((d[2] >> 13) & 0x1FFF) + 1;
+    const uint32_t slices = volume ? ((d[2] >> 22) & 0x3FF) + 1 : dimension == 3 ? 6 : 1;
+    const uint32_t pitch = ((d[0] >> 22) & 0x1FF) * 32;
     const bool tiled = (d[0] >> 31) != 0;
 
     // Components before the swizzle: single- and two-component formats replicate their last
@@ -1069,6 +1080,7 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
     case 18: host_format = Rhi::Format::BC1_UNORM, log2_bpp = 3, block = 4; break; // k_DXT1
     case 19: host_format = Rhi::Format::BC2_UNORM, log2_bpp = 4, block = 4; break; // k_DXT2_3
     case 20: host_format = Rhi::Format::BC3_UNORM, log2_bpp = 4, block = 4; break; // k_DXT4_5
+    case 49: host_format = Rhi::Format::BC5_UNORM, log2_bpp = 4, block = 4; break; // k_DXN (Xenia: BC5)
     default:
         LogOnce("Texture format %u is not supported yet (sampled as black)", format);
         return 0;
@@ -1077,7 +1089,7 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
     // A texture that a resolve wrote holds the render target's colours; a resolve with the
     // red/blue swap stored them swapped in memory.
     const auto resolved = m_resolved.find(base & 0x1FFFFFFF);
-    if (resolved != m_resolved.end() && format == 6)
+    if (resolved != m_resolved.end() && format == 6 && kind == 0)
     {
         if (resolved->second.swap_rb)
             std::swap(components[0], components[2]);
@@ -1088,8 +1100,13 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
         const uint32_t s = (d[3] >> (1 + 3 * i)) & 7;
         swizzle.c[i] = s < 4 ? components[s] : s == 5 ? 5 : 4;
     }
-    if (resolved != m_resolved.end() && format == 6)
+    if (resolved != m_resolved.end() && format == 6 && kind == 0)
         return m_device->TextureIndex(*resolved->second.texture, swizzle);
+    if (volume && tiled)
+    {
+        LogOnce("Tiled 3D textures are not supported yet (fetch constant %08X %08X)", d[0], d[1]);
+        return 0;
+    }
 
     const uint32_t blocks_w = (width + block - 1) / block, blocks_h = (height + block - 1) / block;
     if (block > 1 && ((width | height) & 3) != 0)
@@ -1102,6 +1119,8 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
         td.width = blocks_w * block;
         td.height = blocks_h * block;
         td.format = host_format;
+        td.kind = volume ? Rhi::TextureKind::Texture3D : dimension == 3 ? Rhi::TextureKind::Cube : Rhi::TextureKind::Texture2D;
+        td.depth = volume ? slices : 1;
         td.name = "guest texture";
         gt.texture = m_device->CreateTexture(td);
         if (gt.texture == nullptr)
@@ -1111,24 +1130,36 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler)
     {
         const uint32_t bpp = 1u << log2_bpp, pitch_blocks = pitch / block;
         const uint32_t pitch_aligned = (std::max(pitch_blocks, blocks_w) + 31) & ~31u;
+        // Slices (Xenia texture_util GetGuestTextureLayout): rows of pitch (tiled: aligned to
+        // 32 blocks) times the height aligned to 32 texels; a 3D texture's depth slices follow
+        // each other at that stride, cube faces at that stride aligned to 4 KB.
+        const uint32_t row_bytes = (tiled ? pitch_aligned : pitch_blocks) * bpp;
+        uint32_t slice_rows = ((height + 31) & ~31u) / block;
+        if (tiled)
+            slice_rows = (slice_rows + 31) & ~31u;
+        const uint32_t slice_stride = volume ? row_bytes * slice_rows : (row_bytes * slice_rows + 4095) & ~4095u;
         const uint32_t extent = tiled ? pitch_aligned * ((blocks_h + 31) & ~31u) * bpp : (pitch_blocks * (blocks_h - 1) + blocks_w) * bpp;
-        const uint8_t* src = PhysicalRange(base, extent);
+        const uint8_t* src = PhysicalRange(base, slice_stride * (slices - 1) + extent);
         if (src == nullptr)
         {
-            LogOnce("Texture at 0x%08X (%ux%u, format %u) is not in allocated physical memory", base, width, height, format);
+            LogOnce("Texture at 0x%08X (%ux%ux%u, format %u) is not in allocated physical memory", base, width, height, slices, format);
             return 0;
         }
         const uint32_t x_or = EndianXor(endian);
         std::vector<uint8_t> texels(size_t(blocks_w) * blocks_h * bpp);
-        for (uint32_t y = 0; y < blocks_h; y++)
-            for (uint32_t x = 0; x < blocks_w; x++)
-            {
-                const uint32_t offset = tiled ? uint32_t(Tiled2D(int32_t(x), int32_t(y), pitch_aligned, log2_bpp))
-                                              : (y * pitch_blocks + x) * bpp;
-                for (uint32_t b = 0; b < bpp; b++)
-                    texels[(size_t(y) * blocks_w + x) * bpp + b] = src[(offset + b) ^ x_or];
-            }
-        m_device->UploadTexture(*gt.texture, texels.data(), blocks_w * bpp);
+        for (uint32_t z = 0; z < slices; z++)
+        {
+            const uint8_t* slice = src + size_t(z) * slice_stride;
+            for (uint32_t y = 0; y < blocks_h; y++)
+                for (uint32_t x = 0; x < blocks_w; x++)
+                {
+                    const uint32_t offset = tiled ? uint32_t(Tiled2D(int32_t(x), int32_t(y), pitch_aligned, log2_bpp))
+                                                  : (y * pitch_blocks + x) * bpp;
+                    for (uint32_t b = 0; b < bpp; b++)
+                        texels[(size_t(y) * blocks_w + x) * bpp + b] = slice[(offset + b) ^ x_or];
+                }
+            m_device->UploadTexture(*gt.texture, texels.data(), blocks_w * bpp, z);
+        }
         gt.uploaded_frame = m_frames;
     }
     return m_device->TextureIndex(*gt.texture, swizzle);

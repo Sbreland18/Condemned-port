@@ -41,6 +41,7 @@ namespace Rhi
         BC1_UNORM, // block-compressed: 4x4 texel blocks, sizes in texels a multiple of 4
         BC2_UNORM,
         BC3_UNORM,
+        BC5_UNORM, // two BC4 channels (Xenos DXN)
         D32_FLOAT_S8, // depth-stencil (32-bit float depth, 8-bit stencil)
     };
     uint32_t FormatBytes(Format format); // bytes per texel / element, per 4x4 block for BCn (rhi.cpp)
@@ -54,9 +55,13 @@ namespace Rhi
         bool operator==(const Swizzle&) const = default;
     };
 
+    enum class TextureKind : uint8_t { Texture2D, Texture3D, Cube };
+
     struct TextureDesc
     {
         uint32_t width = 1, height = 1;
+        TextureKind kind = TextureKind::Texture2D;
+        uint32_t depth = 1; // Texture3D: depth slices (Cube: always 6 faces)
         Format format = Format::R8G8B8A8_UNORM;
         bool render_target = false;
         bool depth_stencil = false; // format D32_FLOAT_S8
@@ -167,7 +172,8 @@ namespace Rhi
         // shaders receive in the shared constants; index 0 is a black texture and a
         // point-clamp sampler. Textures must outlive the frames that use them.
         virtual std::unique_ptr<Texture> CreateTexture(const TextureDesc& desc) = 0;
-        virtual void UploadTexture(Texture& texture, const void* data, uint32_t row_pitch) = 0;
+        // Replace one slice (a 3D texture's depth slice or a cube face, 0 for 2D textures).
+        virtual void UploadTexture(Texture& texture, const void* data, uint32_t row_pitch, uint32_t slice = 0) = 0;
         virtual uint32_t TextureIndex(Texture& texture, const Swizzle& swizzle) = 0;
         virtual uint32_t SamplerIndex(const SamplerDesc& desc) = 0;
         virtual std::unique_ptr<Buffer> CreateBuffer(uint32_t size, const char* name) = 0;

@@ -120,6 +120,7 @@ namespace
         case Rhi::Format::BC1_UNORM: return DXGI_FORMAT_BC1_UNORM;
         case Rhi::Format::BC2_UNORM: return DXGI_FORMAT_BC2_UNORM;
         case Rhi::Format::BC3_UNORM: return DXGI_FORMAT_BC3_UNORM;
+        case Rhi::Format::BC5_UNORM: return DXGI_FORMAT_BC5_UNORM;
         case Rhi::Format::D32_FLOAT_S8: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         case Rhi::Format::Unknown: break;
         }
@@ -235,6 +236,7 @@ float4 main(V i) : SV_Target
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
         uint32_t width = 0, height = 0;
         Rhi::Format format = Rhi::Format::Unknown;
+        Rhi::TextureKind kind = Rhi::TextureKind::Texture2D;
         int32_t rtv = -1;
         int32_t dsv = -1;
         std::vector<std::pair<Rhi::Swizzle, uint32_t>> views; // bindless SRV indices
@@ -459,11 +461,12 @@ float4 main(V i) : SV_Target
             t->width = desc.width;
             t->height = desc.height;
             t->format = desc.format;
+            t->kind = desc.kind;
             D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Dimension = desc.kind == Rhi::TextureKind::Texture3D ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             rd.Width = desc.width;
             rd.Height = desc.height;
-            rd.DepthOrArraySize = 1;
+            rd.DepthOrArraySize = UINT16(desc.kind == Rhi::TextureKind::Cube ? 6 : desc.kind == Rhi::TextureKind::Texture3D ? desc.depth : 1);
             rd.MipLevels = 1;
             rd.Format = ToDxgi(desc.format);
             rd.SampleDesc.Count = 1;
@@ -501,12 +504,19 @@ float4 main(V i) : SV_Target
             return t;
         }
 
-        void UploadTexture(Rhi::Texture& texture, const void* data, uint32_t row_pitch) override
+        void UploadTexture(Rhi::Texture& texture, const void* data, uint32_t row_pitch, uint32_t slice) override
         {
             auto& t = static_cast<D3D12Texture&>(texture);
             if (!EnsureOpen())
                 return;
-            const D3D12_RESOURCE_DESC rd = t.resource->GetDesc();
+            // A 3D texture is one subresource: copy one depth slice into it at z = slice. A cube
+            // face is its own subresource (array slice).
+            const bool volume = t.kind == Rhi::TextureKind::Texture3D;
+            D3D12_RESOURCE_DESC rd = t.resource->GetDesc();
+            if (volume)
+                rd.DepthOrArraySize = 1;
+            else if (slice >= rd.DepthOrArraySize)
+                return;
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
             UINT rows = 0;
             UINT64 row_bytes = 0, total = 0;
@@ -522,10 +532,11 @@ float4 main(V i) : SV_Target
             D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
             dst.pResource = t.resource.Get();
             dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.SubresourceIndex = volume ? 0 : slice;
             src.pResource = u.resource;
             src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             src.PlacedFootprint = footprint;
-            m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            m_list->CopyTextureRegion(&dst, 0, 0, volume ? slice : 0, &src, nullptr);
         }
 
         uint32_t TextureIndex(Rhi::Texture& texture, const Rhi::Swizzle& swizzle) override
@@ -544,9 +555,22 @@ float4 main(V i) : SV_Target
             const uint32_t index = m_srv_next++;
             D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
             vd.Format = ToDxgi(t.format);
-            vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             vd.Shader4ComponentMapping = ToComponentMapping(swizzle);
-            vd.Texture2D.MipLevels = 1;
+            switch (t.kind)
+            {
+            case Rhi::TextureKind::Texture2D:
+                vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                vd.Texture2D.MipLevels = 1;
+                break;
+            case Rhi::TextureKind::Texture3D:
+                vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                vd.Texture3D.MipLevels = 1;
+                break;
+            case Rhi::TextureKind::Cube:
+                vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                vd.TextureCube.MipLevels = 1;
+                break;
+            }
             m_device->CreateShaderResourceView(t.resource.Get(), &vd, CpuHandle(m_srv_heap.Get(), m_srv_size, index));
             t.views.emplace_back(swizzle, index);
             return index;
@@ -1102,7 +1126,7 @@ float4 main(V i) : SV_Target
             if (m_black == nullptr)
                 return false;
             const uint32_t black = 0xFF000000;
-            UploadTexture(*m_black, &black, 4);
+            UploadTexture(*m_black, &black, 4, 0);
             Rhi::SamplerDesc point;
             point.min = point.mag = Rhi::Filter::Point;
             if (TextureIndex(*m_black, Rhi::Swizzle{}) != 0 || SamplerIndex(point) != 0)
