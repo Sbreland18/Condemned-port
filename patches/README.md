@@ -15,3 +15,5 @@ overrides a recompiled function with a strong `PPC_FUNC(sub_X)` that calls `__im
   left out, for PauseOnFocusLoss (runtime/kernel/game_pause.h).
 - `widescreen.cpp`: Hor+ back buffer through the renderer's device creation (sub_8227D2A8),
   behind `AspectRatio` in `graphics.ini`, see `docs/phase4-modern.md`, Milestone 2.
+- `xui_center.cpp`: centres the XUI menu scenes (authored 1280 wide) in a wider frame, through
+  XuiSceneCreate (sub_82C92B40), see `docs/phase4-modern.md`, Milestone 2, menus and title cards.

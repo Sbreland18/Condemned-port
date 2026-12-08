@@ -71,16 +71,51 @@ What changes (`patches/widescreen.cpp`, `runtime/kernel/port_config.cpp`):
 Results at 21:9 (1696x720):
 
 - Gameplay and the in-engine cutscenes are Hor+: the same vertical framing as 16:9 with more
-  of the alley at both sides; no stretching.
+  of the alley at both sides; no stretching. (Corrected below, "Menus and title cards": this
+  held only after the bloom composite fix; before it the final pass cropped and stretched.)
 - The HUD (health bar, objective note, subtitles) uses the title's own XUI layout, which
   places it across the wide frame (health bar near the left edge, subtitles centred).
 
-Known issues (left for a follow-up):
+### Menus and title cards
 
-- The front-end menus and the pause menu are XUI scenes authored at 1280x720 and are drawn at
-  the left of the wide frame instead of centred.
-- The opening title cards (the 3D "Sega ... and Warner Bros. present" sequence) are framed off
-  centre.
+The two issues left above (menus at the left of the wide frame, opening title cards off
+centre) are fixed:
+
+- **Menu scenes** (`patches/xui_center.cpp`). The menus are XUI scenes (`global\ui\XUI\assets.xzp`)
+  authored 1280x720 on a canvas the size of the back buffer. Every scene is made by
+  XuiSceneCreate (`sub_82C92B40`); after it, a scene exactly 1280 wide is moved right by
+  (width - 1280) / 2 with XuiElementSetPosition (`sub_82C8DDF8`), so its children follow.
+  HUDScene.xur, which lays itself out across the canvas, and scenes of any other width are
+  left in place and logged.
+- **Menu text** (`runtime/gpu/command_processor_draw.cpp`). XUI text is the only thing drawn by
+  vertex shader `2590AC1DDF317525`, which projects with its own c0 = (1/640, 1/368), a fixed
+  1280-wide space (the constant 1/640 is at 0x8206E5D8), while the rest of XUI is drawn in
+  back-buffer pixels. At 1728 the text was stretched 1.35x and ran off its paper. For that
+  shader, c0.x = 1/640 becomes 2 / width.
+- **Bloom composite: title cards and gameplay** (same file). The in-engine "Sega of America
+  ... present" sequence was drawn correctly, then the bloom passes addressed the scene with
+  c255.xy = (1280, 720) (downsample `5260FB3AEDA898C7`, composite `098CE098D0C98C0A`, the last
+  full-screen pass of the frame), so the composite showed the left 1280 columns stretched:
+  every card sat at (x + 224) x 1.35. Gameplay goes through the same two passes with the same
+  constants (traced in level 1), so **the Milestone 2 result below was wrong**: gameplay
+  showed the left 1280 columns stretched 1.35x, not the Hor+ view (the wider FOV was rendered
+  and then cropped; in a dark alley it was not noticed by eye). For those two shaders an
+  exact (1280, 720) becomes (width, 720); at 16:9 nothing changes, and the 320x180 bloom
+  target then holds the whole scene, slightly squeezed, which the blur hides. Where the
+  title takes 1280 is not found yet; `vScene_ScreenRes` (0x831AA938) is set from a render
+  target's own size and is not it.
+
+Checked at 1728x720 (window on the 3440x1440 display) with `--capture-output`, against a
+16:9 run of the same frames:
+
+| Screen | 16:9 | 1728 before | 1728 now |
+| --- | --- | --- | --- |
+| Main menu, "Continue Game" | x 187-385 | 252-518 (left, stretched) | 411-609 (16:9 + 224) |
+| Game Options | | left, text past the paper | centred, text on the paper |
+| Pause menu (inGameMenu.xur, gameplay) | | left | centred, text on the paper |
+| SEGA / WB / Monolith logos, "Press START" | | left | centred |
+| "Warner Brothers Interactive Entertainment" card | x 188-968 | 557-1610 | 412-1192 (16:9 + 224) |
+| Level 1 gameplay with HUD (200 s, same moment) | | left 1280 columns stretched | full width: a second doorway and a bin at the right that were cut off; HUD unchanged |
 
 ## Milestone 3: HDR10 output
 

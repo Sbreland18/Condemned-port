@@ -991,6 +991,45 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         vs_constants[i] = R(ALU_CONSTANTS_VS + i);
         ps_constants[i] = R(ALU_CONSTANTS_PS + i);
     }
+    // XUI text (Hor+ widescreen, patches/widescreen.cpp and patches/xui_center.cpp). The text
+    // vertex shader 2590AC1DDF317525 is the only one that projects with c0 itself
+    // (shaderdump: oPos.x = (dot(pos, c3) + c3.w) * c0.x - c255.z), and the title sets
+    // c0 = (1/640, 1/368), a fixed 1280 x 736 space, whatever the device width (seen in
+    // --trace-draws on the 1728-wide front end). Every other XUI element is drawn in back-buffer
+    // pixels, so at a wider render width the text alone was stretched by width / 1280 and drifted
+    // off its boxes. c0.x becomes 2 / width so the text is in pixels like the rest; at 1280 the
+    // value is the title's own. c0.y is left alone: the height is the console's.
+    constexpr uint64_t kXuiTextVs = 0x2590AC1DDF317525ull;
+    constexpr uint32_t kOneOver640 = 0x3ACCCCCDu;
+    if (m_vs == kXuiTextVs && RenderWidth() != 1280 && vs_constants[0] == kOneOver640)
+    {
+        const float x = 2.0f / float(RenderWidth());
+        memcpy(&vs_constants[0], &x, 4);
+    }
+    // Bloom (Hor+): the last full-screen pass of the frame, in gameplay and in the in-engine
+    // title sequence ("Sega of America ... present"). Two passes address the whole scene in
+    // texels with c255.xy (shaderdump):
+    //   5260FB3AEDA898C7 downsample: texcoord = (pos * c255.zw + c255.z) * c255.xy, reading the
+    //                    scene (guest size = back buffer) into the 320x180 bloom target;
+    //   098CE098D0C98C0A composite:  texcoord0 = uv * c255.xy (scene), texcoord1 = uv * c255.zw
+    //                    (bloom target).
+    // The title sets c255.xy = (1280, 720) whatever the back-buffer width (--trace-draws in the
+    // title sequence and in level 1: (1280 720 0.5 -0.5) and (1280 720 320 180) while the scene
+    // texture is 1728x720), so at 1728 the composite showed the left 1280 columns stretched by
+    // 1.35: the cards sat right of centre and ran off the right edge, and gameplay lost the
+    // extra Hor+ width to a stretch. Where the 1280 comes from
+    // in the title is not found yet (vScene_ScreenRes, 0x831AA938, is set from a render target's
+    // own size and is not it). Only exactly (1280, 720) is replaced, by the back-buffer width,
+    // so a pass that already gets the real width, and 16:9, are unchanged; the 320x180 bloom
+    // target then holds the whole scene, slightly squeezed, which a blur does not show.
+    constexpr uint64_t kBloomDownsampleVs = 0x5260FB3AEDA898C7ull, kBloomCompositeVs = 0x098CE098D0C98C0Aull;
+    constexpr uint32_t kFloat1280 = 0x44A00000u, kFloat720 = 0x44340000u;
+    if ((m_vs == kBloomDownsampleVs || m_vs == kBloomCompositeVs) && RenderWidth() != 1280 &&
+        vs_constants[255 * 4] == kFloat1280 && vs_constants[255 * 4 + 1] == kFloat720 && RenderHeight() == 720)
+    {
+        const float w = float(RenderWidth());
+        memcpy(&vs_constants[255 * 4], &w, 4);
+    }
 
     // Scissor (logical coordinates; the window offset is not applied, see the file comment).
     const uint32_t tl = R(PA_SC_WINDOW_SCISSOR_TL), br = R(PA_SC_WINDOW_SCISSOR_BR);
@@ -1052,9 +1091,18 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         }
     }
     if (Tracing())
-        LOG_GPU(INFO, "  draw %u rendered: %u %s, scissor (%d,%d)-(%d,%d), vs c255 (%g %g %g %g)", m_draw_in_frame, g.count,
-                g.indexed ? "indices" : "vertices", left, top, right, bottom, RegFloat(ALU_CONSTANTS_VS + 4 * 255),
-                RegFloat(ALU_CONSTANTS_VS + 4 * 255 + 1), RegFloat(ALU_CONSTANTS_VS + 4 * 255 + 2), RegFloat(ALU_CONSTANTS_VS + 4 * 255 + 3));
+    {
+        // As uploaded (after the XUI text fix-up above).
+        const auto c = [&](uint32_t n, uint32_t k) {
+            float f;
+            memcpy(&f, &vs_constants[4 * n + k], 4);
+            return double(f);
+        };
+        LOG_GPU(INFO, "  draw %u rendered: %u %s, scissor (%d,%d)-(%d,%d), VS %016llX c255 (%g %g %g %g) c0 (%g %g %g %g) c3 (%g %g %g %g)",
+                m_draw_in_frame, g.count, g.indexed ? "indices" : "vertices", left, top, right, bottom,
+                static_cast<unsigned long long>(m_vs), c(255, 0), c(255, 1),
+                c(255, 2), c(255, 3), c(0, 0), c(0, 1), c(0, 2), c(0, 3), c(3, 0), c(3, 1), c(3, 2), c(3, 3));
+    }
 }
 
 uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& kind)

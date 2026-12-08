@@ -124,6 +124,7 @@ if(CONDEMNED_RHI_D3D12)
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mods_archive.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/frame_rate.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/focus_pause.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_center.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/widescreen.cpp")
     target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel winmm)
 
