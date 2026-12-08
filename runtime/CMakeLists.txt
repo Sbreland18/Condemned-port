@@ -117,7 +117,8 @@ if(CONDEMNED_RHI_D3D12)
 
     # Game patches (/patches): PPC_FUNC overrides of recompiled functions. An object library, so
     # every patch is linked and replaces the recompiled function's weak definition.
-    add_library(CondemnedPatches OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mouse_aim.cpp")
+    add_library(CondemnedPatches OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mouse_aim.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mods_archive.cpp")
     target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel)
 
     add_executable(Condemned condemned_main.cpp)

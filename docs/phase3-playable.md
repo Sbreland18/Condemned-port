@@ -197,11 +197,36 @@ from the title screen, Space starts New Game.
 - `runtime/kernel/vfs.cpp`: a file at `<mods dir>\<path>` replaces the disc file `<path>` for
   `d:\`, `game:\` and `\Device\Cdrom0\` paths (logged once per file). The mods directory is
   `mods\` next to the executable if it exists, or `--mods-dir dir`.
-- Only files the title opens through the file system can be replaced: the two `.Arch00`
-  archives, the `.wmv` movies and the loose config files. Assets inside the archives need a
-  hook in the title's archive reader (not done). Directory listings still show the disc.
+- Directory listings still show the disc.
 - Checked: with `StartupAssets\SEGALOGO.wmv` in a mods directory (a copy of wblogo.wmv),
   `game:\StartupAssets\segalogo.wmv` opens the mod file and plays as wblogo does.
+
+### Files inside the archives (Phase 3, archive-reader hook)
+
+- Archive format, read from the loader sub_8225A008 (version check `cmplwi r9,3`) and checked
+  against Layer0.Arch00 with a scratch parser. Big-endian: magic `LTAR` (bytes `RATL`),
+  version 3, string-table size, folder count, file count, three u32, a 16-byte id; the string
+  table; 32-byte file entries {name offset, u64 data offset, u64 stored size, u64 size, u32
+  compressed}; 16-byte folder entries {name offset, first subfolder, next folder, file
+  count}. Folder names are full paths (`database_string\English`), file names are leaves.
+  Compressed data is one zlib stream per file (1317 of the 1318 files in Layer0).
+- The file manager (sub_822088D8) asks each source in turn: archive sources through
+  sub_8225A3B0(archive, path), directory sources through sub_82259168, which opens
+  `<dir>\<path>` with the title's loose-file stream sub_8225BC20. Both return the same
+  stream interface.
+- `patches/mods_archive.cpp` hooks sub_8225A3B0: if `<mods dir>\<path>` exists it returns
+  sub_8225BC20("d:\<path>"), the stream a directory source would give, and the VFS resolves it
+  to the mod file. Otherwise the archive is searched as before. Mod files are plain
+  (uncompressed) files, at the same path they have inside the archive, for example
+  `mods\database_string\English\DARK.Strdb00p`. A mod file wins over every archive, and a
+  path in no archive is found too. Each replaced file is logged once (`[PATCH]`).
+- Checked: with `global\ui\XUI\assets.xzp` (the XUI package, unpacked from Layer0 with zlib)
+  edited so "Continue Game" reads "MOD Loaded!!!", the main menu shows the edited line, and
+  the log shows the hook returning the loose-file stream. With an unpacked, edited
+  `database_string\English\DARK.Strdb00p` in place as well, a 450 s play-through ran on the
+  mod files with no crash (31.8 fps). Mod files made from game data stay outside the
+  repository (the test used a folder under `build\`).
+
 ## Stability: first level (milestone 5, first pass)
 
 - Played with real key presses (Win32 `keybd_event` into the window, scratch script): title,

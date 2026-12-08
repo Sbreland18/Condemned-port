@@ -17,11 +17,13 @@ namespace Vfs
     void SetGameDirectory(const std::filesystem::path& dir);
     // Writable directory for d:\Save (created on demand).
     // Loose-file mods (CLAUDE.md /mods/): a file at <mods dir>\<path> replaces the disc file
-    // <path> (d:\, game:\ and \Device\Cdrom0\ paths) when the title opens it. Only files the
-    // title opens through the file system can be replaced (the .Arch00 archives, the .wmv
-    // movies, loose config files), not entries inside the archives. Directory listings still
-    // show the disc. Empty path: no mods.
+    // <path> (d:\, game:\ and \Device\Cdrom0\ paths) when the title opens it: the .Arch00
+    // archives, the .wmv movies, loose config files. Files inside the archives are replaced the
+    // same way by the archive-reader hook (patches/mods_archive.cpp), with <path> the file's
+    // path inside the archive. Directory listings still show the disc. Empty path: no mods.
     void SetModsDirectory(const std::filesystem::path& dir);
+    // True if the mods directory has a regular file at `relative` ('/' or '' separators).
+    bool HasModFile(const std::string& relative);
     void SetSaveDirectory(const std::filesystem::path& dir);
     // %LOCALAPPDATA%\CondemnedPort\save (or .\save if LOCALAPPDATA is not set).
     std::filesystem::path DefaultSaveDirectory();

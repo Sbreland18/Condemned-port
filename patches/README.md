@@ -7,3 +7,5 @@ overrides a recompiled function with a strong `PPC_FUNC(sub_X)` that calls `__im
 
 - `mouse_aim.cpp`: direct 1:1 mouse aim through the player look update (sub_8295A730), see
   `docs/phase3-playable.md`, Milestone 1.
+- `mods_archive.cpp`: `/mods/` override for files inside the `.Arch00` archives, through the
+  archive source's open (sub_8225A3B0), see `docs/phase3-playable.md`, /mods/.
