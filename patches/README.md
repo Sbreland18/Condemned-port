@@ -9,3 +9,5 @@ overrides a recompiled function with a strong `PPC_FUNC(sub_X)` that calls `__im
   `docs/phase3-playable.md`, Milestone 1.
 - `mods_archive.cpp`: `/mods/` override for files inside the `.Arch00` archives, through the
   archive source's open (sub_8225A3B0), see `docs/phase3-playable.md`, /mods/.
+- `frame_rate.cpp`: unlocked frame rate through the frame limiter (sub_8217B530) and the
+  swap-interval interrupt (sub_826CA318), behind `graphics.ini`, see `docs/phase4-modern.md`.

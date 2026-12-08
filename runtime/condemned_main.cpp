@@ -20,6 +20,7 @@
 #include "presenter.h"
 #include "runner.h"
 #include "host_audio.h"
+#include "port_config.h"
 
 #define SDL_MAIN_HANDLED // console program: plain main(), SDL_SetMainReady below
 #include <SDL3/SDL_filesystem.h>
@@ -116,6 +117,10 @@ int main(int argc, char** argv)
         return code;
 
     SDL_SetMainReady();
+    {
+        const char* base = SDL_GetBasePath(); // graphics.ini next to the executable (port_config.h)
+        Port::LoadConfig(std::string(base != nullptr ? base : "") + "graphics.ini"); // problems logged
+    }
     Presenter presenter;
     if (!presenter.Init(1280, 720, gpu_validation))
         return 5;

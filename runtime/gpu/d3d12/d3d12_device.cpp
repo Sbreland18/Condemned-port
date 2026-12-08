@@ -333,6 +333,14 @@ float4 main(V i) : SV_Target
             sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             sc.BufferCount = kBackBufferCount;
             sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            // Tearing presents (sync interval 0 with VSync off: VRR displays, uncapped rates).
+            ComPtr<IDXGIFactory5> factory5;
+            BOOL tearing = FALSE;
+            if (SUCCEEDED(m_factory.As(&factory5)) &&
+                SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))))
+                m_tearing = tearing != FALSE;
+            sc.Flags = m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+            LOG_GPU(INFO, "D3D12: tearing presents %s", m_tearing ? "supported" : "not supported");
             ComPtr<IDXGISwapChain1> swap_chain;
             if (!Check(m_factory->CreateSwapChainForHwnd(m_queue.Get(), m_hwnd, &sc, nullptr, nullptr, &swap_chain),
                        "CreateSwapChainForHwnd") ||
@@ -412,7 +420,8 @@ float4 main(V i) : SV_Target
             m_open = false;
             ID3D12CommandList* lists[] = {m_list.Get()};
             m_queue->ExecuteCommandLists(1, lists);
-            const HRESULT result = m_swap_chain->Present(sync_interval, 0);
+            const HRESULT result =
+                m_swap_chain->Present(sync_interval, sync_interval == 0 && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
             Frame& f = m_frames[m_frame_slot];
             f.fence_value = ++m_fence_counter;
             m_queue->Signal(m_fence.Get(), f.fence_value);
@@ -498,7 +507,8 @@ float4 main(V i) : SV_Target
             WaitIdle();
             for (auto& b : m_back_buffers)
                 b.Reset();
-            if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, kBackBufferFormat, 0), "ResizeBuffers") ||
+            if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, kBackBufferFormat,
+                                                    m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0), "ResizeBuffers") ||
                 !CreateBackBufferViews())
                 return false;
             m_width = width;
@@ -1381,6 +1391,7 @@ float4 main(V i) : SV_Target
         ComPtr<ID3D12InfoQueue> m_info_queue;
         ComPtr<ID3D12CommandQueue> m_queue;
         ComPtr<IDXGISwapChain3> m_swap_chain;
+        bool m_tearing = false; // DXGI_FEATURE_PRESENT_ALLOW_TEARING
         std::array<ComPtr<ID3D12Resource>, kBackBufferCount> m_back_buffers;
         ComPtr<ID3D12DescriptorHeap> m_rtv_heap, m_dsv_heap, m_srv_heap, m_sampler_heap;
         uint32_t m_dsv_size = 0, m_dsv_next = 0;

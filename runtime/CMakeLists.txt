@@ -27,6 +27,7 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_xam_misc.cpp
     kernel/kernel_xam_user.cpp
     kernel/kernel_xma.cpp
+    kernel/port_config.cpp
     audio/xma_codec.cpp
     kernel/runner.cpp
     kernel/vfs.cpp
@@ -118,8 +119,9 @@ if(CONDEMNED_RHI_D3D12)
     # Game patches (/patches): PPC_FUNC overrides of recompiled functions. An object library, so
     # every patch is linked and replaces the recompiled function's weak definition.
     add_library(CondemnedPatches OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mouse_aim.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mods_archive.cpp")
-    target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel)
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mods_archive.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/frame_rate.cpp")
+    target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel winmm)
 
     add_executable(Condemned condemned_main.cpp)
     target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedInput CondemnedAudio CondemnedPatches)

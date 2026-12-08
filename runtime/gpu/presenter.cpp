@@ -1,5 +1,6 @@
 #include "presenter.h"
 #include "log.h"
+#include "port_config.h"
 
 #include <SDL3/SDL.h>
 
@@ -81,8 +82,9 @@ bool Presenter::PumpEvents(const std::function<void(const SDL_Event&)>& on_event
 
 void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
 {
-    // Sync interval 1: present on the host's vertical blank, like the console's swap.
-    if (m_device->EndFrame(frame, 1))
+    // VSync on (graphics.ini): present on the host's vertical blank, like the console's swap.
+    // Off: at once (tearing where supported).
+    if (m_device->EndFrame(frame, Port::Config::Get().vsync ? 1 : 0))
     {
         const uint64_t n = m_presented.fetch_add(1) + 1;
         if (n == 1 || n % 600 == 0)
