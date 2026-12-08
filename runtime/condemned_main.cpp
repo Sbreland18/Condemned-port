@@ -11,6 +11,8 @@
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 //   --capture-output PREFIX@S1,S2,...  write the back buffer as presented (HDR10: PQ / Rec.2020)
 //                      to PREFIX-S.bbuf at S seconds after the window opens (tools/bbuf.py reads it)
+//   --dump-xui-schema NAMES@OUT  write the XUI classes named in NAMES (one per line) and their
+//                      property definitions to OUT (patches/xui_schema_dump.cpp, tools/xui_mod.py)
 // Closing the window ends the process with exit code 0.
 
 #include "audio_sink.h"
@@ -122,6 +124,16 @@ int main(int argc, char** argv)
         }
         else if (strcmp(argv[i], "--no-pause-unfocused") == 0)
             Port::SetIgnoreFocus(true), consumed = 1;
+        else if (strcmp(argv[i], "--dump-xui-schema") == 0 && i + 1 < argc)
+        {
+            const std::string arg = argv[i + 1];
+            const size_t at = arg.find('@');
+            if (at == std::string::npos)
+                LOG_KERNEL(ERROR, "--dump-xui-schema wants NAMES@OUT, got %s", arg.c_str());
+            else
+                Port::SetXuiSchemaDump(arg.substr(0, at), arg.substr(at + 1));
+            consumed = 2;
+        }
         else if (strcmp(argv[i], "--check-frame") == 0 && i + 1 < argc)
             check_frame = strtoull(argv[i + 1], nullptr, 10), consumed = 2;
         if (consumed == 0)

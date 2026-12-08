@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""XUI scene tool for the PC Settings menu (docs/phase4-modern.md, "Native PC Settings menu").
+
+The title's menus are XUI scenes (XUIB version 5, ".xur") packed in global\\ui\\XUI\\assets.xzp,
+which is stored inside Layer0.Arch00. This tool reads and writes them so the PC Settings page
+can be added to the player's own copy of the game at build time. It holds no game data: every
+scene it works on is read from the player's archive, and its output goes to a git-ignored folder.
+
+Format (read from the title's loader, not from documentation; addresses are default.xex):
+  XUIB header (sub_82CAF250): "XUIB", u32 version 5, u32 flags, u16 12, u32 file size,
+  u16 section count, then {tag, u32 offset, u32 size} per section: STRN (u16 length +
+  UTF-16BE strings, referenced 1-based), VECT (3 floats each), QUAT (4 floats each), CUST
+  (raw, referenced by byte offset), DATA (the element tree), DBUG (not read by the loader).
+  Element (sub_82CAEFC0): u16 class (string index), u8 flags; flags & 1: u16 value count and
+  the properties; flags & 2: u32 child count and the children; flags & 4: timelines.
+  Properties (sub_82CAEE30 / sub_82CAEAC8): one block per class from XuiElement down to the
+  element's class: a header byte whose low 3 bits are the mask length (0, 1, 2 or 4 bytes,
+  big-endian, bit i = definition i present), then the present values in definition order.
+  An indexed definition (flags & 1) first has a count (sub_82CAD968: a byte, or 0x80 | n
+  followed by an n-byte count). Values by type (the switch at 0x82CAED38): 1 bool u8; 2, 3
+  integer u32; 4 float; 5 string u16 index; 6 colour u32; 7 vector u32 index; 8 quaternion
+  u32 index; 9 nested: u16 value count, then a property block over the nested definitions;
+  10 custom: u32 CUST offset.
+  Timelines (sub_82CAE4F8): u32 named-frame count, each u16 name, u32 time, u8 command,
+  u16 target; then, if the element has children, u32 timeline count, each u16 element id,
+  u32 property count, each property (sub_82CAE098) a byte (depth in bits 0-6, 0x80 = u32
+  follows), then u8 class level (0 = the child's own class), u8 definition, one u8 per nested
+  level, the u32; then u32 keyframe count, each (sub_82CAE320) u32 time, 4 bytes of
+  interpolation, and a value per property (as above; none for types 9 and 10).
+
+The class schema (property definitions of every class the scenes use) is in xui_schema.json
+next to this file, made from a dump of the title's class registry: `names ARCHIVE > NAMES`,
+run the game with --dump-xui-schema NAMES@DUMP (patches/xui_schema_dump.cpp), then
+`schema DUMP`.
+"""
+
+import argparse
+import json
+import os
+import struct
+import sys
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCHEMA_PATH = os.path.join(HERE, 'xui_schema.json')
+PACKAGE = 'global\\ui\\XUI\\assets.xzp'  # inside Layer0.Arch00
+
+T_BOOL, T_INT, T_UINT, T_FLOAT, T_STRING, T_COLOR, T_VECTOR, T_QUAT, T_OBJECT, T_CUSTOM = range(1, 11)
+VALUE_FMT = {T_BOOL: '>B', T_INT: '>I', T_UINT: '>I', T_FLOAT: '>I', T_STRING: '>H', T_COLOR: '>I',
+             T_VECTOR: '>I', T_QUAT: '>I', T_CUSTOM: '>I'}
+
+
+# ---------------------------------------------------------------------------------------------
+# Schema
+
+
+def schema_from_dump(path):
+    """Builds the schema from the class-registry dump written by the debug probe."""
+    classes = {}
+    by_addr = {}
+    stack = []  # (indent, defs list)
+    cur_defs = None
+    for line in open(path, encoding='ascii', errors='replace'):
+        raw = line.rstrip('\n')
+        s = raw.strip()
+        indent = len(raw) - len(raw.lstrip(' '))
+        if s.startswith('level '):
+            parts = s.split()
+            addr = parts[3].rstrip(':')
+            words = parts[4:14]
+            names = dict(p.split('=', 1) for p in parts[14:] if p.startswith('name@'))
+            name = names.get('name@4')
+            base = names.get('name@8')
+            if addr not in by_addr:
+                by_addr[addr] = {'name': name, 'base': base, 'defs': []}
+                classes[name] = by_addr[addr]
+            cur_defs = by_addr[addr]['defs']
+            stack = [(indent + 2, cur_defs)]
+            continue
+        if s.startswith('def '):
+            while stack and stack[-1][0] > indent:
+                stack.pop()
+            if not stack or stack[-1][0] != indent:
+                continue
+            f = s.split()
+            words = [int(w, 16) for w in f[2:14]]
+            name = s.split('name=', 1)[1] if 'name=' in s else ''
+            d = {'name': name, 'flags': words[0], 'type': words[5]}
+            stack[-1][1].append(d)
+            continue
+        if s.startswith('nested '):
+            parent = stack[-1][1][-1]
+            parent['nested'] = []
+            stack.append((indent + 2, parent['nested']))
+    for c in classes.values():
+        if c['base'] is not None and c['base'] not in classes:
+            raise SystemExit('base class %s of %s not in the dump' % (c['base'], c['name']))
+    return {'classes': classes}
+
+
+def load_schema():
+    with open(SCHEMA_PATH) as f:
+        return json.load(f)['classes']
+
+
+def class_chain(schema, name):
+    """The class and its bases, most derived first."""
+    chain = []
+    while name is not None:
+        if name not in schema:
+            raise ValueError('class %s is not in the schema' % name)
+        chain.append(schema[name])
+        name = schema[name]['base']
+    return chain
+
+
+# ---------------------------------------------------------------------------------------------
+# Archive (Layer0.Arch00) and package (assets.xzp)
+
+
+def read_archive_file(arch_path, want):
+    """Returns the bytes of `want` (path inside the archive, backslashes) from an .Arch00."""
+    with open(arch_path, 'rb') as f:
+        head = f.read(48)
+        magic, ver, strsz, nfold, nfile = struct.unpack('>4sIIII', head[:20])
+        if magic != b'RATL' or ver != 3:
+            raise SystemExit('%s: not an archive (magic %r version %d)' % (arch_path, magic, ver))
+        strings = f.read(strsz)
+        files = [struct.unpack('>IQQQI', f.read(32)) for _ in range(nfile)]
+        folders = [struct.unpack('>IiiI', f.read(16)) for _ in range(nfold)]
+
+        def name_at(o):
+            return strings[o:strings.index(b'\0', o)].decode('ascii')
+
+        index = 0
+        want_l = want.lower()
+        for fold in folders:
+            folder = name_at(fold[0])
+            for i in range(fold[3]):
+                noff, doff, stored, size, compressed = files[index + i]
+                full = (folder + '\\' if folder else '') + name_at(noff)
+                if full.lower() == want_l:
+                    f.seek(doff)
+                    data = f.read(stored)
+                    if compressed:
+                        data = zlib.decompress(data)
+                    if len(data) != size:
+                        raise SystemExit('%s: size %d, expected %d' % (want, len(data), size))
+                    return data
+            index += fold[3]
+    raise SystemExit('%s not found in %s' % (want, arch_path))
+
+
+def xzp_read(data):
+    """XUIZ package: "XUIZ", u32 1, u32 package size, u32 1, u32 directory size, u16 count,
+    entries {u32 size, u32 offset, u8 name length, UTF-16BE name}; offsets from the end of the
+    directory. Each file's data is followed by a trailer that its size does not include: u64
+    FILETIME, u8 length, UTF-16BE source path (the authoring tool's; the title does not read it).
+    Returns (header, [(name, data, trailer)])."""
+    magic, ver, total, one, dirsize = struct.unpack('>4sIIII', data[:20])
+    if magic != b'XUIZ':
+        raise SystemExit('not an XUIZ package')
+    count = struct.unpack('>H', data[20:22])[0]
+    p = 22
+    entries = []
+    for _ in range(count):
+        size, off, nl = struct.unpack('>IIB', data[p:p + 9])
+        name = data[p + 9:p + 9 + 2 * nl].decode('utf-16-be')
+        p += 9 + 2 * nl
+        entries.append([name, off, size])
+    base = 0x16 + dirsize
+    if total != len(data):
+        raise SystemExit('package size %d, header says %d' % (len(data), total))
+    header = {'version': ver, 'one': one}
+    files = []
+    for i, (name, off, size) in enumerate(entries):
+        end = base + (entries[i + 1][1] if i + 1 < len(entries) else len(data) - base)
+        files.append((name, data[base + off:base + off + size], data[base + off + size:end]))
+    if sorted(e[1] for e in entries) != [e[1] for e in entries]:
+        raise SystemExit('package files are not in directory order')
+    return header, files
+
+
+def xzp_write(header, files):
+    """Writes a package with the files in the given order, packed back to back."""
+    dir_parts = []
+    blobs = []
+    off = 0
+    for name, blob, trailer in files:
+        nm = name.encode('utf-16-be')
+        dir_parts.append(struct.pack('>IIB', len(blob), off, len(name)) + nm)
+        blobs.append(blob + trailer)
+        off += len(blob) + len(trailer)
+    directory = struct.pack('>H', len(files)) + b''.join(dir_parts)
+    dirsize = len(directory) - 2  # the u16 count is part of the 0x16-byte header
+    body = b''.join(blobs)
+    total = 0x16 + dirsize + len(body)
+    head = struct.pack('>4sIIII', b'XUIZ', header['version'], total, header['one'], dirsize)
+    return head + directory + body
+
+
+# ---------------------------------------------------------------------------------------------
+# XUR
+
+
+class Reader:
+    def __init__(self, data, pos, end):
+        self.d, self.p, self.end = data, pos, end
+
+    def take(self, n):
+        if self.p + n > self.end:
+            raise ValueError('read past the end of DATA at %d' % self.p)
+        b = self.d[self.p:self.p + n]
+        self.p += n
+        return b
+
+    def u8(self):
+        return self.take(1)[0]
+
+    def u16(self):
+        return struct.unpack('>H', self.take(2))[0]
+
+    def u32(self):
+        return struct.unpack('>I', self.take(4))[0]
+
+
+def read_count(r):
+    b = r.u8()
+    if b & 0x80:
+        n = b & 0x7F
+        raw = r.take(n)
+        return {'byte': b, 'raw': raw.hex(), 'value': int.from_bytes(raw, 'big')}
+    return {'byte': b, 'value': b}
+
+
+def write_count(c):
+    if c['byte'] & 0x80:
+        return bytes([c['byte']]) + bytes.fromhex(c['raw'])
+    return bytes([c['byte']])
+
+
+def read_value(r, t):
+    if t == T_OBJECT:
+        raise AssertionError
+    return struct.unpack(VALUE_FMT[t], r.take(struct.calcsize(VALUE_FMT[t])))[0]
+
+
+def write_value(t, v):
+    return struct.pack(VALUE_FMT[t], v)
+
+
+def read_block(r, defs):
+    """One class's property block: header byte, mask, values."""
+    head = r.u8()
+    n = head & 7
+    mask = int.from_bytes(r.take(n), 'big') if n else 0
+    block = {'head': head, 'mask': mask, 'values': []}
+    if n not in (0, 1, 2, 4):
+        raise ValueError('mask length %d' % n)
+    for i, d in enumerate(defs):
+        if not (mask >> i) & 1:
+            continue
+        entry = {'def': d['name']}
+        count = 1
+        if d['flags'] & 1:
+            entry['count'] = read_count(r)
+            count = entry['count']['value']
+        vals = []
+        for _ in range(count):
+            if d['type'] == T_OBJECT:
+                nested_count = r.u16()
+                vals.append({'count': nested_count, 'block': read_block(r, d.get('nested', []))})
+            else:
+                vals.append(read_value(r, d['type']))
+        entry['values'] = vals
+        block['values'].append(entry)
+    for i in range(len(defs), n * 8):
+        if (mask >> i) & 1:
+            raise ValueError('mask bit %d past the %d definitions' % (i, len(defs)))
+    return block
+
+
+def write_block(block, defs):
+    n = block['head'] & 7
+    out = bytearray([block['head']])
+    if n:
+        out += block['mask'].to_bytes(n, 'big')
+    by_name = {d['name']: d for d in defs}
+    for entry in block['values']:
+        d = by_name[entry['def']]
+        if d['flags'] & 1:
+            out += write_count(entry['count'])
+        for v in entry['values']:
+            if d['type'] == T_OBJECT:
+                out += struct.pack('>H', v['count'])
+                out += write_block(v['block'], d.get('nested', []))
+            else:
+                out += write_value(d['type'], v)
+    return bytes(out)
+
+
+class Scene:
+    def __init__(self, data, schema):
+        self.schema = schema
+        if data[:4] != b'XUIB':
+            raise ValueError('not XUIB')
+        self.version, self.flags, self.hv, self.size, nsec = struct.unpack('>IIHIH', data[4:20])
+        if self.version != 5 or self.hv != 12:
+            raise ValueError('unsupported XUIB header %d/%d' % (self.version, self.hv))
+        if self.size != len(data):
+            raise ValueError('size %d != %d' % (self.size, len(data)))
+        # flags & 1: 40 bytes of object/string counts for the loader's allocator follow the
+        # header (sub_82CAF250); kept as they are, so such a scene must not be edited.
+        self.counts = data[20:60] if self.flags & 1 else b''
+        table = 20 + len(self.counts)
+        self.sections = []
+        self.offsets = []
+        for i in range(nsec):
+            tag, off, size = struct.unpack('>4sII', data[table + 12 * i:table + 12 + 12 * i])
+            self.sections.append([tag.decode('ascii'), data[off:off + size]])
+            self.offsets.append(off)
+        self.strings = self._strings()
+        data_sec = self.section('DATA')
+        r = Reader(data_sec, 0, len(data_sec))
+        self.root = self._read_element(r)
+        if r.p != len(data_sec):
+            raise ValueError('DATA has %d bytes after the tree' % (len(data_sec) - r.p))
+
+    def section(self, tag):
+        for t, b in self.sections:
+            if t == tag:
+                return b
+        return None
+
+    def _strings(self):
+        b = self.section('STRN') or b''
+        out = []
+        p = 0
+        while p < len(b):
+            n = struct.unpack('>H', b[p:p + 2])[0]
+            out.append(b[p + 2:p + 2 + 2 * n].decode('utf-16-be'))
+            p += 2 + 2 * n
+        return out
+
+    def string(self, idx):
+        return None if idx == 0 else self.strings[idx - 1]
+
+    def _read_element(self, r):
+        cls_idx = r.u16()
+        flags = r.u8()
+        cls = self.string(cls_idx)
+        el = {'class': cls, 'class_idx': cls_idx, 'flags': flags}
+        chain = class_chain(self.schema, cls)
+        if flags & 1:
+            el['value_count'] = r.u16()
+            el['blocks'] = [read_block(r, c['defs']) for c in reversed(chain)]
+        if flags & 2:
+            n = r.u32()
+            el['children'] = [self._read_element(r) for _ in range(n)]
+        if flags & 4:
+            el['timeline'] = self._read_timeline(r, el)
+        return el
+
+    def element_id(self, el):
+        for b in el.get('blocks', [])[:1]:
+            for e in b['values']:
+                if e['def'] == 'Id':
+                    return self.string(e['values'][0])
+        return None
+
+    def _prop_def(self, child, level, index, path):
+        chain = class_chain(self.schema, child['class'])
+        d = chain[level]['defs'][index]
+        for k in path:
+            d = d['nested'][k]
+        return d
+
+    def _read_timeline(self, r, el):
+        tl = {'frames': [], 'timelines': None}
+        nframes = r.u32()
+        for _ in range(nframes):
+            tl['frames'].append((r.u16(), r.u32(), r.u8(), r.u16()))
+        if not el.get('children'):
+            return tl
+        tl['timelines'] = []
+        ids = {self.element_id(c): c for c in el['children']}
+        for _ in range(r.u32()):
+            t = {'id': r.u16(), 'props': [], 'keys': []}
+            child = ids.get(self.string(t['id']))
+            if child is None:
+                raise ValueError('timeline for unknown element %r' % self.string(t['id']))
+            types = []
+            for _ in range(r.u32()):
+                b = r.u8()
+                depth = b & 0x7F
+                p = {'byte': b, 'path': []}
+                if depth:
+                    p['level'], p['index'] = r.u8(), r.u8()
+                    p['path'] = [r.u8() for _ in range(depth - 1)]
+                if b & 0x80:
+                    p['extra'] = r.u32()
+                t['props'].append(p)
+                types.append(self._prop_def(child, p['level'], p['index'], p['path'])['type'] if depth else 0)
+            for _ in range(r.u32()):
+                k = {'time': r.u32(), 'interp': r.take(4).hex(), 'values': []}
+                for ty in types:
+                    if ty in (T_OBJECT, T_CUSTOM, 0):
+                        k['values'].append(None)
+                    else:
+                        k['values'].append(read_value(r, ty))
+                t['keys'].append(k)
+            t['types'] = types
+            tl['timelines'].append(t)
+        return tl
+
+    # -- writing
+
+    def _write_element(self, el):
+        out = bytearray(struct.pack('>HB', el['class_idx'], el['flags']))
+        chain = class_chain(self.schema, el['class'])
+        if el['flags'] & 1:
+            out += struct.pack('>H', el['value_count'])
+            for b, c in zip(el['blocks'], reversed(chain)):
+                out += write_block(b, c['defs'])
+        if el['flags'] & 2:
+            out += struct.pack('>I', len(el['children']))
+            for c in el['children']:
+                out += self._write_element(c)
+        if el['flags'] & 4:
+            out += self._write_timeline(el['timeline'])
+        return bytes(out)
+
+    def _write_timeline(self, tl):
+        out = bytearray(struct.pack('>I', len(tl['frames'])))
+        for f in tl['frames']:
+            out += struct.pack('>HIBH', *f)
+        if tl['timelines'] is None:
+            return bytes(out)
+        out += struct.pack('>I', len(tl['timelines']))
+        for t in tl['timelines']:
+            out += struct.pack('>HI', t['id'], len(t['props']))
+            for p in t['props']:
+                out.append(p['byte'])
+                if p['byte'] & 0x7F:
+                    out += bytes([p['level'], p['index']] + p['path'])
+                if p['byte'] & 0x80:
+                    out += struct.pack('>I', p['extra'])
+            out += struct.pack('>I', len(t['keys']))
+            for k in t['keys']:
+                out += struct.pack('>I', k['time']) + bytes.fromhex(k['interp'])
+                for ty, v in zip(t['types'], k['values']):
+                    if v is not None:
+                        out += write_value(ty, v)
+        return bytes(out)
+
+    def _write_strings(self):
+        return b''.join(struct.pack('>H', len(s)) + s.encode('utf-16-be') for s in self.strings)
+
+    def serialize(self):
+        new = {'STRN': self._write_strings(), 'DATA': self._write_element(self.root)}
+        secs = [(t, new.get(t, b)) for t, b in self.sections]
+        head_len = 20 + len(self.counts) + 12 * len(secs)
+        # Sections in their original file order (by offset), packed back to back.
+        order = sorted(range(len(secs)), key=lambda i: self.offsets[i])
+        offsets = {}
+        pos = head_len
+        for i in order:
+            offsets[i] = pos
+            pos += len(secs[i][1])
+        out = bytearray(b'XUIB' + struct.pack('>IIHIH', self.version, self.flags, self.hv, pos, len(secs)) + self.counts)
+        for i, (t, b) in enumerate(secs):
+            out += t.encode('ascii') + struct.pack('>II', offsets[i], len(b))
+        for i in order:
+            out += secs[i][1]
+        return bytes(out)
+
+
+# ---------------------------------------------------------------------------------------------
+# Commands
+
+
+def cmd_schema(args):
+    schema = schema_from_dump(args.dump)
+    with open(SCHEMA_PATH, 'w', newline='\n') as f:
+        json.dump(schema, f, indent=1, sort_keys=True)
+        f.write('\n')
+    print('%d classes -> %s' % (len(schema['classes']), SCHEMA_PATH))
+
+
+def scene_strings(blob):
+    """The STRN strings of a scene, read without the schema (for the `names` command)."""
+    nsec = struct.unpack('>H', blob[18:20])[0]
+    table = 20 + (40 if struct.unpack('>I', blob[8:12])[0] & 1 else 0)
+    for i in range(nsec):
+        tag, off, size = struct.unpack('>4sII', blob[table + 12 * i:table + 12 + 12 * i])
+        if tag == b'STRN':
+            b, p, out = blob[off:off + size], 0, []
+            while p < len(b):
+                n = struct.unpack('>H', b[p:p + 2])[0]
+                out.append(b[p + 2:p + 2 + 2 * n].decode('utf-16-be'))
+                p += 2 + 2 * n
+            return out
+    return []
+
+
+def cmd_names(args):
+    _, files = xzp_read(read_archive_file(args.archive, PACKAGE))
+    names = set()
+    for name, blob, _ in files:
+        if name.lower().endswith('.xur') and blob[:4] == b'XUIB':
+            names.update(s for s in scene_strings(blob) if s.isidentifier())
+    for n in sorted(names):
+        print(n)
+
+
+def cmd_roundtrip(args):
+    schema = load_schema()
+    data = read_archive_file(args.archive, PACKAGE)
+    header, files = xzp_read(data)
+    ok = xzp_write(header, files) == data
+    print('assets.xzp: %d files, package rebuild %s' % (len(files), 'identical' if ok else 'DIFFERENT'))
+    scenes = [(n, b) for n, b, _ in files if n.lower().endswith('.xur')]
+    bad = 0
+    for name, blob in scenes:
+        try:
+            out = Scene(blob, schema).serialize()
+            same = out == blob
+        except Exception as e:  # report every scene, then fail
+            print('  %-32s ERROR %s' % (name, e))
+            bad += 1
+            continue
+        if not same:
+            bad += 1
+            first = next((i for i in range(min(len(out), len(blob))) if out[i] != blob[i]), min(len(out), len(blob)))
+            print('  %-32s DIFFERENT (%d vs %d bytes, first difference at %d)' % (name, len(out), len(blob), first))
+        elif args.verbose:
+            print('  %-32s identical (%d bytes)' % (name, len(blob)))
+    print('%d scenes: %d identical, %d not' % (len(scenes), len(scenes) - bad, bad))
+    return 0 if ok and bad == 0 else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    s = sub.add_parser('schema', help='make xui_schema.json from a class-registry dump')
+    s.add_argument('dump')
+    s.set_defaults(fn=cmd_schema)
+    s = sub.add_parser('names', help='list identifier-like scene strings (class name candidates) '
+                       'for --dump-xui-schema')
+    s.add_argument('archive', help='Layer0.Arch00')
+    s.set_defaults(fn=cmd_names)
+    s = sub.add_parser('roundtrip', help='parse and rewrite every scene in the archive; must be byte-identical')
+    s.add_argument('archive', help='Layer0.Arch00')
+    s.add_argument('-v', '--verbose', action='store_true')
+    s.set_defaults(fn=cmd_roundtrip)
+    args = ap.parse_args()
+    sys.exit(args.fn(args) or 0)
+
+
+if __name__ == '__main__':
+    main()

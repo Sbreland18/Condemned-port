@@ -276,3 +276,38 @@ Verification (2026-12-08, development PC):
   calls the same function as the start-up setting.
 - Focus also changed during the runs without the script doing it (Spencer was at the PC, or
   another window took the foreground). Every such change was logged and handled the same way.
+
+## Native PC Settings menu
+
+The PC settings (graphics.ini, input.ini, audio) get a page of their own inside the game's
+Options, on the main and pause menus, drawn by the game's own UI in its own style. The menus
+are XUI scenes (XUIB version 5, `.xur`) in `global\ui\XUI\assets.xzp` inside `Layer0.Arch00`,
+so the page is added by editing the player's own copy of that package at build time; the
+edited package goes to a git-ignored folder. No scene, edited or not, is ever committed.
+
+### Step 1: reading and rewriting the scenes (`tools/xui_mod.py`)
+
+The `.xur` format was read from the title's loader (the functions are listed in the tool's
+docstring). A scene stores each element's properties as one block per class, base class first,
+with a bitmask over that class's property definitions, so the tool needs the definition tables
+of every class in the game's order. Those are in the executable, so the game is asked for them:
+
+    py -I tools/xui_mod.py names source/extracted/Layer0.Arch00 > build/xui_names.txt
+    build/runtime/Condemned.exe --dump-xui-schema build/xui_names.txt@build/xui_schema_dump.txt
+    py -I tools/xui_mod.py schema build/xui_schema_dump.txt
+
+`--dump-xui-schema` (patches/xui_schema_dump.cpp) looks each candidate name up in the class
+registry when the title menu is up and writes the definitions of the classes found. The result
+is `tools/xui_schema.json`: 104 class names with their property names, types and flags, nothing
+else.
+
+The check before any edit is that the tool rebuilds the game's data byte for byte:
+
+    py -I tools/xui_mod.py roundtrip source/extracted/Layer0.Arch00
+
+    assets.xzp: 464 files, package rebuild identical
+    34 scenes: 34 identical, 0 not
+
+Every scene (element trees, property blocks, nested properties, animation timelines and
+keyframes, string tables) and the package itself (directory and per-file trailers) come back
+identical. A second run of the dump option gave a dump identical to the first.

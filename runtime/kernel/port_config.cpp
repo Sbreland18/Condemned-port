@@ -17,6 +17,7 @@ namespace Port
     {
         Config g_config;
         std::atomic<bool> g_focused{true}, g_ignore_focus{false};
+        std::string g_xui_schema_names, g_xui_schema_out; // set before the title starts
 
         constexpr char kDefaultFile[] = R"(# Condemned PC port graphics and frame-rate options. Edit and restart the game.
 
@@ -193,6 +194,22 @@ BackgroundFrameRate = 30
     void SetIgnoreFocus(bool ignore)
     {
         g_ignore_focus = ignore;
+    }
+
+    void SetXuiSchemaDump(const std::string& names_path, const std::string& out_path)
+    {
+        g_xui_schema_names = names_path;
+        g_xui_schema_out = out_path;
+    }
+
+    const std::string& XuiSchemaDumpNames()
+    {
+        return g_xui_schema_names;
+    }
+
+    const std::string& XuiSchemaDumpOut()
+    {
+        return g_xui_schema_out;
     }
 
     const Config& Config::Get()

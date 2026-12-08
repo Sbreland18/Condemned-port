@@ -1,0 +1,1079 @@
+{
+ "classes": {
+  "AttractButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "AttractButton"
+  },
+  "BackButtonOverride": {
+   "base": "XuiBackButton",
+   "defs": [],
+   "name": "BackButtonOverride"
+  },
+  "CheckBoxOverride": {
+   "base": "XuiCheckbox",
+   "defs": [],
+   "name": "CheckBoxOverride"
+  },
+  "ConceptArtListBox": {
+   "base": "XuiCommonList",
+   "defs": [],
+   "name": "ConceptArtListBox"
+  },
+  "ContinueGameButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "ContinueGameButton"
+  },
+  "ControlConfigScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "ControlConfigScene"
+  },
+  "ControlsSliderOverride": {
+   "base": "XuiSlider",
+   "defs": [],
+   "name": "ControlsSliderOverride"
+  },
+  "CrosshairListOverride": {
+   "base": "XuiList",
+   "defs": [],
+   "name": "CrosshairListOverride"
+  },
+  "DifficultyListOverride": {
+   "base": "XuiList",
+   "defs": [],
+   "name": "DifficultyListOverride"
+  },
+  "DumpsterBlockerMover": {
+   "base": "XuiButton",
+   "defs": [],
+   "name": "DumpsterBlockerMover"
+  },
+  "DumpsterButton": {
+   "base": "XuiButton",
+   "defs": [],
+   "name": "DumpsterButton"
+  },
+  "DumpsterScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "DumpsterScene"
+  },
+  "E3LevelLoadScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "E3LevelLoadScene"
+  },
+  "ExtrasGameButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "ExtrasGameButton"
+  },
+  "ExtrasList": {
+   "base": "XuiList",
+   "defs": [],
+   "name": "ExtrasList"
+  },
+  "FrontEndMenuOverride": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "FrontEndMenuOverride"
+  },
+  "HUDElementControl": {
+   "base": "XuiProgressBar",
+   "defs": [],
+   "name": "HUDElementControl"
+  },
+  "HUDScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "HUDScene"
+  },
+  "InGameMenuSceneOverride": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "InGameMenuSceneOverride"
+  },
+  "LeaderBoardPageDownButtton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "LeaderBoardPageDownButtton"
+  },
+  "LeaderBoardPageUpButtton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "LeaderBoardPageUpButtton"
+  },
+  "LeaderboardBackButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "LeaderboardBackButton"
+  },
+  "LeaderboardButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "LeaderboardButton"
+  },
+  "LeaderboardListBoxOverride": {
+   "base": "XuiList",
+   "defs": [],
+   "name": "LeaderboardListBoxOverride"
+  },
+  "LeaderboardNavigationArrow": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "LeaderboardNavigationArrow"
+  },
+  "LeaderboardScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "LeaderboardScene"
+  },
+  "LevelLoadScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "LevelLoadScene"
+  },
+  "LoadChapterListBox": {
+   "base": "XuiList",
+   "defs": [],
+   "name": "LoadChapterListBox"
+  },
+  "LoadGameButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "LoadGameButton"
+  },
+  "LoadGameListBox": {
+   "base": "XuiList",
+   "defs": [],
+   "name": "LoadGameListBox"
+  },
+  "MissionRestart": {
+   "base": "XuiButton",
+   "defs": [],
+   "name": "MissionRestart"
+  },
+  "MissionStatsButton": {
+   "base": "XuiButton",
+   "defs": [],
+   "name": "MissionStatsButton"
+  },
+  "MissionStatsScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "MissionStatsScene"
+  },
+  "MusicVolumeOverride": {
+   "base": "XuiSlider",
+   "defs": [],
+   "name": "MusicVolumeOverride"
+  },
+  "NavButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "NavButton"
+  },
+  "NewGameButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "NewGameButton"
+  },
+  "NextPageButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "NextPageButton"
+  },
+  "OptionsScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "OptionsScene"
+  },
+  "PauseButtonOverride": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "PauseButtonOverride"
+  },
+  "PitFightAIList": {
+   "base": "XuiCommonList",
+   "defs": [],
+   "name": "PitFightAIList"
+  },
+  "PitFightReset": {
+   "base": "XuiButton",
+   "defs": [],
+   "name": "PitFightReset"
+  },
+  "PitFightScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "PitFightScene"
+  },
+  "PitFightStart": {
+   "base": "XuiButton",
+   "defs": [],
+   "name": "PitFightStart"
+  },
+  "PitFightWeaponList": {
+   "base": "XuiCommonList",
+   "defs": [],
+   "name": "PitFightWeaponList"
+  },
+  "PrevPageButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "PrevPageButton"
+  },
+  "PropagandaAudioButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "PropagandaAudioButton"
+  },
+  "PropagandaBackButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "PropagandaBackButton"
+  },
+  "PropagandaImagesButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "PropagandaImagesButton"
+  },
+  "PropagandaMenuBackButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "PropagandaMenuBackButton"
+  },
+  "PropagandaOverride": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "PropagandaOverride"
+  },
+  "PropagandaVideoButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "PropagandaVideoButton"
+  },
+  "QuitGameButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "QuitGameButton"
+  },
+  "ReloadLevelButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "ReloadLevelButton"
+  },
+  "RestartFromCheckpointButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "RestartFromCheckpointButton"
+  },
+  "RestoreCheckpointButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "RestoreCheckpointButton"
+  },
+  "SaveCheckpointButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "SaveCheckpointButton"
+  },
+  "SaveCheckpointListBox": {
+   "base": "XuiList",
+   "defs": [],
+   "name": "SaveCheckpointListBox"
+  },
+  "SaveGameButton": {
+   "base": "XuiNavButton",
+   "defs": [],
+   "name": "SaveGameButton"
+  },
+  "SaveGameListBox": {
+   "base": "XuiList",
+   "defs": [],
+   "name": "SaveGameListBox"
+  },
+  "SaveLoadGameScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "SaveLoadGameScene"
+  },
+  "SelectStorageButton": {
+   "base": "XuiButton",
+   "defs": [],
+   "name": "SelectStorageButton"
+  },
+  "SliderOverride": {
+   "base": "XuiSlider",
+   "defs": [],
+   "name": "SliderOverride"
+  },
+  "SoundVolumeOverride": {
+   "base": "XuiSlider",
+   "defs": [],
+   "name": "SoundVolumeOverride"
+  },
+  "SoundtrackListOverride": {
+   "base": "XuiCommonList",
+   "defs": [],
+   "name": "SoundtrackListOverride"
+  },
+  "SplashScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "SplashScene"
+  },
+  "TextureRenderControl": {
+   "base": "XuiProgressBar",
+   "defs": [],
+   "name": "TextureRenderControl"
+  },
+  "VideoOptionsAccept": {
+   "base": "XuiBackButton",
+   "defs": [],
+   "name": "VideoOptionsAccept"
+  },
+  "VideoOptionsBrightness": {
+   "base": "XuiSlider",
+   "defs": [],
+   "name": "VideoOptionsBrightness"
+  },
+  "VideoOptionsCancel": {
+   "base": "XuiBackButton",
+   "defs": [],
+   "name": "VideoOptionsCancel"
+  },
+  "VideoOptionsContrast": {
+   "base": "XuiSlider",
+   "defs": [],
+   "name": "VideoOptionsContrast"
+  },
+  "VideoOptionsLightness": {
+   "base": "XuiSlider",
+   "defs": [],
+   "name": "VideoOptionsLightness"
+  },
+  "VoiceVolumeOverride": {
+   "base": "XuiSlider",
+   "defs": [],
+   "name": "VoiceVolumeOverride"
+  },
+  "XuiBackButton": {
+   "base": "XuiButton",
+   "defs": [],
+   "name": "XuiBackButton"
+  },
+  "XuiButton": {
+   "base": "XuiControl",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "PressKey",
+     "type": 3
+    }
+   ],
+   "name": "XuiButton"
+  },
+  "XuiCanvas": {
+   "base": "XuiElement",
+   "defs": [],
+   "name": "XuiCanvas"
+  },
+  "XuiCaret": {
+   "base": "XuiControl",
+   "defs": [],
+   "name": "XuiCaret"
+  },
+  "XuiCheckbox": {
+   "base": "XuiControl",
+   "defs": [],
+   "name": "XuiCheckbox"
+  },
+  "XuiCommonList": {
+   "base": "XuiList",
+   "defs": [
+    {
+     "flags": 4,
+     "name": "ItemsText",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "ItemsImage",
+     "type": 5
+    }
+   ],
+   "name": "XuiCommonList"
+  },
+  "XuiControl": {
+   "base": "XuiElement",
+   "defs": [
+    {
+     "flags": 8,
+     "name": "ClassOverride",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "Visual",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "Enabled",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "UnfocusedInput",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "NavLeft",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "NavRight",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "NavUp",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "NavDown",
+     "type": 5
+    },
+    {
+     "flags": 4,
+     "name": "Text",
+     "type": 5
+    },
+    {
+     "flags": 6,
+     "name": "PointSize",
+     "type": 4
+    },
+    {
+     "flags": 16,
+     "name": "ImagePath",
+     "type": 5
+    }
+   ],
+   "name": "XuiControl"
+  },
+  "XuiEdit": {
+   "base": "XuiControl",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "TextLimit",
+     "type": 3
+    },
+    {
+     "flags": 4,
+     "name": "AllowedChars",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "PasswordChar",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "ReadOnly",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "Multiline",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "SmoothScroll",
+     "type": 1
+    }
+   ],
+   "name": "XuiEdit"
+  },
+  "XuiElement": {
+   "base": null,
+   "defs": [
+    {
+     "flags": 0,
+     "name": "Id",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "Width",
+     "type": 4
+    },
+    {
+     "flags": 0,
+     "name": "Height",
+     "type": 4
+    },
+    {
+     "flags": 0,
+     "name": "Position",
+     "type": 7
+    },
+    {
+     "flags": 0,
+     "name": "Scale",
+     "type": 7
+    },
+    {
+     "flags": 0,
+     "name": "Rotation",
+     "type": 8
+    },
+    {
+     "flags": 0,
+     "name": "Opacity",
+     "type": 4
+    },
+    {
+     "flags": 0,
+     "name": "Anchor",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "Pivot",
+     "type": 7
+    },
+    {
+     "flags": 0,
+     "name": "Show",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "BlendMode",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "DisableTimelineRecursion",
+     "type": 1
+    },
+    {
+     "flags": 8,
+     "name": "DesignTime",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "ColorWriteFlags",
+     "type": 3
+    }
+   ],
+   "name": "XuiElement"
+  },
+  "XuiExtrasSceneOverride": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "XuiExtrasSceneOverride"
+  },
+  "XuiExtrasVideoScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "XuiExtrasVideoScene"
+  },
+  "XuiFigure": {
+   "base": "XuiElement",
+   "defs": [
+    {
+     "flags": 2,
+     "name": "Stroke",
+     "nested": [
+      {
+       "flags": 0,
+       "name": "StrokeWidth",
+       "type": 4
+      },
+      {
+       "flags": 0,
+       "name": "StrokeColor",
+       "type": 6
+      }
+     ],
+     "type": 9
+    },
+    {
+     "flags": 0,
+     "name": "Fill",
+     "nested": [
+      {
+       "flags": 2,
+       "name": "FillType",
+       "type": 3
+      },
+      {
+       "flags": 2,
+       "name": "FillColor",
+       "type": 6
+      },
+      {
+       "flags": 2,
+       "name": "TextureFileName",
+       "type": 5
+      },
+      {
+       "flags": 2,
+       "name": "Gradient",
+       "nested": [
+        {
+         "flags": 0,
+         "name": "Radial",
+         "type": 1
+        },
+        {
+         "flags": 10,
+         "name": "NumStops",
+         "type": 2
+        },
+        {
+         "flags": 1,
+         "name": "StopColor",
+         "type": 6
+        },
+        {
+         "flags": 1,
+         "name": "StopPos",
+         "type": 4
+        }
+       ],
+       "type": 9
+      },
+      {
+       "flags": 0,
+       "name": "Translation",
+       "type": 7
+      },
+      {
+       "flags": 0,
+       "name": "Scale",
+       "type": 7
+      },
+      {
+       "flags": 0,
+       "name": "Rotation",
+       "type": 4
+      },
+      {
+       "flags": 0,
+       "name": "WrapX",
+       "type": 3
+      },
+      {
+       "flags": 0,
+       "name": "WrapY",
+       "type": 3
+      },
+      {
+       "flags": 0,
+       "name": "BrushFlags",
+       "type": 3
+      }
+     ],
+     "type": 9
+    },
+    {
+     "flags": 2,
+     "name": "Closed",
+     "type": 1
+    },
+    {
+     "flags": 2,
+     "name": "Points",
+     "type": 10
+    }
+   ],
+   "name": "XuiFigure"
+  },
+  "XuiGroup": {
+   "base": "XuiElement",
+   "defs": [],
+   "name": "XuiGroup"
+  },
+  "XuiImage": {
+   "base": "XuiElement",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "SizeMode",
+     "type": 3
+    },
+    {
+     "flags": 16,
+     "name": "ImagePath",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "BrushFlags",
+     "type": 3
+    }
+   ],
+   "name": "XuiImage"
+  },
+  "XuiImagePresenter": {
+   "base": "XuiElement",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "SizeMode",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "DataAssociation",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "BrushFlags",
+     "type": 3
+    }
+   ],
+   "name": "XuiImagePresenter"
+  },
+  "XuiIntroVideoScene": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "XuiIntroVideoScene"
+  },
+  "XuiLabel": {
+   "base": "XuiControl",
+   "defs": [],
+   "name": "XuiLabel"
+  },
+  "XuiList": {
+   "base": "XuiControl",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "Wrap",
+     "type": 1
+    }
+   ],
+   "name": "XuiList"
+  },
+  "XuiListItem": {
+   "base": "XuiCheckbox",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "Layout",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "Checkable",
+     "type": 1
+    }
+   ],
+   "name": "XuiListItem"
+  },
+  "XuiNavButton": {
+   "base": "XuiButton",
+   "defs": [
+    {
+     "flags": 16,
+     "name": "PressPath",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "StayVisible",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "SrcTransIndex",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "DestTransIndex",
+     "type": 3
+    }
+   ],
+   "name": "XuiNavButton"
+  },
+  "XuiProgressBar": {
+   "base": "XuiControl",
+   "defs": [
+    {
+     "flags": 8,
+     "name": "RangeMin",
+     "type": 2
+    },
+    {
+     "flags": 8,
+     "name": "RangeMax",
+     "type": 2
+    },
+    {
+     "flags": 0,
+     "name": "Value",
+     "type": 2
+    }
+   ],
+   "name": "XuiProgressBar"
+  },
+  "XuiRadioButton": {
+   "base": "XuiControl",
+   "defs": [],
+   "name": "XuiRadioButton"
+  },
+  "XuiRadioGroup": {
+   "base": "XuiControl",
+   "defs": [],
+   "name": "XuiRadioGroup"
+  },
+  "XuiScene": {
+   "base": "XuiControl",
+   "defs": [
+    {
+     "flags": 8,
+     "name": "DefaultFocus",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "TransFrom",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "TransTo",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "TransBackFrom",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "TransBackTo",
+     "type": 5
+    },
+    {
+     "flags": 8,
+     "name": "InterruptTransitions",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "IgnorePresses",
+     "type": 1
+    }
+   ],
+   "name": "XuiScene"
+  },
+  "XuiSceneOverride": {
+   "base": "XuiScene",
+   "defs": [],
+   "name": "XuiSceneOverride"
+  },
+  "XuiScrollEnd": {
+   "base": "XuiControl",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "Direction",
+     "type": 3
+    }
+   ],
+   "name": "XuiScrollEnd"
+  },
+  "XuiSlider": {
+   "base": "XuiControl",
+   "defs": [
+    {
+     "flags": 8,
+     "name": "RangeMin",
+     "type": 2
+    },
+    {
+     "flags": 8,
+     "name": "RangeMax",
+     "type": 2
+    },
+    {
+     "flags": 0,
+     "name": "Value",
+     "type": 2
+    },
+    {
+     "flags": 0,
+     "name": "Step",
+     "type": 2
+    },
+    {
+     "flags": 0,
+     "name": "Vertical",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "AccelInc",
+     "type": 2
+    },
+    {
+     "flags": 0,
+     "name": "AccelTime",
+     "type": 3
+    }
+   ],
+   "name": "XuiSlider"
+  },
+  "XuiSound": {
+   "base": "XuiElement",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "State",
+     "type": 3
+    },
+    {
+     "flags": 8,
+     "name": "Loop",
+     "type": 1
+    },
+    {
+     "flags": 8,
+     "name": "Finish",
+     "type": 1
+    },
+    {
+     "flags": 0,
+     "name": "Volume",
+     "type": 4
+    }
+   ],
+   "name": "XuiSound"
+  },
+  "XuiSoundXACT": {
+   "base": "XuiSound",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "Cue",
+     "type": 5
+    },
+    {
+     "flags": 16,
+     "name": "SoundBank",
+     "type": 5
+    },
+    {
+     "flags": 16,
+     "name": "WaveBank",
+     "type": 5
+    }
+   ],
+   "name": "XuiSoundXACT"
+  },
+  "XuiText": {
+   "base": "XuiElement",
+   "defs": [
+    {
+     "flags": 4,
+     "name": "Text",
+     "type": 5
+    },
+    {
+     "flags": 0,
+     "name": "TextColor",
+     "type": 6
+    },
+    {
+     "flags": 0,
+     "name": "DropShadowColor",
+     "type": 6
+    },
+    {
+     "flags": 12,
+     "name": "PointSize",
+     "type": 4
+    },
+    {
+     "flags": 0,
+     "name": "Font",
+     "type": 5
+    },
+    {
+     "flags": 8,
+     "name": "TextStyle",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "LineSpacingAdjust",
+     "type": 2
+    }
+   ],
+   "name": "XuiText"
+  },
+  "XuiTextPresenter": {
+   "base": "XuiElement",
+   "defs": [
+    {
+     "flags": 0,
+     "name": "TextColor",
+     "type": 6
+    },
+    {
+     "flags": 0,
+     "name": "DropShadowColor",
+     "type": 6
+    },
+    {
+     "flags": 12,
+     "name": "PointSize",
+     "type": 4
+    },
+    {
+     "flags": 0,
+     "name": "Font",
+     "type": 5
+    },
+    {
+     "flags": 8,
+     "name": "TextStyle",
+     "type": 3
+    },
+    {
+     "flags": 0,
+     "name": "LineSpacingAdjust",
+     "type": 2
+    },
+    {
+     "flags": 0,
+     "name": "DataAssociation",
+     "type": 3
+    }
+   ],
+   "name": "XuiTextPresenter"
+  },
+  "XuiVisual": {
+   "base": "XuiElement",
+   "defs": [],
+   "name": "XuiVisual"
+  }
+ }
+}

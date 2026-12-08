@@ -57,4 +57,11 @@ namespace Port
     bool WindowFocused();
     // --no-pause-unfocused (tests, scripted runs): keep running at full rate without focus.
     void SetIgnoreFocus(bool ignore);
+
+    // --dump-xui-schema NAMES@OUT (development, tools/xui_mod.py): when the first XUI scene is
+    // shown, patches/xui_schema_dump.cpp looks up each class name listed in NAMES and writes the
+    // property definitions of the classes found, and their bases, to OUT. Empty: off.
+    void SetXuiSchemaDump(const std::string& names_path, const std::string& out_path);
+    const std::string& XuiSchemaDumpNames();
+    const std::string& XuiSchemaDumpOut();
 }

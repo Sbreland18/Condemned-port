@@ -13,6 +13,8 @@
 *.Arch00
 *.Arch01
 *.archcfg
+*.xzp
+*.xur
 *.wmv
 *.xma
 *.xwb
