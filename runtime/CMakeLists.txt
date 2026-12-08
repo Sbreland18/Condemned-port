@@ -21,11 +21,14 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_video.cpp
     kernel/kernel_xam_content.cpp
     kernel/kernel_xam_user.cpp
+    kernel/kernel_xma.cpp
+    audio/xma_codec.cpp
     kernel/runner.cpp
     kernel/vfs.cpp
 )
 target_include_directories(CondemnedKernel PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/kernel")
-target_link_libraries(CondemnedKernel PUBLIC CondemnedRecomp)
+target_include_directories(CondemnedKernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/audio")
+target_link_libraries(CondemnedKernel PUBLIC CondemnedRecomp PRIVATE CondemnedFFmpeg)
 if(MSVC) # clang-cl
     # ppc_context.h uses AVX intrinsics through simde; match the recomp library's flags.
     target_compile_options(CondemnedKernel PUBLIC /arch:AVX)

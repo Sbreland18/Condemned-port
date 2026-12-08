@@ -69,6 +69,36 @@ from the title screen, Space starts New Game.
   target and logs the calls returning to ADDR with the target and the returned r3/f1. It finds
   which function a `bctrl` reaches. Host-to-guest calls (thread entry, audio and graphics
   callbacks) now set ctr to the target, as a `bctrl` would.
+
+## Audio: XMA decoding (milestone 2, part 2)
+
+- The title's sound effects, voices and music are XMA. Its audio engine drives the XMA
+  decoder hardware through the 19 `XMA*` xboxkrnl imports (ordinals 0x224-0x237), now in
+  `runtime/kernel/kernel_xma.cpp`, after Xenia's `xma_context.h`, `xma_context_new.cc`,
+  `xma_decoder.cc` and `xboxkrnl_audio_xma.cc`:
+  - 320 contexts of 64 bytes (`XMA_CONTEXT_DATA`, 16 big-endian dwords) in physical memory;
+    `XMACreateContext` hands one out, `XMAInitializeContext` fills it from the 56-byte
+    `XMA_CONTEXT_INIT` and clears it (valid flags off, read offset 32), the getters/setters
+    touch single fields, `XMAEnableContext` / `XMADisableContext` start and stop it.
+  - One worker thread decodes every enabled context while its output ring (256-byte blocks)
+    has room: frames are split out of the 2 KB packets (15-bit length, a frame and its length
+    may span packets and input buffers; a clear "more frames" bit sends the next frame to the
+    following packet's first-frame offset), loops follow the loop data (loop end subframe,
+    loop start skip, count, 255 = forever), a finished input buffer is invalidated and the
+    other one used. Output is 512 big-endian int16 samples per channel per frame.
+  - The title uses 44.1 kHz contexts: mono (a silent loop that runs all the time) and stereo
+    music, which loops at its loop end as it should.
+- Decoder: FFmpeg n9.1 (LGPL 2.1+, `docs/third-party-licenses.md`), only libavutil/libavcodec
+  with the WMA Pro/XMA decoders, built by `runtime/thirdparty/ffmpeg_build/`.
+  `runtime/audio/xma_codec.cpp` wraps each frame in a WMA Pro packet of its own (an XMA frame
+  is a WMA Pro frame with decode flags 0x10D6). FFmpeg's XMA1/XMA2 decoders take whole
+  packets and hold 4096 samples back, which would cut the end of every short sound. All 512
+  samples of each frame are kept (the hardware does not trim encoder delay).
+- Checked (`Condemned.exe ... --timeout 40 --mute`, temporary RMS logging of the
+  render-driver frames, since removed): with XMA the mixed output has RMS 0.03-0.055
+  every second from 2.7 s through 40 s; with contexts never enabled it is 0 after the first
+  movie. Dumped context output: continuous across frame boundaries (mean sample step at frame
+  edges 208 vs 194 mid-frame), read offsets advance packet by packet to the loop end.
 ## Portable saves (milestone 3)
 
 - Profile (`runtime/kernel/kernel_xam_user.cpp`): one local profile signed in as user 0, as
