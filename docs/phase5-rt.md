@@ -280,8 +280,9 @@ Level 1 alley (the lamp over the door and the flashing police light), scripted r
   That let the police light through the left wall and onto the floor, because the game's light
   draws reach past that radius. I found it by temporarily tinting blocked pixels red. Every
   pixel in the rectangle is now traced.
-- **Coverage.** About 1/3 of the light groups are traced (log: `Ray-traced shadows: N light
-  groups traced, M kept the game's shadow volumes`).
+- **Coverage.** About 1/3 of the light groups were traced at first (log: `Ray-traced shadows:
+  N light groups traced, M kept the game's shadow volumes`); all of them since object volumes
+  are resolved too (below, "Object volumes and alpha-tested occluders").
 - **Cost.** RTX 3080 Ti, VSync off, the same spot: 81 fps / 12.39 ms with RT shadows, against
   83 fps / 12.05 ms without (1% lows 69 against 72). VRAM rises from 249 to 399 MB, mostly the
   geometry capture buffer and the BVH.
@@ -301,8 +302,8 @@ Level 1 alley (the lamp over the door and the flashing police light), scripted r
   not show.
 - **Hard shadows.** Shadows are hard-edged, like the volumes. Soft shadows (several rays, light
   size) and denoising come with the denoiser milestone.
-- **Object volumes.** Groups whose first volume is an object's (not world geometry) keep the
-  game's volumes. Finding their light through the object's transform is a later step.
+- **Object volumes.** (Fixed: see "Object volumes and alpha-tested occluders" below.) Groups
+  whose first volume was an object's kept the game's volumes.
 - **Pipeline cache.** The three new pipelines are created on first use and are not in the
   pipeline cache yet.
 
@@ -379,7 +380,8 @@ Level 1 alley, AO on against off, on the same build:
 - **No denoiser yet.** 12 rays and a 3x3 average leave a fine still grain on closed-in
   surfaces. Temporal accumulation comes with the denoiser milestone.
 - **Shared limits.** It shares the shadows' limits: one-frame-old BVH, only on-screen geometry.
-  The alpha-tested fence and litter no longer occlude, either for AO or for shadows.
+  The alpha-tested fence and litter do not occlude for AO (shadow rays test their alpha since
+  the follow-up below).
 
 ## Milestone 3: ray-traced reflections (`RtReflections`)
 
@@ -557,3 +559,49 @@ The code is in `runtime/rt/rt_scene.cpp` (`TraceIndirect`, `kGiShader`) and
   milestones.
 - **Shared limits.** The light list and the BVH are one frame old, and geometry off screen is
   missing.
+
+## Shadows follow-up: object volumes and alpha-tested occluders
+
+### Object volumes
+
+At first only about a third of the light groups were traced. A temporary log of each group's
+c4 against the light list showed why:
+- The volumes of the doorway lamp's scene, and many others, are objects' volumes. Their c4 is
+  the light in the object's own space, for example (-550.2, 311.9, 168.6).
+- c0-c3 hold the volume's object-to-clip matrix. For the world volumes, c0-c3 are the camera's
+  world-to-clip, bit for bit.
+
+So the light's clip position (c0-c3 × c4) taken back through the frame's clip-to-world names
+the light. The example above gives (-2795.9, -2406.0, 1602.0): the level's dim blue point light
+at (-2796, -2406, 1602).
+
+`RtShadowDraw` now does this when c4 matches no light directly. It takes the nearest light
+within 1 unit plus 0.05% of its distance from the origin. All light groups are now traced (log:
+`117001 light groups traced (64907 of them objects' volumes), 0 kept`).
+
+### Alpha-tested occluders
+
+Shadow rays used to ignore alpha-tested geometry (instance mask 2: the chain-link fence, the
+litter), because treated as solid it closed the fence's holes. Now, when the opaque ray reaches
+the light, a second query traces the alpha-tested instance:
+- it runs without the opaque flag, and commits a candidate where its draw's texture alpha at the
+  hit is >= 0.5 (level 0, through the hit table);
+- so the fence shadows with its holes open.
+
+The shadow pass now binds the hit table when there is one. Its HLSL helpers (`kHitHelpers`)
+are shared with the GI shader. The trace log names the table, for example
+`hit table of 131 draws and 6 lights`.
+
+### Verification
+
+- **Object volumes.** Level 1 alley, shadows on against off, at 165 and 176 s. Doorway (the
+  lamp): within 1%. Near-left wall: identical. The far walls under the flashing police light
+  are brighter with RT in one frame and darker in the other, which is the flash phase.
+- **Alpha-tested occluders.** This view shows no change. Even with every alpha-tested triangle
+  treated as solid there is none, because no traced light here shines through the fence or the
+  litter. Only the code path is verified: the table is bound in the shadow pass, and validation
+  is clean.
+- **Debug layer and tests.** GPU-based validation with all four RT features shows no messages
+  apart from ID 820. ctest 8/8.
+- **Cost.** The scripted run wandered to another view, so there is no same-spot figure. The
+  whole-run 1% low is 69 fps with RT shadows against 67 without.

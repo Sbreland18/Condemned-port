@@ -2298,6 +2298,8 @@ bool CommandProcessor::RtShadowDraw(const Rhi::PipelineDesc& desc, uint32_t dept
     {
         m_shadow_lights_frame = frame;
         Video::GetSceneLights(frame, m_shadow_lights);
+        m_shadow_camera = Video::GetSceneCamera(frame, m_shadow_camera_data) &&
+                          SceneBuffers::ClipToEyeRelativeWorld(m_shadow_camera_data, m_shadow_clip_to_world);
     }
     const Video::SceneLight* light = nullptr;
     for (const Video::SceneLight& l : m_shadow_lights)
@@ -2307,12 +2309,58 @@ bool CommandProcessor::RtShadowDraw(const Rhi::PipelineDesc& desc, uint32_t dept
             light = &l;
             break;
         }
+    // An object's volumes hold the light in the object's space (c4) and their object-to-clip
+    // matrix in c0-c3 (rows; the world volumes' c0-c3 are the camera's world-to-clip, bit for
+    // bit). The light's clip position, taken back to the world with the frame's camera, names
+    // the light: the alley's object volumes give the dim blue point light at (-2796, -2406,
+    // 1602) to within 0.1 unit.
+    if (light == nullptr && m_shadow_camera)
+    {
+        float c4[4], c[4][4];
+        memcpy(c4, &vs_constants[4 * 4], sizeof(c4));
+        memcpy(c, vs_constants, sizeof(c));
+        double clip[4], h[4];
+        for (int r = 0; r < 4; r++)
+            clip[r] = double(c[r][0]) * c4[0] + double(c[r][1]) * c4[1] + double(c[r][2]) * c4[2] + double(c[r][3]);
+        for (int r = 0; r < 4; r++)
+        {
+            const float* m = &m_shadow_clip_to_world[r * 4];
+            h[r] = m[0] * clip[0] + m[1] * clip[1] + m[2] * clip[2] + m[3] * clip[3];
+        }
+        if (h[3] != 0.0)
+        {
+            double best = 0.0;
+            for (const Video::SceneLight& l : m_shadow_lights)
+            {
+                if (l.type == Video::SceneLight::Type::Directional || l.inv_radius <= 0.0f)
+                    continue;
+                double d2 = 0.0, size = 0.0;
+                for (int i = 0; i < 3; i++)
+                {
+                    const double world = h[i] / h[3] + m_shadow_camera_data.eye[i];
+                    d2 += (world - l.position[i]) * (world - l.position[i]);
+                    size += double(l.position[i]) * l.position[i];
+                }
+                // Within 1 unit plus 0.05% of the distance from the origin (float rounding
+                // through two projections).
+                const double tolerance = 1.0 + 0.0005 * std::sqrt(size);
+                if (d2 <= tolerance * tolerance && (light == nullptr || d2 < best))
+                {
+                    light = &l;
+                    best = d2;
+                }
+            }
+        }
+        if (light != nullptr)
+            m_shadow_object_groups++;
+    }
     m_shadow_group.traced = light != nullptr && TraceShadowStencil(*light, scissor, uint8_t(m_shadow_group.ref + 1), width, height);
     (m_shadow_group.traced ? m_shadow_traced : m_shadow_kept)++;
     if (((m_shadow_traced + m_shadow_kept) % 3000) == 1)
-        LOG_GPU(INFO, "Ray-traced shadows: %llu light groups traced, %llu kept the game's shadow volumes (light %s)",
-                static_cast<unsigned long long>(m_shadow_traced), static_cast<unsigned long long>(m_shadow_kept),
-                light != nullptr ? "found" : "not found");
+        LOG_GPU(INFO, "Ray-traced shadows: %llu light groups traced (%llu of them objects' volumes), %llu kept the game's "
+                "shadow volumes (light %s)",
+                static_cast<unsigned long long>(m_shadow_traced), static_cast<unsigned long long>(m_shadow_object_groups),
+                static_cast<unsigned long long>(m_shadow_kept), light != nullptr ? "found" : "not found");
     return m_shadow_group.traced;
 }
 

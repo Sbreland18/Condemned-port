@@ -89,7 +89,10 @@ private:
         std::unique_ptr<Rhi::Texture> output;
         uint64_t queries = 0;
     } m_shadow_pass, m_ao_pass, m_gi_pass;
+    // Whether a pass reads the hit table: not at all, if there is one (its shader checks
+    // g_TableInfo.x), or only with one (nothing is traced without it).
+    enum class HitTable : uint8_t { None, IfAny, Needed };
     Rhi::Texture* RunTrace(TracePass& pass, const char* name, const char* shader, const TraceQuery& query,
                            const float (&params)[4], Rhi::Format format = Rhi::Format::R8G8B8A8_UNORM,
-                           bool hit_table = false);
+                           HitTable hit_table = HitTable::None);
 };

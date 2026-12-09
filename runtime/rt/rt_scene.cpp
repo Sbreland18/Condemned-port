@@ -171,6 +171,56 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )HLSL";
 
+    // Hit-table helpers for the trace shaders that read it (kShadowShader, kGiShader; spliced
+    // in at HIT_HELPERS by Source): they use g_TableInfo, g_Vertices, g_Table, g_Textures and
+    // g_Samplers, which those shaders declare.
+    constexpr char kHitHelpers[] = R"HLSL(
+// The draw a triangle came from: uint4 (first triangle, texture, sampler, flags).
+uint4 FindDraw(uint prim)
+{
+    uint lo = 0, hi = g_TableInfo.x; // the last draw whose first triangle is <= prim
+    while (hi - lo > 1u)
+    {
+        const uint mid = (lo + hi) / 2u;
+        if (g_Table.Load((g_TableInfo.y + mid * 4u) * 4u) <= prim)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return g_Table.Load4((g_TableInfo.y + lo * 4u) * 4u);
+}
+uint Prim(uint instance, uint geometry, uint primitive)
+{
+    return g_Table.Load((instance + geometry) * 4u) + primitive;
+}
+float3 Corner(uint prim, uint i) { return asfloat(g_Vertices.Load3(prim * 96u + i * 32u)); }
+// The draw's texture at barycentrics bary of triangle prim, for a footprint of spread units.
+float4 SampleDraw(uint prim, uint4 draw, float2 bary, float spread)
+{
+    const float2 ta = asfloat(g_Vertices.Load2(prim * 96u + 16u)), tb = asfloat(g_Vertices.Load2(prim * 96u + 48u)),
+                 tc = asfloat(g_Vertices.Load2(prim * 96u + 80u));
+    const float3 pa = Corner(prim, 0), pb = Corner(prim, 1), pc = Corner(prim, 2);
+    Texture2D<float4> texture = g_Textures[draw.y];
+    uint w, h;
+    texture.GetDimensions(w, h);
+    const float2 e1 = (tb - ta) * float2(w, h), e2 = (tc - ta) * float2(w, h);
+    const float texels = abs(e1.x * e2.y - e1.y * e2.x) / max(length(cross(pb - pa, pc - pa)), 1e-6);
+    const float level = 0.5 * log2(max(texels * spread * spread, 1.0));
+    return texture.SampleLevel(g_Samplers[draw.z], ta + bary.x * (tb - ta) + bary.y * (tc - ta), level);
+}
+
+)HLSL";
+
+    // shader with kHitHelpers in place of its HIT_HELPERS line.
+    std::string Source(const char* shader)
+    {
+        std::string s(shader);
+        const size_t at = s.find("HIT_HELPERS\n");
+        if (at != std::string::npos)
+            s.replace(at, 12, kHitHelpers);
+        return s;
+    }
+
     // Ray-traced shadows (TraceShadows): one ray per pixel of the query's rectangle, from the
     // position its depth gives toward the light.
     constexpr char kShadowShader[] = R"HLSL(
@@ -178,6 +228,7 @@ void main(uint3 id : SV_DispatchThreadID)
 // occlusion rays see only the opaque (an alpha-tested surface, the chain-link fence or the
 // litter on the ground, would be solid).
 static const uint kOpaqueMask = 1;
+static const uint kAlphaTestedMask = 2;
 cbuffer TraceConstants : register(b0)
 {
     float4 g_ClipToWorld[4]; // this frame's clip -> world relative to this frame's eye
@@ -185,10 +236,17 @@ cbuffer TraceConstants : register(b0)
     float4 g_Light;          // xyz: light position relative to the structures' eye, w: 1 / radius
     uint4 g_Rect;            // left, top, right, bottom (pixels)
     uint4 g_Info;            // x: depth texture index, y: width, z: height, w: frame
+    uint4 g_TableInfo;       // the hit table (x: draws, 0 if there is none; y: where they start)
+    float4 g_Footprint;
 };
 RaytracingAccelerationStructure g_Scene : register(t0);
+ByteAddressBuffer g_Vertices : register(t1);
+ByteAddressBuffer g_Table : register(t2);
 Texture2D<float4> g_Textures[] : register(t0, space10);
+SamplerState g_Samplers[] : register(s0, space11);
 RWTexture2D<float4> g_Output : register(u0);
+
+HIT_HELPERS
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -223,6 +281,22 @@ void main(uint3 id : SV_DispatchThreadID)
             q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
             q.Proceed();
             blocked = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1.0 : 0.0;
+            // Alpha-tested geometry (the chain-link fence, the litter): it blocks where its
+            // texture's alpha passes (0.5; the draw's own threshold is not captured), so its
+            // holes let the light through.
+            if (blocked == 0.0 && g_TableInfo.x > 0)
+            {
+                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> a;
+                a.TraceRayInline(g_Scene, RAY_FLAG_NONE, kAlphaTestedMask, ray);
+                while (a.Proceed())
+                {
+                    const uint prim = Prim(a.CandidateInstanceID(), a.CandidateGeometryIndex(), a.CandidatePrimitiveIndex());
+                    const uint4 draw = FindDraw(prim);
+                    if ((draw.w & 1u) == 0u || SampleDraw(prim, draw, a.CandidateTriangleBarycentrics(), 1.0).a >= 0.5)
+                        a.CommitNonOpaqueTriangleHit();
+                }
+                blocked = a.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1.0 : 0.0;
+            }
         }
     }
     g_Output[p] = float4(blocked, 0.0, 0.0, 1.0);
@@ -366,40 +440,7 @@ uint Hash(uint x)
     return x;
 }
 
-// The draw a triangle came from: uint4 (first triangle, texture, sampler, flags).
-uint4 FindDraw(uint prim)
-{
-    uint lo = 0, hi = g_TableInfo.x; // the last draw whose first triangle is <= prim
-    while (hi - lo > 1u)
-    {
-        const uint mid = (lo + hi) / 2u;
-        if (g_Table.Load((g_TableInfo.y + mid * 4u) * 4u) <= prim)
-            lo = mid;
-        else
-            hi = mid;
-    }
-    return g_Table.Load4((g_TableInfo.y + lo * 4u) * 4u);
-}
-uint Prim(uint instance, uint geometry, uint primitive)
-{
-    return g_Table.Load((instance + geometry) * 4u) + primitive;
-}
-float3 Corner(uint prim, uint i) { return asfloat(g_Vertices.Load3(prim * 96u + i * 32u)); }
-// The draw's texture at barycentrics bary of triangle prim, for a footprint of spread units.
-float4 SampleDraw(uint prim, uint4 draw, float2 bary, float spread)
-{
-    const float2 ta = asfloat(g_Vertices.Load2(prim * 96u + 16u)), tb = asfloat(g_Vertices.Load2(prim * 96u + 48u)),
-                 tc = asfloat(g_Vertices.Load2(prim * 96u + 80u));
-    const float3 pa = Corner(prim, 0), pb = Corner(prim, 1), pc = Corner(prim, 2);
-    Texture2D<float4> texture = g_Textures[draw.y];
-    uint w, h;
-    texture.GetDimensions(w, h);
-    const float2 e1 = (tb - ta) * float2(w, h), e2 = (tc - ta) * float2(w, h);
-    const float texels = abs(e1.x * e2.y - e1.y * e2.x) / max(length(cross(pb - pa, pc - pa)), 1e-6);
-    const float level = 0.5 * log2(max(texels * spread * spread, 1.0));
-    return texture.SampleLevel(g_Samplers[draw.z], ta + bary.x * (tb - ta) + bary.y * (tc - ta), level);
-}
-
+HIT_HELPERS
 struct Light
 {
     float3 position; // relative to the structures' eye
@@ -887,16 +928,17 @@ Rhi::Texture* RtScene::DrawDebugView(const CapturedScene& scene)
 }
 
 Rhi::Texture* RtScene::RunTrace(TracePass& pass, const char* name, const char* shader, const TraceQuery& query,
-                               const float (&params)[4], Rhi::Format format, bool hit_table)
+                               const float (&params)[4], Rhi::Format format, HitTable hit_table)
 {
     if (!m_built || pass.failed || query.depth == nullptr)
         return nullptr;
-    if (hit_table && (m_hit_draws == 0 || m_hit_vertices == nullptr))
+    const bool table = m_hit_draws != 0 && m_hit_vertices != nullptr && m_hit_table != nullptr;
+    if (hit_table == HitTable::Needed && !table)
         return nullptr;
     if (pass.pipeline == nullptr)
     {
         std::string error;
-        pass.pipeline = m_device.CreateComputePipeline(shader, name, error);
+        pass.pipeline = m_device.CreateComputePipeline(Source(shader).c_str(), name, error);
         if (pass.pipeline == nullptr)
         {
             LOG_RT(ERROR, "%s: the compute shader did not build:\n%s", name, error.c_str());
@@ -938,7 +980,7 @@ Rhi::Texture* RtScene::RunTrace(TracePass& pass, const char* name, const char* s
     Rhi::ComputeBindings bind;
     bind.constants = &c;
     bind.constants_size = sizeof(c);
-    if (hit_table)
+    if (hit_table != HitTable::None && table)
     {
         c.table[0] = m_hit_draws;
         c.table[1] = m_hit_draws_at;
@@ -957,8 +999,9 @@ Rhi::Texture* RtScene::RunTrace(TracePass& pass, const char* name, const char* s
         m_device.Dispatch(*pass.pipeline, bind, (c.rect[2] - c.rect[0] + 7) / 8, (c.rect[3] - c.rect[1] + 7) / 8, 1);
     }
     if ((pass.queries++ % 3000) == 0)
-        LOG_RT(INFO, "%s: query %llu, rectangle %u,%u-%u,%u of %ux%u", name, static_cast<unsigned long long>(pass.queries),
-               c.rect[0], c.rect[1], c.rect[2], c.rect[3], width, height);
+        LOG_RT(INFO, "%s: query %llu, rectangle %u,%u-%u,%u of %ux%u, hit table of %u draws and %u lights", name,
+               static_cast<unsigned long long>(pass.queries), c.rect[0], c.rect[1], c.rect[2], c.rect[3], width, height,
+               c.table[0], c.table[2]);
     return pass.output.get();
 }
 
@@ -970,7 +1013,8 @@ Rhi::Texture* RtScene::TraceShadows(const TraceQuery& query)
     for (int i = 0; i < 3; i++)
         params[i] = float(double(query.light.position[i]) - m_built_eye[i]);
     params[3] = query.light.inv_radius;
-    return RunTrace(m_shadow_pass, "Ray-traced shadows", kShadowShader, query, params);
+    return RunTrace(m_shadow_pass, "Ray-traced shadows", kShadowShader, query, params, Rhi::Format::R8G8B8A8_UNORM,
+                    HitTable::IfAny);
 }
 
 Rhi::Texture* RtScene::TraceAmbientOcclusion(const TraceQuery& query)
@@ -983,5 +1027,5 @@ Rhi::Texture* RtScene::TraceIndirect(const TraceQuery& query, bool occlusion)
 {
     const float params[4] = {kAoRadius, float(kAoRays), kGiLength, occlusion ? 1.0f : 0.0f};
     return RunTrace(m_gi_pass, "Ray-traced global illumination", kGiShader, query, params, Rhi::Format::R16G16B16A16_FLOAT,
-                    true);
+                    HitTable::Needed);
 }

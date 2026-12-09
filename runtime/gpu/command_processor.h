@@ -431,7 +431,11 @@ private:
     } m_shadow_group;
     uint64_t m_shadow_lights_frame = 0;
     std::vector<Video::SceneLight> m_shadow_lights;
+    // The frame's clip -> eye-relative world and eye (object volumes' lights, RtShadowDraw).
+    bool m_shadow_camera = false;
+    Video::SceneCamera m_shadow_camera_data;
+    float m_shadow_clip_to_world[16] = {};
     std::unique_ptr<Rhi::Pipeline> m_shadow_stencil;
     bool m_shadow_stencil_failed = false;
-    uint64_t m_shadow_traced = 0, m_shadow_kept = 0; // groups, for the log
+    uint64_t m_shadow_traced = 0, m_shadow_kept = 0, m_shadow_object_groups = 0; // groups, for the log
 };
