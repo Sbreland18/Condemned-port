@@ -32,6 +32,8 @@ namespace Rhi::D3D12
         // The render resolution chosen at creation (UpscalerDesc's proposal unless the SDK has
         // its own optimum for the mode).
         uint32_t render_size[2] = {};
+        // The smallest render resolution the SDK takes (dynamic resolution).
+        uint32_t min_render_size[2] = {};
         // Records into list; the list's descriptor heaps and root signatures are the SDK's
         // afterwards. False on failure (logged).
         virtual bool Dispatch(ID3D12GraphicsCommandList* list, const UpscaleResources& resources, const UpscaleParams& params) = 0;

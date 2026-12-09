@@ -110,6 +110,7 @@ private:
     bool m_has_object_motion = false; // the last export
     bool m_previous_front_valid = false;
     uint64_t m_exported_frame = 0;
+    uint32_t m_sizes_logged = 0;
     Video::SceneCamera m_previous_camera;
     uint64_t m_previous_camera_frame = 0;
     float m_previous_jitter[2] = {};

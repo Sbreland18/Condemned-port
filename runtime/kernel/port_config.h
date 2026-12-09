@@ -55,6 +55,11 @@ namespace Port
         // only); the others draw it smaller and upscale it (Rhi::UpscalerQuality, same order).
         enum class UpscalerMode : unsigned char { Native, Quality, Balanced, Performance, UltraPerformance };
         UpscalerMode upscaler_mode = UpscalerMode::Native;
+        // Dynamic resolution (runtime/gpu/command_processor_draw.cpp, UpdateDynamicResolution):
+        // the target frame rate (0 = off). With an upscaler on, the 3D scene's render size
+        // follows the GPU frame time, between the mode's size and the smallest the upscaler
+        // takes, so that the GPU's work fits the target.
+        float dynamic_res_fps = 0.0f;
         // Low latency: the game thread waits at the start of each frame so that it does not run
         // ahead of the GPU. NVIDIA Reflex on NVIDIA GPUs (d3d12_streamline.cpp), AMD Anti-Lag 2
         // on AMD GPUs (d3d12_antilag.cpp; Boost is On there). On by default, as NVIDIA's Reflex

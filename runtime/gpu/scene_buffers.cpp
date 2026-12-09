@@ -287,11 +287,13 @@ bool SceneBuffers::EnsureTextures(uint32_t width, uint32_t height)
     m_normals = make(Rhi::Format::R16G16B16A16_FLOAT, "scene normals");
     m_motion = make(Rhi::Format::R16G16_FLOAT, "scene motion vectors");
     m_debug = make(Rhi::Format::R8G8B8A8_UNORM, "scene buffers debug view");
+    // The camera history is kept: a new size (dynamic resolution) does not change the camera.
     m_exported_frame = 0;
-    m_previous_camera_frame = 0;
     if (m_depth && m_linear && m_normals && m_motion && m_debug)
     {
-        LOG_GPU(INFO, "Scene buffers: %ux%u linear depth, normals and motion vectors", width, height);
+        // Logged the first times only: dynamic resolution changes the size often.
+        if (m_sizes_logged++ < 3)
+            LOG_GPU(INFO, "Scene buffers: %ux%u linear depth, normals and motion vectors", width, height);
         return true;
     }
     LOG_GPU(ERROR, "Scene buffers: textures of %ux%u could not be created", width, height);

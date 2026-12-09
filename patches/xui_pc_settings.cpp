@@ -83,7 +83,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 16> g_rows = {{
+    std::array<Row, 17> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -94,6 +94,7 @@ namespace
         {kPcPage, "PC_PerfOverlay", "PerformanceOverlay", false, {}},
         {kEffectsPage, "FX_Upscaler", "Upscaler", true, {}},
         {kEffectsPage, "FX_UpscalerMode", "UpscalerMode", true, {}},
+        {kEffectsPage, "FX_DynamicRes", "DynamicResolution", true, {}},
         {kEffectsPage, "FX_LowLatency", "LowLatency", true, {}},
         {kEffectsPage, "FX_HeadBob", "HeadBob", false, {}},
         {kEffectsPage, "FX_CameraShake", "CameraShake", false, {}},
@@ -153,6 +154,13 @@ namespace
                       : c.upscaler_mode == Mode::Performance      ? "performance"
                       : c.upscaler_mode == Mode::UltraPerformance ? "ultraperformance"
                                                                   : "native";
+        }
+        else if (strcmp(row.setting, "DynamicResolution") == 0)
+        {
+            // The target frame rate; works with an upscaler on (the Upscaler row).
+            ch = {{"Off", "off"}, {"30 fps", "30"}, {"45 fps", "45"}, {"60 fps", "60"}, {"75 fps", "75"},
+                  {"90 fps", "90"}, {"120 fps", "120"}, {"144 fps", "144"}, {"165 fps", "165"}};
+            current = c.dynamic_res_fps <= 0.0f ? "off" : Number(c.dynamic_res_fps);
         }
         else if (strcmp(row.setting, "LowLatency") == 0)
         {

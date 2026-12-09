@@ -359,6 +359,7 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
     if (!m_jittered)
         m_upscaler_reset = true; // a frame without the 3D scene: the next one starts afresh
     UpdateUpscaler();
+    UpdateDynamicResolution();
     if (m_jittered && !m_logged_jitter)
     {
         m_logged_jitter = true;

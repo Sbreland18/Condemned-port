@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -300,9 +301,12 @@ float4 main(V i) : SV_Target
 }
 )HLSL";
 
+    class D3D12Device;
+
     class D3D12Texture final : public Rhi::Texture
     {
     public:
+        ~D3D12Texture() override; // hands the resource and its views to the device (ReleaseTexture)
         uint32_t Width() const override { return width; }
         uint32_t Height() const override { return height; }
         Rhi::Format GetFormat() const override { return format; }
@@ -315,6 +319,7 @@ float4 main(V i) : SV_Target
         int32_t rtv = -1;
         int32_t dsv = -1;
         std::vector<std::pair<Rhi::Swizzle, uint32_t>> views; // bindless SRV indices
+        std::weak_ptr<D3D12Device*> owner;                     // expires with the device
     };
 
     class D3D12Buffer final : public Rhi::Buffer
@@ -339,6 +344,7 @@ float4 main(V i) : SV_Target
     public:
         ~D3D12Device() override
         {
+            m_self.reset(); // textures destroyed from here on release nothing
             m_prebuild_stop = true;
             if (m_prebuild.joinable())
                 m_prebuild.join();
@@ -437,6 +443,7 @@ float4 main(V i) : SV_Target
             if (!Check(queue_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&m_queue)), "CreateCommandQueue"))
                 return false;
             m_queue->SetName(L"Condemned direct queue");
+            CreateFrameTimer(); // optional: GpuFrameMs then reports 0
 
             DXGI_SWAP_CHAIN_DESC1 sc{};
             sc.Width = width;
@@ -564,6 +571,13 @@ float4 main(V i) : SV_Target
                 width = m_backend->render_size[0];
                 height = m_backend->render_size[1];
             }
+            void MinRenderSize(uint32_t& width, uint32_t& height) const override
+            {
+                width = std::min(m_backend->min_render_size[0], m_backend->render_size[0]);
+                height = std::min(m_backend->min_render_size[1], m_backend->render_size[1]);
+                if (width == 0 || height == 0)
+                    width = m_backend->render_size[0], height = m_backend->render_size[1];
+            }
             bool Dispatch(const Rhi::UpscaleParams& p) override { return m_owner.DispatchUpscaler(*m_backend, p); }
 
         private:
@@ -654,6 +668,8 @@ float4 main(V i) : SV_Target
                 m_streamline->Mark(marker, frame);
         }
 
+        float GpuFrameMs() const override { return m_gpu_frame_ms.load(); }
+
         bool QueryVideoMemory(uint64_t& used, uint64_t& budget) override
         {
             if (m_adapter3 == nullptr && FAILED(m_factory->EnumAdapterByLuid(m_device->GetAdapterLuid(), IID_PPV_ARGS(&m_adapter3))))
@@ -713,6 +729,13 @@ float4 main(V i) : SV_Target
                     Barrier(back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
             }
             PIXEndEvent(m_list.Get()); // "Frame"
+            if (m_timestamps != nullptr)
+            {
+                m_list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, m_frame_slot * 2 + 1);
+                m_list->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, m_frame_slot * 2, 2, m_timestamp_readback.Get(),
+                                         uint64_t(m_frame_slot) * 16);
+                m_frames[m_frame_slot].timed = true;
+            }
             if (!Check(m_list->Close(), "CommandList::Close"))
                 return false;
             m_open = false;
@@ -1265,14 +1288,15 @@ float4 main(V i) : SV_Target
                        "CreateCommittedResource (texture)"))
                 return nullptr;
             t->resource->SetName(Widen(desc.name).c_str());
+            t->owner = m_self;
             if (desc.depth_stencil)
             {
-                if (m_dsv_next >= kDepthStencilViewCount)
+                if (m_dsv_next >= kDepthStencilViewCount && m_free_dsv.empty())
                 {
                     LOG_GPU(ERROR, "D3D12: out of depth-stencil views");
                     return nullptr;
                 }
-                t->dsv = int32_t(m_dsv_next++);
+                t->dsv = TakeFree(m_free_dsv, m_dsv_next);
                 D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
                 dv.Format = ToDxgi(desc.format);
                 dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
@@ -1280,12 +1304,12 @@ float4 main(V i) : SV_Target
             }
             if (desc.render_target)
             {
-                if (m_rtv_next >= kRenderTargetViewCount)
+                if (m_rtv_next >= kRenderTargetViewCount && m_free_rtv.empty())
                 {
                     LOG_GPU(ERROR, "D3D12: out of render target views");
                     return nullptr;
                 }
-                t->rtv = int32_t(m_rtv_next++);
+                t->rtv = TakeFree(m_free_rtv, m_rtv_next);
                 m_device->CreateRenderTargetView(t->resource.Get(), nullptr, Rtv(uint32_t(t->rtv)));
             }
             return t;
@@ -1334,12 +1358,12 @@ float4 main(V i) : SV_Target
             for (const auto& [s, index] : t.views)
                 if (s == swizzle)
                     return index;
-            if (m_srv_next >= kShaderViewCount - kOverlayViewCount)
+            if (m_srv_next >= kShaderViewCount - kOverlayViewCount && m_free_srv.empty())
             {
                 LOG_GPU(ERROR, "D3D12: out of bindless texture views");
                 return 0;
             }
-            const uint32_t index = m_srv_next++;
+            const uint32_t index = uint32_t(TakeFree(m_free_srv, m_srv_next));
             D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
             // A depth-stencil texture is sampled through its depth plane.
             vd.Format = t.format == Rhi::Format::D32_FLOAT_S8 ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : ToDxgi(t.format);
@@ -1737,7 +1761,111 @@ float4 main(V i) : SV_Target
             uint64_t upload_used = 0;
             uint64_t fence_value = 0;
             std::vector<ComPtr<ID3D12Resource>> overflow; // upload buffers beyond the ring
+            bool timed = false; // its start and end timestamps were resolved (GpuFrameMs)
         };
+
+    public:
+        // A texture is destroyed (its owner's unique_ptr): frames recorded or in flight may still
+        // use it, so its resource and descriptor slots are kept until the GPU has passed the
+        // frame being recorded now (fence m_fence_counter + 1), then the slots are reused
+        // (FreeRetired). It is also dropped from this frame's pending views and bound targets.
+        void ReleaseTexture(D3D12Texture& t)
+        {
+            m_pending_srv.erase(std::remove(m_pending_srv.begin(), m_pending_srv.end(), &t), m_pending_srv.end());
+            if (m_current_rt == &t)
+                m_current_rt = nullptr;
+            if (m_current_rt2 == &t)
+                m_current_rt2 = nullptr;
+            if (m_current_depth == &t)
+                m_current_depth = nullptr;
+            Retired r;
+            r.fence_value = m_fence_counter + 1;
+            r.resource = std::move(t.resource);
+            for (const auto& [swizzle, index] : t.views)
+                r.srv.push_back(index);
+            r.rtv = t.rtv;
+            r.dsv = t.dsv;
+            m_retired.push_back(std::move(r));
+        }
+
+    private:
+        struct Retired
+        {
+            uint64_t fence_value = 0;
+            ComPtr<ID3D12Resource> resource;
+            std::vector<uint32_t> srv;
+            int32_t rtv = -1, dsv = -1;
+        };
+        void FreeRetired()
+        {
+            const uint64_t done = m_fence->GetCompletedValue();
+            while (!m_retired.empty() && m_retired.front().fence_value <= done)
+            {
+                Retired& r = m_retired.front();
+                for (uint32_t i : r.srv)
+                    m_free_srv.push_back(int32_t(i));
+                if (r.rtv >= 0)
+                    m_free_rtv.push_back(r.rtv);
+                if (r.dsv >= 0)
+                    m_free_dsv.push_back(r.dsv);
+                m_retired.pop_front();
+            }
+        }
+        static int32_t TakeFree(std::vector<int32_t>& free, uint32_t& next)
+        {
+            if (!free.empty())
+            {
+                const int32_t i = free.back();
+                free.pop_back();
+                return i;
+            }
+            return int32_t(next++);
+        }
+
+        // GPU frame time (GpuFrameMs, for dynamic resolution): a timestamp when a frame's command
+        // list opens and one before it closes, two per frame slot, resolved into a readback
+        // buffer and read when the slot is next used (its fence has passed by then).
+        void CreateFrameTimer()
+        {
+            UINT64 frequency = 0;
+            if (FAILED(m_queue->GetTimestampFrequency(&frequency)) || frequency == 0)
+            {
+                LOG_GPU(WARN, "D3D12: no GPU timestamp frequency; GPU frame time unknown");
+                return;
+            }
+            D3D12_QUERY_HEAP_DESC qd{};
+            qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            qd.Count = kFramesInFlight * 2;
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_READBACK;
+            const D3D12_RESOURCE_DESC rd = BufferDesc(uint64_t(kFramesInFlight) * 16);
+            if (!Check(m_device->CreateQueryHeap(&qd, IID_PPV_ARGS(&m_timestamps)), "CreateQueryHeap (timestamps)") ||
+                !Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&m_timestamp_readback)),
+                       "CreateCommittedResource (timestamp readback)"))
+            {
+                m_timestamps.Reset();
+                m_timestamp_readback.Reset();
+                return;
+            }
+            m_ms_per_tick = 1000.0 / double(frequency);
+        }
+        void ReadFrameTime(Frame& f)
+        {
+            if (!f.timed || m_timestamp_readback == nullptr)
+                return;
+            f.timed = false;
+            const D3D12_RANGE range{size_t(m_frame_slot) * 16, size_t(m_frame_slot) * 16 + 16};
+            void* data = nullptr;
+            if (FAILED(m_timestamp_readback->Map(0, &range, &data)))
+                return;
+            uint64_t t[2];
+            memcpy(t, static_cast<const uint8_t*>(data) + range.Begin, sizeof(t));
+            const D3D12_RANGE none{0, 0};
+            m_timestamp_readback->Unmap(0, &none);
+            if (t[1] > t[0])
+                m_gpu_frame_ms.store(float(double(t[1] - t[0]) * m_ms_per_tick));
+        }
 
         struct Upload
         {
@@ -1857,9 +1985,13 @@ float4 main(V i) : SV_Target
                 return true;
             Frame& f = m_frames[m_frame_slot];
             WaitForFence(f.fence_value);
+            ReadFrameTime(f);
+            FreeRetired();
             if (!Check(f.allocator->Reset(), "CommandAllocator::Reset") ||
                 !Check(m_list->Reset(f.allocator.Get(), nullptr), "CommandList::Reset"))
                 return false;
+            if (m_timestamps != nullptr)
+                m_list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, m_frame_slot * 2);
             f.upload_used = 0;
             f.overflow.clear();
             m_open = true;
@@ -2311,6 +2443,13 @@ float4 main(V i) : SV_Target
         ComPtr<ID3D12GraphicsCommandList> m_list;
         ComPtr<ID3D12Fence> m_fence;
         HANDLE m_fence_event = nullptr;
+        std::shared_ptr<D3D12Device*> m_self = std::make_shared<D3D12Device*>(this); // textures' owner link
+        std::deque<Retired> m_retired;                       // destroyed textures the GPU may still use
+        std::vector<int32_t> m_free_srv, m_free_rtv, m_free_dsv; // their descriptor slots, free again
+        ComPtr<ID3D12QueryHeap> m_timestamps;
+        ComPtr<ID3D12Resource> m_timestamp_readback;
+        double m_ms_per_tick = 0.0;
+        std::atomic<float> m_gpu_frame_ms{0.0f};
         // Frame pacing (LatencySleep): the swap chain's frame-latency waitable object, presents
         // made (GPU thread) and waits on it (game thread).
         HANDLE m_present_slot = nullptr;
@@ -2350,6 +2489,12 @@ float4 main(V i) : SV_Target
         ComPtr<ID3D12Device> m_sl_device;
         std::unique_ptr<Rhi::D3D12::Streamline> m_streamline;
     };
+}
+
+D3D12Texture::~D3D12Texture()
+{
+    if (const auto device = owner.lock())
+        (*device)->ReleaseTexture(*this);
 }
 
 std::unique_ptr<Rhi::Device> Rhi::CreateD3D12Device(const DeviceDesc& desc)

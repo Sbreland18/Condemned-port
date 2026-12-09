@@ -1300,3 +1300,67 @@ Frame intervals logged on the GPU thread, main menu, 35 to 44 s, two runs:
 - **Level 1:** about 81 fps, unchanged. The first cut-scene runs at 66 fps.
 - **Tests:** no warnings, and `ctest --test-dir build` passes 8 of 8.
 - **Latency:** at most 2 presents wait ahead of the display, against the DXGI default of 3.
+
+## Dynamic resolution (target frame rate)
+
+With an upscaler on, you can set `graphics.ini` `DynamicResolution` to a target frame rate,
+for example `60`. The default is `off`. PC Settings > Graphics has a "Dynamic resolution" row
+with Off and 30 to 165 fps, after "Upscaler mode".
+
+The 3D scene's render size then follows the GPU's frame time:
+
+- **Range.** It moves from the mode's size down to the smallest size the upscaler takes for
+  that mode and output (`Rhi::Upscaler::MinRenderSize`):
+  - FSR: a third of the display per axis.
+  - DLSS: `slDLSSGetOptimalSettings`' `renderWidthMin` / `renderHeightMin`.
+  - XeSS: `xessGetOptimalInputResolution`'s smallest size.
+- **Rule.** The aim is for the GPU frame time to fit 90% of the target's frame time
+  (`CommandProcessor::UpdateDynamicResolution`, at each swap).
+  - The size changes in steps of 5% of the mode's size per axis, at most once every 15 scene
+    frames.
+  - It steps down while the smoothed GPU time is over that budget.
+  - It steps up only while the size above is expected to stay under 85% of the budget,
+    reckoning the GPU time as proportional to the pixels. That keeps it from flapping between
+    two sizes.
+  - Menus (frames without the scene camera) are not measured, and the size is left as it is.
+- **GPU time.** `Rhi::Device::GpuFrameMs` comes from a timestamp when each frame's command
+  list opens and one before it closes. They are resolved into a readback buffer and read when
+  that frame slot is next used.
+- **A new size.** The render-size textures (the scene colour copy, and the scene buffers'
+  depth, normals and motion vectors) are made again at the new size. The camera history is
+  kept, so motion vectors and the upscaler's history continue: the upscaler is not reset.
+
+Destroying textures between frames showed that the D3D12 device freed a texture at once, even
+while frames in flight still used it. The first size change removed the device
+(`DXGI_ERROR_DEVICE_REMOVED`). Now:
+
+- A destroyed texture's resource and descriptor slots are kept until the GPU has passed the
+  frame being recorded (`ReleaseTexture` / `FreeRetired`).
+- The slots are then reused, so repeated changes do not use up the 16,384 bindless views.
+- The texture is also dropped from that frame's pending views and bound targets.
+
+### Verification
+
+Level 1, the upscaler in Quality mode, target 240 fps (a 3.75 ms budget, so the 3080 Ti has to
+scale):
+
+- **DLSS.** The log shows `Dynamic resolution: 240 fps target, render size from 1152x480 down
+  to 864x360`. The size then moved between 1152x480 and 864x360 as the GPU time crossed the
+  budget (for example `1152x480 -> 1094x456 (GPU 3.76 ms, budget 3.75 ms ...)`), with no D3D12
+  errors.
+- **FSR.** It went from 1152x480 down to 576x240 and back up as the GPU time fell (1.5 ms).
+- **XeSS 2.0.2.** It reports only one input size for each mode, so it logs `takes only
+  1017x424 in this mode; the size stays`.
+- **Pictures.** At 178 s the picture is complete with DLSS and FSR at the reduced sizes: no
+  offset, no seams, and the HUD is sharp.
+- **Menu.** The Graphics page shows "Dynamic resolution: Off" between Upscaler mode and Low
+  latency, and the page still fits.
+- **Build and tests.** No warnings. `ctest --test-dir build` passes 8 of 8.
+
+### Limits
+
+- The game's GPU work is light on this GPU and hardly depends on the scene's size: 3.3 to
+  3.9 ms whatever the size. A target this GPU already meets keeps the mode's size. The setting
+  is for slower GPUs and the heavier rendering of Phase 5.
+- In Native mode, DLSS (DLAA) and XeSS (AA) take only the native size, so the size stays
+  there; FSR can scale.

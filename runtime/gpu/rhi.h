@@ -244,8 +244,12 @@ namespace Rhi
         virtual ~Upscaler() = default;
         virtual const std::string& Name() const = 0; // e.g. "AMD FSR 3.1.6" (the version that runs)
         // The render resolution the upscaler was made for: the proposed one, or the SDK's own
-        // optimum for the mode. The inputs of every Dispatch are this size.
+        // optimum for the mode. The inputs of a Dispatch are this size or smaller (dynamic
+        // resolution), down to MinRenderSize.
         virtual void RenderSize(uint32_t& width, uint32_t& height) const = 0;
+        // The smallest render resolution the SDK takes for this mode and output (dynamic
+        // resolution); RenderSize where it takes no other.
+        virtual void MinRenderSize(uint32_t& width, uint32_t& height) const = 0;
         // Records the upscale into the current frame. False on failure (logged).
         virtual bool Dispatch(const UpscaleParams& params) = 0;
     };
@@ -349,6 +353,10 @@ namespace Rhi
         virtual void SetLowLatency(LowLatencyMode mode) { (void)mode; }               // VERIFIED_NOOP: no low-latency SDK
         virtual void LatencySleep(uint64_t frame) { (void)frame; }                    // VERIFIED_NOOP: no low-latency SDK
         virtual void MarkLatency(LatencyMarker marker, uint64_t frame) { (void)marker, (void)frame; } // VERIFIED_NOOP: as above
+
+        // The GPU time of the last frame whose work has completed, in milliseconds (timestamps
+        // at the start and end of the frame's command list); 0 if not known.
+        virtual float GpuFrameMs() const { return 0.0f; }
 
         // Video memory in use by this process and the budget the OS gives it (bytes, the
         // adapter's local memory). False if unknown.

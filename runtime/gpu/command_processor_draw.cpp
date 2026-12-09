@@ -1750,6 +1750,12 @@ void CommandProcessor::UpdateUpscaler()
         return;
     }
     m_render_size[0] = rw, m_render_size[1] = rh;
+    m_mode_render_size[0] = rw, m_mode_render_size[1] = rh;
+    m_upscaler->MinRenderSize(m_min_render_size[0], m_min_render_size[1]);
+    m_drs_scale = 1.0f;
+    m_drs_gpu_ms = 0.0f;
+    m_drs_frames = 0;
+    m_drs_target = -1.0f;
     m_scaled = rw != w || rh != h;
     // As FSR and DLSS advise: 8 phases at native resolution, 8 x ratio^2 below it, so the
     // jitter covers each display pixel.
@@ -1760,6 +1766,77 @@ void CommandProcessor::UpdateUpscaler()
                 kModeNames[m], rw, rh, w, h, m_jitter_phases);
     else
         LOG_GPU(INFO, "Upscaler: %s at %ux%u (native anti-aliasing)", m_upscaler->Name().c_str(), w, h);
+}
+
+// Render size for a scale of the mode's size (dynamic resolution), at least the upscaler's
+// smallest; between frames.
+void CommandProcessor::SetRenderScale(float scale)
+{
+    m_drs_scale = scale;
+    const uint32_t w = RenderWidth(), h = RenderHeight();
+    for (int i = 0; i < 2; i++)
+        m_render_size[i] = std::clamp(uint32_t(std::lround(float(m_mode_render_size[i]) * scale)), std::max(1u, m_min_render_size[i]),
+                                      m_mode_render_size[i]);
+    m_scaled = m_render_size[0] != w || m_render_size[1] != h;
+    const float r = float(w) / float(m_render_size[0]);
+    m_jitter_phases = std::max(8u, uint32_t(std::ceil(8.0f * r * r - 0.01f)));
+}
+
+// At each swap, after UpdateUpscaler. Only scene frames (with the camera, so upscaled) are
+// measured and changed; menus keep the size the last scene had.
+void CommandProcessor::UpdateDynamicResolution()
+{
+    if (m_upscaler == nullptr || m_mode_render_size[0] == 0)
+        return;
+    const float fps = Port::Config::Get().dynamic_res_fps;
+    const float min_scale = std::max(float(m_min_render_size[0]) / float(m_mode_render_size[0]),
+                                     float(m_min_render_size[1]) / float(m_mode_render_size[1]));
+    if (fps != m_drs_target)
+    {
+        m_drs_target = fps;
+        if (fps <= 0.0f)
+            LOG_GPU(INFO, "Dynamic resolution: off");
+        else if (min_scale >= 1.0f)
+            LOG_GPU(INFO, "Dynamic resolution: %g fps target, but %s takes only %ux%u in this mode; the size stays", double(fps),
+                    m_upscaler->Name().c_str(), m_mode_render_size[0], m_mode_render_size[1]);
+        else
+            LOG_GPU(INFO, "Dynamic resolution: %g fps target, render size from %ux%u down to %ux%u", double(fps), m_mode_render_size[0],
+                    m_mode_render_size[1], std::max(m_min_render_size[0], uint32_t(std::lround(float(m_mode_render_size[0]) * min_scale))),
+                    std::max(m_min_render_size[1], uint32_t(std::lround(float(m_mode_render_size[1]) * min_scale))));
+    }
+    if (fps <= 0.0f || min_scale >= 1.0f)
+    {
+        if (m_drs_scale != 1.0f)
+            SetRenderScale(1.0f);
+        return;
+    }
+    const float gpu = m_device->GpuFrameMs();
+    if (!m_jittered || gpu <= 0.0f)
+        return;
+    m_drs_gpu_ms = m_drs_gpu_ms <= 0.0f ? gpu : m_drs_gpu_ms * 0.9f + gpu * 0.1f;
+    if (++m_drs_frames < kDrsInterval)
+        return;
+    // GPU time taken as proportional to the pixels drawn (scale squared), which overstates the
+    // gain (post-processing and the HUD stay at full size), so it is approached step by step:
+    // down while over the budget, up only while the estimate for the larger size stays under
+    // 85% of it (no flapping between two sizes).
+    const float budget = 0.9f * 1000.0f / fps;
+    const float wanted = m_drs_scale * std::sqrt(budget / m_drs_gpu_ms);
+    float scale = std::clamp(std::floor(wanted / kDrsStep + 1e-3f) * kDrsStep, min_scale, 1.0f);
+    if (std::fabs(scale - m_drs_scale) < 0.5f * kDrsStep)
+        return;
+    if (scale > m_drs_scale)
+    {
+        scale = std::min(1.0f, m_drs_scale + kDrsStep);
+        if (m_drs_gpu_ms * (scale * scale) / (m_drs_scale * m_drs_scale) > 0.85f * budget)
+            return;
+    }
+    const uint32_t old_w = m_render_size[0], old_h = m_render_size[1];
+    SetRenderScale(scale);
+    m_drs_frames = 0;
+    if (m_drs_changes++ < 20 || m_drs_changes % 100 == 0)
+        LOG_GPU(INFO, "Dynamic resolution: %ux%u -> %ux%u (GPU %.2f ms, budget %.2f ms for %g fps; change %u)", old_w, old_h,
+                m_render_size[0], m_render_size[1], double(m_drs_gpu_ms), double(budget), double(fps), m_drs_changes);
 }
 
 // The scene texture is complete (its last tile resolved): export the scene buffers for this

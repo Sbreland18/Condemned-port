@@ -22,6 +22,7 @@
 #include <dx12/ffx_api_dx12.h>
 #include <ffx_upscale.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <string>
 
@@ -79,6 +80,10 @@ namespace
             render_size[0] = desc.render_width;
             render_size[1] = desc.render_height;
             create.maxRenderSize = {desc.render_width, desc.render_height};
+            // FSR takes any render size up to maxRenderSize; the lowest used is its Ultra
+            // Performance ratio (3x per axis).
+            min_render_size[0] = std::max(1u, (desc.display_width + 2) / 3);
+            min_render_size[1] = std::max(1u, (desc.display_height + 2) / 3);
             create.maxUpscaleSize = {desc.display_width, desc.display_height};
             create.fpMessage = Message;
             if (const ffxReturnCode_t rc = m_ffx.CreateContext(&m_context, &create.header, nullptr); rc != FFX_API_RETURN_OK)

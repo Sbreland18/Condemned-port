@@ -380,6 +380,8 @@ namespace
             }
             render_size[0] = optimal.optimalRenderWidth;
             render_size[1] = optimal.optimalRenderHeight;
+            min_render_size[0] = optimal.renderWidthMin; // DLSS's dynamic resolution range for the mode
+            min_render_size[1] = optimal.renderHeightMin;
             if (const sl::Result r = set_options(m_viewport, options); r != sl::Result::eOk)
             {
                 LOG_GPU(ERROR, "DLSS: slDLSSSetOptions failed (%s)", ResultName(r));

@@ -79,6 +79,11 @@ Upscaler = off
 # faster and softer than the one before, and upscaled. The menus and HUD stay sharp.
 UpscalerMode = native
 
+# Dynamic resolution, with an upscaler on: off, or a target frame rate (e.g. 60). When the GPU
+# cannot draw the 3D scene that fast, it is drawn at a lower resolution (down to the smallest
+# the upscaler takes) and upscaled; when it can, the resolution goes back up to the mode's.
+DynamicResolution = off
+
 # Lower input latency: NVIDIA Reflex on NVIDIA GPUs, AMD Anti-Lag 2 on AMD GPUs. off, on, or boost
 # (also keeps the GPU clocks up: a little lower latency, more power).
 LowLatency = on
@@ -243,6 +248,19 @@ LowLatency = on
                         c.upscaler_mode = Config::UpscalerMode::UltraPerformance;
                     else
                         ok = false;
+                }
+                else if (Is(name, "DynamicResolution"))
+                {
+                    char* end = nullptr;
+                    const float v = strtof(value.c_str(), &end);
+                    if (Is(value, "off"))
+                        ok = true, c.dynamic_res_fps = 0.0f;
+                    else
+                    {
+                        ok = end != value.c_str() && *end == 0 && (v == 0 || (v >= 20 && v <= 500));
+                        if (ok)
+                            c.dynamic_res_fps = v;
+                    }
                 }
                 else if (Is(name, "LowLatency") || Is(name, "Reflex"))
                 {

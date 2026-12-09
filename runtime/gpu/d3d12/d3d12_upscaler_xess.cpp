@@ -116,6 +116,8 @@ namespace
             }
             render_size[0] = best.x;
             render_size[1] = best.y;
+            min_render_size[0] = smallest.x; // XeSS's dynamic resolution range for the mode
+            min_render_size[1] = smallest.y;
             params.initFlags = flags;
             if (const xess_result_t rc = init(m_context, &params); rc < XESS_RESULT_SUCCESS)
             {

@@ -304,6 +304,21 @@ private:
     bool m_upscaler_reset = true;      // no history for the next upscale
     uint64_t m_upscaled_frames = 0;
     std::chrono::steady_clock::time_point m_last_upscale{};
+    // Dynamic resolution (graphics.ini DynamicResolution = target fps): at each swap, the
+    // render size moves between the upscaler's size for the mode (m_mode_render_size) and the
+    // smallest it takes (m_min_render_size), in steps of kDrsStep of the mode's size per axis,
+    // so that the GPU frame time (Rhi::Device::GpuFrameMs) fits 90% of the target frame time.
+    void UpdateDynamicResolution();
+    void SetRenderScale(float scale);
+    static constexpr float kDrsStep = 0.05f;
+    static constexpr uint32_t kDrsInterval = 15; // frames between changes (the GPU time lags a few)
+    uint32_t m_mode_render_size[2] = {};
+    uint32_t m_min_render_size[2] = {};
+    float m_drs_scale = 1.0f;     // of m_mode_render_size, per axis
+    float m_drs_gpu_ms = 0.0f;    // smoothed GPU frame time of scene frames
+    uint32_t m_drs_frames = 0;    // scene frames since the last change
+    uint32_t m_drs_changes = 0;   // changes made (the first are logged)
+    float m_drs_target = -1.0f;   // the target the range was last logged for
 
     // Per-object motion: each motion scene draw's vertex constants are kept under a draw key
     // (VS, PS, vertex and index buffers, count, base vertex, and the key's occurrence in the
