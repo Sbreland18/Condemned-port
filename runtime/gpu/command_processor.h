@@ -12,11 +12,13 @@
 #include "kernel_video.h"
 #include "rhi.h"
 #include "scene_buffers.h"
+#include "worker_pool.h"
 #include "xenos_shader.h"
 
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <unordered_map>
 #include <map>
 #include <memory>
@@ -56,6 +58,12 @@ public:
     void IndexImageShaders();
 
     void ExecutePacket(uint32_t opcode, const uint32_t* data, uint32_t count) override;
+    // Vertex shaders are translated and compiled on worker threads as soon as their indirect
+    // buffer is submitted, so the draws that need them wait less or not at all (a vertex
+    // shader's translation does not depend on draw state). Pixel shaders are not: their
+    // interpolator count is known only at the draw (most are built at launch instead,
+    // shader_prebuild.h).
+    void PrefetchShader(bool pixel, uint32_t guest, uint32_t dwords) override;
 
     // End of a frame (the swap packet): logs a summary for the first frames and when the
     // frame's draw/shader mix changes, then resets the per-frame counters.
@@ -214,9 +222,19 @@ private:
     // disk cache), pipeline state objects (created or loaded from the pipeline library).
     struct ShaderWork
     {
-        double translate_ms = 0, compile_ms = 0, pipeline_ms = 0;
-        uint32_t shaders = 0, pipelines = 0;
+        double translate_ms = 0, compile_ms = 0, pipeline_ms = 0, wait_ms = 0;
+        uint32_t shaders = 0, pipelines = 0, prefetched = 0;
     } m_work_frame, m_work_total;
+    // Vertex shaders being made ahead (PrefetchShader), by microcode hash. GPU thread only; the
+    // pool's workers only fill the futures. Declared after everything the jobs use.
+    struct Prefetched
+    {
+        CompiledShader shader;
+        std::string error;
+        bool translated = false;
+    };
+    std::unordered_map<uint64_t, std::future<Prefetched>> m_prefetched;
+    WorkerPool m_prefetch_pool{4}; // 8 measured no better: the wait is lead time, not compile throughput
     uint32_t m_work_logged = 0;
     std::map<uint64_t, uint32_t> m_containers_by_microcode; // microcode hash -> container address
     std::map<uint64_t, Shader> m_shaders;                   // microcode hash -> shader

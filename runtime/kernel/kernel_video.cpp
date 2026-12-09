@@ -85,6 +85,7 @@ namespace
     constexpr uint32_t PM4_SET_BIN_SELECT = 0x51;
     constexpr uint32_t PM4_ME_INIT = 0x48;
     constexpr uint32_t PM4_INDIRECT_BUFFER = 0x3F;
+    constexpr uint32_t PM4_IM_LOAD = 0x27; // as in runtime/gpu/command_processor.cpp
     constexpr uint32_t PM4_WAIT_REG_MEM = 0x3C;
     constexpr uint32_t PM4_EVENT_WRITE_SHD = 0x58;
     constexpr uint32_t PM4_MEM_WRITE = 0x3D;
@@ -248,6 +249,41 @@ namespace
             }
         }
 
+        // The shaders a buffer loads, for CommandSink::PrefetchShader: packet headers only, the
+        // same walk as ExecutePacket.
+        void ScanForShaders(uint32_t guest, uint32_t count, int depth)
+        {
+            for (uint32_t i = 0; i < count;)
+            {
+                const uint32_t h = GuestMemory::Read32(guest + 4 * i);
+                if ((h >> 30) == 0)
+                {
+                    i += 2 + ((h >> 16) & 0x3FFF);
+                    continue;
+                }
+                if ((h >> 30) != 3)
+                {
+                    i += (h >> 30) == 1 ? 3 : 1;
+                    continue;
+                }
+                const uint32_t op = (h >> 8) & 0x7F, n = ((h >> 16) & 0x3FFF) + 1;
+                if (i + n >= count)
+                    break;
+                if (op == PM4_IM_LOAD && n >= 2)
+                {
+                    const uint32_t d0 = GuestMemory::Read32(guest + 4 * (i + 1)), d1 = GuestMemory::Read32(guest + 4 * (i + 2));
+                    if (const uint32_t shader = GuestMemory::PhysicalToGuest((d0 & ~3u) & 0x1FFFFFFF); shader != 0)
+                        g_sink->PrefetchShader((d0 & 3) == 1, shader, d1 & 0xFFFF);
+                }
+                else if (op == PM4_INDIRECT_BUFFER && depth < 4)
+                {
+                    if (const uint32_t ib = GuestMemory::PhysicalToGuest(GuestMemory::Read32(guest + 4 * (i + 1))); ib != 0)
+                        ScanForShaders(ib, GuestMemory::Read32(guest + 4 * (i + 2)), depth + 1);
+                }
+                i += 1 + n;
+            }
+        }
+
         // Execute packets in [start, start + count) dwords of a linear buffer at `guest`.
         void ExecuteBuffer(uint32_t guest, uint32_t count, int depth)
         {
@@ -301,6 +337,8 @@ namespace
                     if (++indirect_buffers <= 32)
                         LOG_GPU(INFO, "null GPU: indirect buffer #%llu physical 0x%08X (guest 0x%08X), %u dwords, depth %d",
                                 static_cast<unsigned long long>(indirect_buffers), phys, guest, size, depth);
+                    if (depth == 0 && g_sink != nullptr)
+                        ScanForShaders(guest, size, 0);
                     ExecuteBuffer(guest, size, depth + 1);
                 }
                 break;

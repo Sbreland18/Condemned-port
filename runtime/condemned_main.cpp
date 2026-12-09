@@ -30,6 +30,7 @@
 #include "host_input.h"
 #include "kernel_objects.h"
 #include "kernel_video.h"
+#include "shader_prebuild.h"
 #include "log.h"
 #include "presenter.h"
 #include "runner.h"
@@ -226,6 +227,8 @@ int main(int argc, char** argv)
     command_processor.SetJitter(jitter);
     command_processor.SetObjectMotion(object_motion);
     command_processor.IndexImageShaders();
+    ShaderPrebuild shader_prebuild; // the title's pixel shaders, compiled in the background
+    shader_prebuild.Start(presenter.GetDevice());
     Video::SetCommandSink(&command_processor);
     Video::SetSwapIssuedHandler([&](uint64_t index) { presenter.OnSwapIssued(index); });
     Video::SetSwapHandler([&](const Video::SwapInfo& swap) {

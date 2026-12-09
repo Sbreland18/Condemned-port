@@ -447,9 +447,7 @@ shaders in 8.1 ms`.
 Not done yet:
 
 - The first run on a machine still compiles each shader with DXC when it is first drawn (the
-  799 ms at the first level). The shaders the game can use are known only once their
-  microcode has been loaded from the level's archives; building them ahead of time needs the
-  shaders pulled out of the archives at first launch, a later step.
+  799 ms at the first level). Since reduced to 104 ms: see "First-run shader stutter" below.
 - Translation from microcode to HLSL (3.2 ms in the worst frame) is not cached.
 
 ## Effect toggles (PC Settings > Graphics)
@@ -1424,3 +1422,87 @@ bindings.ini and audio.ini kept their hashes.
 - **Layout.** Both pages fit the notepad. On the PC page, Controls & Audio sits above
   Select / Back.
 - **Build and tests.** No warnings. `ctest --test-dir build` passes 8 of 8.
+
+## First-run shader stutter
+
+A first run on a machine compiled every shader with DXC when it was first drawn. The first
+frame of the first level stalled for 799 ms (47 shaders), and menu frames for 25 to 55 ms.
+Later runs read the DXIL from `shader_cache` (see "Shader and pipeline pre-compilation").
+
+### Where the shaders are
+
+- The title's shaders are in `ShaderLibraries\Dark.ShaderLib00p` inside `Layer0.Arch00`
+  (zlib-compressed, 1.28 MB inflated).
+  - It holds 434 containers in the older D3D layout, the same one as the 15 in the xex
+    (`legacy_container.cpp` in the XenosRecomp fork).
+  - That is 207 distinct microcodes, 108 of them pixel shaders.
+- Phase 2 found no containers in the archives because their files are compressed.
+- **Pixel shaders.** Of the 41 pixel shaders a run to the first level draws, 36 are in the
+  library, matched by microcode hash.
+- **Vertex shaders.** None of the 38 vertex shaders drawn match the library. Their sizes do
+  match library vertex shaders, because the D3D library patches each vertex shader's fetch
+  instructions for the vertex declaration it is drawn with. The microcode the GPU receives,
+  which the translation depends on, therefore exists only at run time.
+
+### What is new
+
+- **Archive reader.** `runtime/kernel/game_archive.{h,cpp}` lists and reads files inside the
+  `.Arch00` archives. It uses the layout of `tools/xui_mod.py` and inflates with zlib v1.4 (a
+  new submodule, `docs/third-party-licenses.md`).
+- **Launch-time pixel shader build** (`runtime/gpu/shader_prebuild.{h,cpp}`):
+  - Runs on background threads at launch, below normal priority.
+  - Reads every `*.ShaderLib00p` in the archives. A loose file of the same path in the mods
+    folder replaces it, as it does for the title.
+  - Translates each pixel shader for every interpolator count from 1 to the count its
+    container declares (shader description +0x10).
+  - Compiles them into the DXIL disk cache with the new `Rhi::Device::PrecompileShader`, which
+    skips shaders already cached.
+  - **Why every count.** At run time the count comes from SQ_PROGRAM_CNTL, which depends on
+    the vertex shader it is paired with. For every library pixel shader seen, it was the
+    declared count or lower (35 of 43 uses equal, 8 lower).
+  - Cost: 424 variants, 412 compiled in 1.2 to 2.7 s on 6 threads on a first launch. Later
+    launches only translate: 22 ms.
+- **Vertex shaders made ahead** (`CommandProcessor::PrefetchShader`, `runtime/gpu/worker_pool.h`):
+  - Before a ring-level indirect buffer runs, `kernel_video.cpp` walks its packets, and those
+    of the buffers it calls, for IM_LOAD.
+  - Each vertex shader not yet compiled is translated and compiled on one of 4 worker threads.
+    A vertex shader's translation does not depend on draw state.
+  - The draw that needs it waits for the result, usually for less time than compiling would
+    take.
+  - Pixel shaders are not made ahead this way: their interpolator count is known only at the
+    draw.
+- **Parallel DXC.** DXC now runs with one compiler per thread (`d3d12_shader_compiler.cpp`)
+  instead of one compiler behind a mutex. The cache files are written under a temporary name
+  and renamed.
+- **Logging.** The shader-stall log line also gives the shaders made ahead and the time waited
+  for them.
+
+### Measured
+
+Each column is a first run with no `shader_cache`: a scripted New Game to the first level,
+with a scratch save folder and scratch settings files.
+
+| | before | pixel shaders built at launch | + vertex shaders made ahead |
+|---|---|---|---|
+| first level frame | 799 ms (doc above) | 394.2 ms (DXIL 372.1) | 103.7 ms (waited 75.5, pipelines 20.3) |
+| main menu, worst frame | not measured | 50.7 ms | 28.2 ms |
+| all shader work, to the level | not measured | 617 ms | 279 ms |
+
+- **Worker count.** With 8 workers instead of 4, the first level frame was the same
+  (104.1 ms). The remaining wait is the short lead between the buffer's submission and its
+  draws, not compile throughput, so the pool stays at 4.
+- **Warm launch.** A launch with the cache in place logs `0 compiled now, 412 already cached ...;
+  22 ms`.
+- **Pixel shaders that fail.** 12 library pixel-shader variants (3 shaders) fail in DXC:
+  `undeclared identifier 'i31'`, a translator limit with high interpolator registers. No run
+  has drawn them; a draw that does compiles and logs them as before.
+- **Build and tests.** No warnings. `ctest --test-dir build` passes 8 of 8. The machine's own
+  `shader_cache` was moved aside for the cold runs and put back afterwards.
+
+### Limits
+
+- Vertex shaders still compile on their first draw, now in parallel and ahead of it. Building
+  them at launch would need every vertex declaration each one is drawn with. Those come from
+  the level's models, so it is left for later.
+- The first frame of a level still waits about 75 ms for its vertex shaders and 20 ms for new
+  pipelines on a first run. Later runs are unchanged: about 5 ms.

@@ -9,6 +9,16 @@ endif()
 # FFmpeg (XMA decoding), see thirdparty/ffmpeg_build/CMakeLists.txt.
 add_subdirectory(thirdparty/ffmpeg_build)
 
+# zlib (submodule runtime/thirdparty/zlib, release v1.4): inflate only, for reading the
+# title's archives on the host (kernel/game_archive.h). Built from its sources here rather than
+# with its own CMake project, which edits zconf.h in the source tree.
+set(ZLIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/zlib")
+add_library(CondemnedZlib STATIC
+    "${ZLIB_DIR}/adler32.c" "${ZLIB_DIR}/crc32.c" "${ZLIB_DIR}/inffast.c" "${ZLIB_DIR}/inflate.c"
+    "${ZLIB_DIR}/inftrees.c" "${ZLIB_DIR}/uncompr.c" "${ZLIB_DIR}/zutil.c")
+target_include_directories(CondemnedZlib SYSTEM PUBLIC "${ZLIB_DIR}")
+target_compile_options(CondemnedZlib PRIVATE -w) # third-party code: its warnings are not ours
+
 add_library(CondemnedKernel STATIC
     kernel/log.cpp
     kernel/guest_memory.cpp
@@ -29,13 +39,14 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_xma.cpp
     kernel/port_config.cpp
     kernel/game_pause.cpp
+    kernel/game_archive.cpp
     audio/xma_codec.cpp
     kernel/runner.cpp
     kernel/vfs.cpp
 )
 target_include_directories(CondemnedKernel PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/kernel")
 target_include_directories(CondemnedKernel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/audio")
-target_link_libraries(CondemnedKernel PUBLIC CondemnedRecomp PRIVATE CondemnedFFmpeg)
+target_link_libraries(CondemnedKernel PUBLIC CondemnedRecomp PRIVATE CondemnedFFmpeg CondemnedZlib)
 if(MSVC) # clang-cl
     # ppc_context.h uses AVX intrinsics through simde; match the recomp library's flags.
     target_compile_options(CondemnedKernel PUBLIC /arch:AVX)
@@ -168,6 +179,8 @@ if(CONDEMNED_RHI_D3D12)
         gpu/rhi.cpp
         gpu/object_motion_shader.cpp
         gpu/xenos_shader.cpp
+        gpu/shader_prebuild.cpp
+        gpu/worker_pool.cpp
     )
     target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     target_include_directories(CondemnedGpu SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")

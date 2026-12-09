@@ -286,6 +286,14 @@ namespace Rhi
         // bytecode. Thread-safe. False with the compiler's messages in error.
         virtual bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode,
                                    std::string& error) = 0;
+        // Compile into the backend's disk cache only, ahead of use (shader_prebuild.h): nothing
+        // to do if the shader is already cached. Thread-safe. Returns whether it compiled now;
+        // false with an empty error if it was cached (or there is no disk cache).
+        virtual bool PrecompileShader(const std::string& hlsl, bool pixel, std::string& error)
+        {
+            (void)hlsl, (void)pixel, (void)error;
+            return false;
+        }
 
         // Resources. The bindless index of a (texture, swizzle) view or of a sampler is what
         // shaders receive in the shared constants; index 0 is a black texture and a

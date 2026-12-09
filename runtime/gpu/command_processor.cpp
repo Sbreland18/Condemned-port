@@ -181,6 +181,26 @@ void CommandProcessor::LoadShader(bool pixel, const uint32_t* microcode, uint32_
     (pixel ? m_ps : m_vs) = hash;
 }
 
+void CommandProcessor::PrefetchShader(bool pixel, uint32_t guest, uint32_t dwords)
+{
+    if (pixel || m_device == nullptr || dwords == 0 || dwords > 0x4000)
+        return;
+    auto microcode = ReadGuestDwords(guest, dwords);
+    const uint64_t hash = HashDwords(microcode.data(), dwords);
+    if (m_prefetched.count(hash) != 0 || m_compiled.count({false, hash, 0, 0xFF}) != 0)
+        return;
+    auto task = std::make_shared<std::packaged_task<Prefetched()>>([device = m_device, microcode = std::move(microcode)] {
+        Prefetched p;
+        if (!XenosShader::Translate(microcode.data(), uint32_t(microcode.size()), false, 0, 0xFF, p.shader.translation, p.error))
+            return p;
+        p.translated = true;
+        p.shader.ok = device->CompileShader(p.shader.translation.hlsl, false, p.shader.bytecode, p.error);
+        return p;
+    });
+    m_prefetched.emplace(hash, task->get_future());
+    m_prefetch_pool.Push([task] { (*task)(); });
+}
+
 void CommandProcessor::SetConstant(const uint32_t* data, uint32_t count)
 {
     if (count < 2)
@@ -252,6 +272,28 @@ const CommandProcessor::CompiledShader& CommandProcessor::GetCompiledShader(bool
     const auto shader = m_shaders.find(hash);
     if (shader == m_shaders.end())
         return c;
+    if (auto pending = pixel ? m_prefetched.end() : m_prefetched.find(hash); pending != m_prefetched.end())
+    {
+        // Made ahead on a worker: wait for it (often already done).
+        const auto w0 = std::chrono::steady_clock::now();
+        Prefetched made = pending->second.get();
+        m_prefetched.erase(pending);
+        m_work_frame.shaders++;
+        m_work_frame.prefetched++;
+        m_work_frame.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        c = std::move(made.shader);
+        if (!c.ok)
+        {
+            m_compiled_failed++;
+            LOG_GPU(ERROR, "Vertex shader %016llX: %s failed: %s", static_cast<unsigned long long>(hash),
+                    made.translated ? "HLSL compilation" : "translation", made.error.c_str());
+            return c;
+        }
+        m_compiled_ok++;
+        LOG_GPU(INFO, "Vertex shader %016llX compiled ahead: %zu bytes; %u compiled, %u failed", static_cast<unsigned long long>(hash),
+                c.bytecode.size(), m_compiled_ok, m_compiled_failed);
+        return c;
+    }
     const auto& microcode = shader->second.microcode;
     std::string error;
     const auto t0 = std::chrono::steady_clock::now();
@@ -414,16 +456,18 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
     }
     // Frames in which making shaders or pipelines took more than 1 ms (first 200 logged).
     const ShaderWork& w = m_work_frame;
-    const double work_ms = w.translate_ms + w.compile_ms + w.pipeline_ms;
+    const double work_ms = w.translate_ms + w.compile_ms + w.wait_ms + w.pipeline_ms;
     m_work_total.translate_ms += w.translate_ms, m_work_total.compile_ms += w.compile_ms, m_work_total.pipeline_ms += w.pipeline_ms;
+    m_work_total.wait_ms += w.wait_ms, m_work_total.prefetched += w.prefetched;
     m_work_total.shaders += w.shaders, m_work_total.pipelines += w.pipelines;
     if (work_ms > 1.0 && m_work_logged < 200)
     {
         m_work_logged++;
         const ShaderWork& t = m_work_total;
-        LOG_GPU(INFO, "Shader stall in frame %llu: %.1f ms (%u shaders: translate %.1f, DXIL %.1f; %u pipelines %.1f); so far %u shaders %.0f ms, %u pipelines %.0f ms",
-                static_cast<unsigned long long>(m_frames), work_ms, w.shaders, w.translate_ms, w.compile_ms, w.pipelines, w.pipeline_ms,
-                t.shaders, t.translate_ms + t.compile_ms, t.pipelines, t.pipeline_ms);
+        LOG_GPU(INFO, "Shader stall in frame %llu: %.1f ms (%u shaders: translate %.1f, DXIL %.1f, %u made ahead, waited %.1f; "
+                      "%u pipelines %.1f); so far %u shaders %.0f ms, %u pipelines %.0f ms",
+                static_cast<unsigned long long>(m_frames), work_ms, w.shaders, w.translate_ms, w.compile_ms, w.prefetched, w.wait_ms,
+                w.pipelines, w.pipeline_ms, t.shaders, t.translate_ms + t.compile_ms + t.wait_ms, t.pipelines, t.pipeline_ms);
     }
     m_work_frame = {};
     m_frame = {};

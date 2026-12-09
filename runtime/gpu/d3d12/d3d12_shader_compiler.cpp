@@ -20,26 +20,33 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
-    std::mutex g_mutex;
+    // One compiler per thread (an IDxcCompiler3 is not to be shared between threads), so the
+    // render thread and the launch-time shader prebuild (shader_prebuild.h) compile at once.
+    std::mutex g_mutex; // guards loading the DLL
     bool g_tried = false;
-    ComPtr<IDxcCompiler3> g_compiler;
+    DxcCreateInstanceProc g_create = nullptr;
+    thread_local ComPtr<IDxcCompiler3> t_compiler;
 
     bool LoadCompiler()
     {
-        if (g_tried)
-            return g_compiler != nullptr;
-        g_tried = true;
-        HMODULE module = LoadLibraryExW(L"dxcompiler.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
-        if (module == nullptr)
+        if (t_compiler != nullptr)
+            return true;
         {
-            LOG_GPU(ERROR, "dxcompiler.dll not found next to the executable: shaders cannot be compiled");
-            return false;
+            std::lock_guard lock(g_mutex);
+            if (!g_tried)
+            {
+                g_tried = true;
+                HMODULE module = LoadLibraryExW(L"dxcompiler.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+                if (module == nullptr)
+                    LOG_GPU(ERROR, "dxcompiler.dll not found next to the executable: shaders cannot be compiled");
+                else
+                    g_create = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
+            }
         }
-        auto create = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
-        if (create == nullptr || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&g_compiler))))
+        if (g_create == nullptr || FAILED(g_create(CLSID_DxcCompiler, IID_PPV_ARGS(&t_compiler))))
         {
             LOG_GPU(ERROR, "DxcCreateInstance failed: shaders cannot be compiled");
-            g_compiler.Reset();
+            t_compiler.Reset();
             return false;
         }
         return true;
@@ -48,7 +55,6 @@ namespace
 
 bool Rhi::CompileD3D12Shader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error)
 {
-    std::lock_guard lock(g_mutex);
     bytecode.clear();
     if (!LoadCompiler())
     {
@@ -68,7 +74,7 @@ bool Rhi::CompileD3D12Shader(const std::string& hlsl, bool pixel, std::vector<ui
         L"-Qstrip_debug",
     };
     ComPtr<IDxcResult> result;
-    if (FAILED(g_compiler->Compile(&source, args, UINT(std::size(args)), nullptr, IID_PPV_ARGS(&result))))
+    if (FAILED(t_compiler->Compile(&source, args, UINT(std::size(args)), nullptr, IID_PPV_ARGS(&result))))
     {
         error = "IDxcCompiler3::Compile failed";
         return false;

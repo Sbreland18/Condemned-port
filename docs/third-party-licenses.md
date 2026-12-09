@@ -32,6 +32,20 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - Used by `runtime/gpu/perf_overlay.cpp` and the D3D12 device's overlay pass (see
   `docs/phase4-modern.md`, performance overlay).
 
+## zlib (reading the title's archives)
+
+- Source: <https://github.com/madler/zlib>, submodule `runtime/thirdparty/zlib`, shallow,
+  pinned to release tag `v1.4` (commit 99623ef7097352da7993ba614161fd6a311e046e, the
+  release marked Latest on the GitHub releases page).
+- License: zlib license (`LICENSE` in the submodule). It needs no notice in binary builds; the
+  notice must stay in the source.
+- What is built: the inflate sources only (`adler32.c`, `crc32.c`, `inffast.c`, `inflate.c`,
+  `inftrees.c`, `uncompr.c`, `zutil.c`) as `CondemnedZlib`, unmodified, with warnings off.
+  They are compiled directly rather than through zlib's own CMake project, which edits
+  `zconf.h` in the source tree.
+- Used by `runtime/kernel/game_archive.cpp` (files inside `Layer*.Arch00`), for the
+  launch-time shader build (see `docs/phase4-modern.md`, first-run shader stutter).
+
 ## AMD FSR SDK (FidelityFX SDK): FSR upscaling
 
 - Source: <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK>, release `v2.4.0`

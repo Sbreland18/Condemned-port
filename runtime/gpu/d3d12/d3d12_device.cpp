@@ -1225,13 +1225,58 @@ float4 main(V i) : SV_Target
                     m_library_hits, m_prebuilt_hits, m_library_misses);
         }
 
+        static std::string CacheName(const std::string& hlsl, bool pixel)
+        {
+            char name[48];
+            snprintf(name, sizeof(name), "%016llx_%s.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())),
+                     pixel ? "ps" : "vs");
+            return name;
+        }
+
+        // Written under a temporary name and renamed, so a reader never sees half a file.
+        void WriteCachedShader(const std::string& name, const std::vector<uint8_t>& bytecode)
+        {
+            const auto path = m_cache_dir / "shaders" / name;
+            auto temp = path;
+            temp += ".tmp" + std::to_string(GetCurrentThreadId());
+            {
+                std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char*>(bytecode.data()), std::streamsize(bytecode.size()));
+                if (!out)
+                    return;
+            }
+            std::error_code ec;
+            std::filesystem::rename(temp, path, ec);
+            if (ec)
+                std::filesystem::remove(temp, ec);
+        }
+
+        bool PrecompileShader(const std::string& hlsl, bool pixel, std::string& error) override
+        {
+            error.clear();
+            if (m_cache_dir.empty())
+                return false;
+            const std::string name = CacheName(hlsl, pixel);
+            {
+                std::lock_guard lock(m_prebuilt_mutex);
+                if (m_dxil.count(name) != 0)
+                    return false;
+            }
+            std::error_code ec;
+            if (std::filesystem::exists(m_cache_dir / "shaders" / name, ec))
+                return false;
+            std::vector<uint8_t> bytecode;
+            if (!Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error))
+                return false;
+            WriteCachedShader(name, bytecode);
+            return true;
+        }
+
         bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error) override
         {
             if (m_cache_dir.empty())
                 return Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error);
-            char name[48];
-            snprintf(name, sizeof(name), "%016llx_%s.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())),
-                     pixel ? "ps" : "vs");
+            const std::string name = CacheName(hlsl, pixel);
             const auto path = m_cache_dir / "shaders" / name;
             {
                 std::lock_guard lock(m_prebuilt_mutex);
@@ -1250,8 +1295,7 @@ float4 main(V i) : SV_Target
             }
             if (!Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error))
                 return false;
-            std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytecode.data()),
-                                                                          std::streamsize(bytecode.size()));
+            WriteCachedShader(name, bytecode);
             return true;
         }
 

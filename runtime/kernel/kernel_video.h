@@ -47,6 +47,13 @@ namespace Video
         virtual ~CommandSink() = default;
         // data[0..count) = the packet's data dwords (host order).
         virtual void ExecutePacket(uint32_t opcode, const uint32_t* data, uint32_t count) = 0;
+        // Before a ring-level indirect buffer runs: each shader it loads with IM_LOAD (its own
+        // packets and those of the buffers it calls), `dwords` of microcode at `guest`, so the
+        // sink can start on it ahead of the draw. Default: nothing.
+        virtual void PrefetchShader(bool pixel, uint32_t guest, uint32_t dwords)
+        {
+            (void)pixel, (void)guest, (void)dwords;
+        }
     };
     // Set before the title starts (the sink must outlive the process's GPU use).
     void SetCommandSink(CommandSink* sink);
