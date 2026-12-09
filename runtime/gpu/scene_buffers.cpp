@@ -301,9 +301,9 @@ void SceneBuffers::RunPass(Pass pass, Rhi::Texture& target, const void* constant
     m_device->Draw(3);
 }
 
-void SceneBuffers::CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect)
+void SceneBuffers::CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height)
 {
-    if (!EnsureTextures(depth.Width(), depth.Height()))
+    if (!EnsureTextures(width, height))
         return;
     Rhi::ScopedMarker marker(*m_device, "Scene buffers: depth copy");
     PassConstants c = {};

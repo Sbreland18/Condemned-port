@@ -55,8 +55,10 @@ public:
     explicit SceneBuffers(Rhi::Device* device) : m_device(device) {}
     void SetDebugView(DebugView view) { m_debug_view = view; }
 
-    // A full-size depth resolve: copy the rectangle of the logical depth target.
-    void CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect);
+    // A full-size depth resolve: copy the rectangle of the logical depth target. width x height:
+    // the scene's render size (the buffers' size), the top-left of the target when the scene is
+    // drawn below the logical size (upscaler modes).
+    void CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height);
 
     // Export the buffers when the frame has scene depth and a camera: once the scene is drawn
     // (for an upscaler, before post-processing), else at the swap. Once per frame; true if

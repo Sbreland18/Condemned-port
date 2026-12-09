@@ -983,14 +983,18 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     }
     const float half = (R(PA_SU_VTX_CNTL) & 1) == 0 ? 0.5f : 0.0f;
     const float W = float(RenderWidth()), H = float(RenderHeight());
+    // At a lower render resolution (upscaler modes) the logical target's picture is drawn into
+    // its top-left RW x RH pixels: the same clip space, a smaller viewport and scissor.
+    const bool scaled = ScaledDraw();
+    const float RW = scaled ? float(m_render_size[0]) : W, RH = scaled ? float(m_render_size[1]) : H;
     shared[70] = ((vte >> 8) & 1) | (((vte >> 9) & 1) << 1) | (((vte >> 10) & 1) << 2); // c17.z
     const float ndc_scale[4] = {2.0f * scale[0] / W, -2.0f * scale[1] / H, scale[2], 0.0f};
     float ndc_offset[4] = {2.0f * (offset[0] + half) / W - 1.0f, 1.0f - 2.0f * (offset[1] + half) / H, offset[2], 0.0f};
-    if (JitterDraw(prim))
+    if (scaled ? prim != 0x08 : JitterDraw(prim))
     {
-        // Moves the picture by m_jitter pixels (+x right, +y down): clip xy += offset * w.
-        ndc_offset[0] += 2.0f * m_jitter[0] / W;
-        ndc_offset[1] -= 2.0f * m_jitter[1] / H;
+        // Moves the picture by m_jitter render pixels (+x right, +y down): clip xy += offset * w.
+        ndc_offset[0] += 2.0f * m_jitter[0] / RW;
+        ndc_offset[1] -= 2.0f * m_jitter[1] / RH;
         m_jittered = true;
     }
     memcpy(&shared[72], ndc_scale, 16);  // c18
@@ -1057,9 +1061,10 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     snprintf(name, sizeof(name), "Draw %u: prim %u, %u vertices, VS %04llX PS %04llX", m_draw_in_frame, prim, g.count,
              static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
     Rhi::ScopedMarker marker(*m_device, name);
+    const Rhi::Rect scissor = scaled ? ScaleRect({left, top, right, bottom}) : Rhi::Rect{left, top, right, bottom};
     m_device->SetRenderTarget(*m_rt, m_depth.get());
-    m_device->SetViewport(0.0f, 0.0f, W, H);
-    m_device->SetScissor(left, top, right, bottom);
+    m_device->SetViewport(0.0f, 0.0f, RW, RH);
+    m_device->SetScissor(scissor.left, scissor.top, scissor.right, scissor.bottom);
     m_device->SetPipeline(*pipeline_it->second);
     m_device->SetStencilRef(stencil_ref);
     m_device->SetConstants(Rhi::ConstantBlock::Vertex, vs_constants, sizeof(vs_constants));
@@ -1109,8 +1114,9 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
             memcpy(&f, &vs_constants[4 * n + k], 4);
             return double(f);
         };
-        LOG_GPU(INFO, "  draw %u rendered: %u %s, scissor (%d,%d)-(%d,%d), VS %016llX c255 (%g %g %g %g) c0 (%g %g %g %g) c3 (%g %g %g %g)",
-                m_draw_in_frame, g.count, g.indexed ? "indices" : "vertices", left, top, right, bottom,
+        LOG_GPU(INFO, "  draw %u rendered: %u %s, scissor (%d,%d)-(%d,%d), colour %08X depth %08X surface %08X, VS %016llX c255 (%g %g %g %g) c0 (%g %g %g %g) c3 (%g %g %g %g)",
+                m_draw_in_frame, g.count, g.indexed ? "indices" : "vertices", left, top, right, bottom, R(RB_COLOR_INFO), R(RB_DEPTH_INFO),
+                R(RB_SURFACE_INFO),
                 static_cast<unsigned long long>(m_vs), c(255, 0), c(255, 1),
                 c(255, 2), c(255, 3), c(0, 0), c(0, 1), c(0, 2), c(0, 3), c(3, 0), c(3, 1), c(3, 2), c(3, 3));
     }
@@ -1324,6 +1330,11 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     if (lx1 <= lx0 || ly1 <= ly0)
         return; // VERIFIED_NOOP: an empty resolve rectangle copies nothing.
     const Rhi::Rect rect{lx0, ly0, lx1, ly1};
+    const uint32_t pitch = dest_pitch & 0x3FFF, height = (dest_pitch >> 16) & 0x3FFF;
+    // A full-size resolve of a scene drawn at the render resolution (see ScaledDraw) reads and
+    // clears the scaled rectangle; the destination texture stays logical-size.
+    const bool scaled = m_scaled && m_scaled_drawn && !m_scene_resolved && pitch == RenderWidth() && height == RenderHeight();
+    const Rhi::Rect read_rect = scaled ? ScaleRect(rect) : rect;
 
     // Copies not supported yet still clear: the clear is independent of the copy (Xenia's
     // IssueCopy clears after any copy command, kNull included). Skipping it would leave e.g.
@@ -1357,11 +1368,11 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     {
         if (Tracing())
             LOG_GPU(INFO, "  resolve (%d,%d)-(%d,%d) not copied, copy control %08X", lx0, ly0, lx1, ly1, copy_control);
-        ClearAfterResolve(copy_control, rect);
+        ClearAfterResolve(copy_control, read_rect);
         return;
     }
 
-    const uint32_t pitch = dest_pitch & 0x3FFF, height = (dest_pitch >> 16) & 0x3FFF, pitch_aligned = (pitch + 31) & ~31u;
+    const uint32_t pitch_aligned = (pitch + 31) & ~31u;
     if (pitch == 0 || height == 0)
         return; // VERIFIED_NOOP: an empty destination receives nothing.
     const int32_t ex0 = lx0 + wx, ey0 = ly0 + wy;
@@ -1399,11 +1410,44 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     Rhi::ScopedMarker marker(*m_device, name);
     if (depth)
     {
-        PackDepth(*rt.texture, rect);
+        if (scaled)
+            PackDepth(*rt.texture, rect, float(m_render_size[0]) / float(RenderWidth()), float(m_render_size[1]) / float(RenderHeight()));
+        else
+            PackDepth(*rt.texture, rect);
         // The scene's depth (full-size resolves; the shadow map and other small targets are not)
-        // for the scene buffers export at the swap.
+        // for the scene buffers export at the swap, at the scene's render resolution.
         if (pitch == RenderWidth() && height == RenderHeight())
-            m_scene.CaptureDepth(*m_depth, rect);
+            m_scene.CaptureDepth(*m_depth, read_rect, scaled ? m_render_size[0] : RenderWidth(), scaled ? m_render_size[1] : RenderHeight());
+    }
+    else if (scaled)
+    {
+        // Into the render-size copy; once the scene colour is complete it is upscaled into the
+        // logical-size texture (or stretched, if the upscaler could not run). Other full-size
+        // colour resolves of the scene are stretched at once.
+        if (rt.low == nullptr || rt.low->Width() != m_render_size[0] || rt.low->Height() != m_render_size[1])
+        {
+            Rhi::TextureDesc td;
+            td.width = m_render_size[0];
+            td.height = m_render_size[1];
+            td.format = Rhi::Format::R8G8B8A8_UNORM;
+            td.render_target = true;
+            td.name = "resolved texture (render size)";
+            rt.low = m_device->CreateTexture(td);
+        }
+        if (rt.low != nullptr)
+        {
+            m_device->CopyTexture(*rt.low, uint32_t(read_rect.left), uint32_t(read_rect.top), *m_rt, uint32_t(read_rect.left), uint32_t(read_rect.top),
+                                  uint32_t(read_rect.right - read_rect.left), uint32_t(read_rect.bottom - read_rect.top));
+            const bool was_resolved = m_scene_resolved;
+            NoteSceneColourResolve(base, lx0, lx1);
+            if (base != m_scene_colour_base)
+                Stretch(*rt.texture, rect, *rt.low, read_rect);
+            else if (!was_resolved && m_scene_resolved && !UpscaleScene(*rt.texture, *rt.low))
+                Stretch(*rt.texture, Rhi::Rect{0, 0, int32_t(RenderWidth()), int32_t(RenderHeight())}, *rt.low,
+                        Rhi::Rect{0, 0, int32_t(m_render_size[0]), int32_t(m_render_size[1])});
+        }
+        else
+            LogOnce("Render-size resolve texture could not be created");
     }
     else
     {
@@ -1414,13 +1458,13 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
             const bool was_resolved = m_scene_resolved;
             NoteSceneColourResolve(base, lx0, lx1);
             if (!was_resolved && m_scene_resolved && m_upscaler != nullptr && base == m_scene_colour_base)
-                UpscaleScene(*rt.texture);
+                UpscaleScene(*rt.texture, *rt.texture);
         }
     }
     if (m_show_draw == 0 && (m_show_resolve == 0 || base == m_show_resolve))
         m_front = rt.texture.get();
     m_frame.resolves++;
-    ClearAfterResolve(copy_control, rect);
+    ClearAfterResolve(copy_control, read_rect);
 }
 
 // The frame's first full-size colour resolve is the scene's (gameplay: three 640-pixel tiles,
@@ -1440,9 +1484,14 @@ void CommandProcessor::NoteSceneColourResolve(uint32_t base, int32_t left, int32
 
 bool CommandProcessor::JitterDraw(uint32_t prim) const
 {
+    return prim != 0x08 && SceneDraw();
+}
+
+bool CommandProcessor::SceneDraw() const
+{
     // PA_SC_WINDOW_SCISSOR_TL/BR y (bits 16-29), logical coordinates as in RenderDraw.
     const uint32_t top = (R(Reg::PA_SC_WINDOW_SCISSOR_TL) >> 16) & 0x3FFF, bottom = (R(Reg::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x3FFF;
-    if (!(m_jitter_on || m_upscaler != nullptr) || m_scene_resolved || prim == 0x08 || top != 0 || bottom < RenderHeight())
+    if (!(m_jitter_on || m_upscaler != nullptr) || m_scene_resolved || top != 0 || bottom < RenderHeight())
         return false;
     if (m_scene_camera < 0)
     {
@@ -1454,18 +1503,56 @@ bool CommandProcessor::JitterDraw(uint32_t prim) const
     return m_scene_camera == 1;
 }
 
+bool CommandProcessor::ScaledDraw()
+{
+    if (!m_scaled || m_scene_resolved)
+        return false;
+    const uint32_t surface = R(Reg::RB_SURFACE_INFO);
+    if (SceneDraw())
+    {
+        if (!m_scaled_drawn)
+            m_scaled_surface = surface;
+        m_scaled_drawn = true;
+        return true;
+    }
+    if (m_scaled_drawn && surface == m_scaled_surface)
+    {
+        if (m_partial_scene_draws++ < 3)
+        {
+            const uint32_t tl = R(Reg::PA_SC_WINDOW_SCISSOR_TL), br = R(Reg::PA_SC_WINDOW_SCISSOR_BR);
+            LOG_GPU(INFO, "Upscaler: frame %llu draw %u, scissor (%u,%u)-(%u,%u), is drawn at the render resolution with the scene",
+                    static_cast<unsigned long long>(m_last_swap + 1), m_draw_in_frame, tl & 0x3FFF, (tl >> 16) & 0x3FFF, br & 0x3FFF,
+                    (br >> 16) & 0x3FFF);
+        }
+        return true;
+    }
+    return false;
+}
+
+Rhi::Rect CommandProcessor::ScaleRect(const Rhi::Rect& r) const
+{
+    const float sx = float(m_render_size[0]) / float(RenderWidth()), sy = float(m_render_size[1]) / float(RenderHeight());
+    return {int32_t(std::lround(float(r.left) * sx)), int32_t(std::lround(float(r.top) * sy)), int32_t(std::lround(float(r.right) * sx)),
+            int32_t(std::lround(float(r.bottom) * sy))};
+}
+
 void CommandProcessor::UpdateUpscaler()
 {
     if (m_device == nullptr)
         return;
     const auto setting = Port::Config::Get().upscaler;
+    const auto mode = Port::Config::Get().upscaler_mode;
+    const int key = int(setting) | int(mode) << 4;
     const uint32_t w = RenderWidth(), h = RenderHeight();
-    if (int(setting) == m_upscaler_setting && w == m_upscaler_size[0] && h == m_upscaler_size[1])
+    if (key == m_upscaler_setting && w == m_upscaler_size[0] && h == m_upscaler_size[1])
         return;
-    m_upscaler_setting = int(setting);
+    m_upscaler_setting = key;
     m_upscaler_size[0] = w, m_upscaler_size[1] = h;
     m_upscaler.reset();
     m_upscaler_reset = true;
+    m_scaled = false;
+    m_render_size[0] = w, m_render_size[1] = h;
+    m_jitter_phases = 8;
     if (setting == Port::Config::Upscaler::Off)
     {
         LOG_GPU(INFO, "Upscaler: off");
@@ -1475,21 +1562,56 @@ void CommandProcessor::UpdateUpscaler()
     desc.kind = setting == Port::Config::Upscaler::Xess   ? Rhi::UpscalerKind::Xess
                 : setting == Port::Config::Upscaler::Dlss ? Rhi::UpscalerKind::Dlss
                                                            : Rhi::UpscalerKind::Fsr;
-    desc.render_width = desc.display_width = w;
-    desc.render_height = desc.display_height = h;
+    // Port::Config::UpscalerMode is in Rhi::UpscalerQuality's order.
+    static constexpr Rhi::UpscalerQuality kModes[] = {Rhi::UpscalerQuality::Native, Rhi::UpscalerQuality::Quality,
+                                                      Rhi::UpscalerQuality::Balanced, Rhi::UpscalerQuality::Performance,
+                                                      Rhi::UpscalerQuality::UltraPerformance};
+    static constexpr const char* kModeNames[] = {"native", "Quality", "Balanced", "Performance", "Ultra Performance"};
+    const size_t m = std::min(size_t(mode), std::size(kModes) - 1);
+    desc.quality = kModes[m];
+    const float ratio = Rhi::UpscaleRatio(desc.quality);
+    desc.display_width = w;
+    desc.display_height = h;
+    desc.render_width = std::max(1u, uint32_t(std::lround(float(w) / ratio)));
+    desc.render_height = std::max(1u, uint32_t(std::lround(float(h) / ratio)));
     m_upscaler = m_device->CreateUpscaler(desc);
     if (m_upscaler == nullptr)
+    {
         LOG_GPU(WARN, "Upscaler: not available, the scene is drawn without it");
+        return;
+    }
+    uint32_t rw = 0, rh = 0;
+    m_upscaler->RenderSize(rw, rh);
+    if (rw == 0 || rh == 0 || rw > w || rh > h)
+    {
+        LOG_GPU(ERROR, "Upscaler: %s asks for a render size of %ux%u for %ux%u, not used", m_upscaler->Name().c_str(), rw, rh, w, h);
+        m_upscaler.reset();
+        return;
+    }
+    m_render_size[0] = rw, m_render_size[1] = rh;
+    m_scaled = rw != w || rh != h;
+    // As FSR and DLSS advise: 8 phases at native resolution, 8 x ratio^2 below it, so the
+    // jitter covers each display pixel.
+    const float r = float(w) / float(rw);
+    m_jitter_phases = std::max(8u, uint32_t(std::ceil(8.0f * r * r - 0.01f)));
+    if (m_scaled)
+        LOG_GPU(INFO, "Upscaler: %s, %s mode: the scene at %ux%u, upscaled to %ux%u (%u jitter phases)", m_upscaler->Name().c_str(),
+                kModeNames[m], rw, rh, w, h, m_jitter_phases);
     else
         LOG_GPU(INFO, "Upscaler: %s at %ux%u (native anti-aliasing)", m_upscaler->Name().c_str(), w, h);
 }
 
 // The scene texture is complete (its last tile resolved): export the scene buffers for this
 // frame and upscale into the scene texture. Frames without a camera (menus) are left alone.
-void CommandProcessor::UpscaleScene(Rhi::Texture& scene)
+bool CommandProcessor::UpscaleScene(Rhi::Texture& scene, Rhi::Texture& input)
 {
     if (!m_jittered || !m_scene.Export(m_last_swap + 1, m_jitter))
-        return;
+        return false;
+    if (Rhi::Texture* depth = m_scene.DeviceDepth(); depth == nullptr || depth->Width() != input.Width() || depth->Height() != input.Height())
+    {
+        LogOnce("Upscaler: the scene depth is not at the scene's render size; frame not upscaled");
+        return false;
+    }
     if (m_upscaled == nullptr || m_upscaled->Width() != scene.Width() || m_upscaled->Height() != scene.Height() ||
         m_upscaled->GetFormat() != scene.GetFormat())
     {
@@ -1502,16 +1624,16 @@ void CommandProcessor::UpscaleScene(Rhi::Texture& scene)
         m_upscaled = m_device->CreateTexture(td);
         m_upscaler_reset = true;
         if (m_upscaled == nullptr)
-            return;
+            return false;
     }
     const auto now = std::chrono::steady_clock::now();
     Rhi::UpscaleParams p;
-    p.colour = &scene;
+    p.colour = &input;
     p.depth = m_scene.DeviceDepth();
     p.motion = m_scene.MotionVectors();
     p.output = m_upscaled.get();
-    p.render_width = scene.Width();
-    p.render_height = scene.Height();
+    p.render_width = input.Width();
+    p.render_height = input.Height();
     p.jitter[0] = m_jitter[0];
     p.jitter[1] = m_jitter[1];
     p.frame_ms = m_upscaled_frames == 0 ? 16.7f : std::chrono::duration<float, std::milli>(now - m_last_upscale).count();
@@ -1522,17 +1644,18 @@ void CommandProcessor::UpscaleScene(Rhi::Texture& scene)
     p.frame = m_last_swap + 1;
     m_last_upscale = now;
     if (!m_upscaler->Dispatch(p))
-        return;
+        return false;
     m_device->CopyTexture(scene, 0, 0, *m_upscaled, 0, 0, scene.Width(), scene.Height());
     m_upscaler_reset = false;
     if (m_upscaled_frames++ == 0)
         LOG_GPU(INFO, "Upscaler: first upscaled frame (VdSwap #%llu)", static_cast<unsigned long long>(m_last_swap + 1));
+    return true;
 }
 
 // Depth resolve: the eDRAM depth-stencil word (24-bit unorm depth in bits 8-31, stencil in
 // bits 0-7, see ClearAfterResolve) written to an 8_8_8_8 texture with red in bits 0-7, by a
 // pass over the rectangle reading the logical depth target. The stencil byte is written as 0.
-void CommandProcessor::PackDepth(Rhi::Texture& target, const Rhi::Rect& rect)
+void CommandProcessor::PackDepth(Rhi::Texture& target, const Rhi::Rect& rect, float scale_x, float scale_y)
 {
     if (m_depth_pack == nullptr && !m_depth_pack_failed)
     {
@@ -1544,11 +1667,12 @@ float4 main(uint id : SV_VertexID) : SV_Position
 }
 )HLSL";
         static const char kPixel[] = R"HLSL(
-cbuffer SharedConstants : register(b2, space4) { uint g_Depth; };
+cbuffer SharedConstants : register(b2, space4) { uint g_Depth; float2 g_Scale; };
 Texture2D<float4> g_Textures[] : register(t0, space0);
 float4 main(float4 pos : SV_Position) : SV_Target
 {
-    uint d24 = uint(round(saturate(g_Textures[g_Depth].Load(int3(pos.xy, 0)).r) * 16777215.0));
+    // g_Scale: depth pixels per target pixel (below 1 for a scene drawn at a lower resolution).
+    uint d24 = uint(round(saturate(g_Textures[g_Depth].Load(int3(pos.xy * g_Scale, 0)).r) * 16777215.0));
     return float4(0, d24 & 0xFF, (d24 >> 8) & 0xFF, d24 >> 16) / 255.0;
 }
 )HLSL";
@@ -1567,12 +1691,81 @@ float4 main(float4 pos : SV_Position) : SV_Target
         return; // logged above
     LogOnce("Depth resolves write the stencil byte as 0");
     uint32_t shared[4] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}), 0, 0, 0};
+    memcpy(&shared[1], &scale_x, 4);
+    memcpy(&shared[2], &scale_y, 4);
     m_device->SetRenderTarget(target, nullptr);
     m_device->SetViewport(0.0f, 0.0f, float(target.Width()), float(target.Height()));
     m_device->SetScissor(rect.left, rect.top, std::min(rect.right, int32_t(target.Width())), std::min(rect.bottom, int32_t(target.Height())));
     m_device->SetPipeline(*m_depth_pack);
     m_device->SetConstants(Rhi::ConstantBlock::Vertex, shared, sizeof(shared));
     m_device->SetConstants(Rhi::ConstantBlock::Pixel, shared, sizeof(shared));
+    m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
+    m_device->Draw(3);
+}
+
+// Bilinear stretch by a pass over target_rect: target pixel centre t maps to source position
+// (t - target origin) * (source size / target size) + source origin, its four texels read with
+// Load (no sampler) and clamped to source_rect.
+void CommandProcessor::Stretch(Rhi::Texture& target, const Rhi::Rect& target_rect, Rhi::Texture& source, const Rhi::Rect& source_rect)
+{
+    if (target_rect.right <= target_rect.left || target_rect.bottom <= target_rect.top || source_rect.right <= source_rect.left ||
+        source_rect.bottom <= source_rect.top)
+        return; // VERIFIED_NOOP: an empty rectangle copies nothing.
+    if (m_stretch == nullptr && !m_stretch_failed)
+    {
+        static const char kVertex[] = R"HLSL(
+float4 main(uint id : SV_VertexID) : SV_Position
+{
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+)HLSL";
+        static const char kPixel[] = R"HLSL(
+cbuffer StretchConstants : register(b1, space4)
+{
+    float4 g_Map;   // source position = target position * xy + zw
+    float4 g_Clamp; // source texel centres: left, top, right, bottom
+};
+cbuffer SharedConstants : register(b2, space4) { uint g_Source; };
+Texture2D<float4> g_Textures[] : register(t0, space0);
+float4 main(float4 pos : SV_Position) : SV_Target
+{
+    float2 p = clamp(pos.xy * g_Map.xy + g_Map.zw - 0.5, g_Clamp.xy, g_Clamp.zw);
+    int2 i = int2(floor(p));
+    float2 f = p - float2(i);
+    int2 j = min(i + 1, int2(g_Clamp.zw));
+    Texture2D<float4> t = g_Textures[g_Source];
+    float4 a = lerp(t.Load(int3(i, 0)), t.Load(int3(j.x, i.y, 0)), f.x);
+    float4 b = lerp(t.Load(int3(i.x, j.y, 0)), t.Load(int3(j, 0)), f.x);
+    return lerp(a, b, f.y);
+}
+)HLSL";
+        std::vector<uint8_t> vs, ps;
+        std::string error;
+        Rhi::PipelineDesc desc;
+        desc.vertex_shader = &vs;
+        desc.pixel_shader = &ps;
+        if (m_device->CompileShader(kVertex, false, vs, error) && m_device->CompileShader(kPixel, true, ps, error))
+            m_stretch = m_device->CreatePipeline(desc);
+        else
+            LOG_GPU(ERROR, "Stretch shader compilation failed:\n%s", error.c_str());
+        m_stretch_failed = m_stretch == nullptr;
+    }
+    if (m_stretch == nullptr)
+        return; // logged above
+    const float sx = float(source_rect.right - source_rect.left) / float(target_rect.right - target_rect.left);
+    const float sy = float(source_rect.bottom - source_rect.top) / float(target_rect.bottom - target_rect.top);
+    const float constants[8] = {sx, sy, float(source_rect.left) - float(target_rect.left) * sx, float(source_rect.top) - float(target_rect.top) * sy,
+                                float(source_rect.left), float(source_rect.top), float(source_rect.right - 1), float(source_rect.bottom - 1)};
+    const uint32_t shared[4] = {m_device->TextureIndex(source, Rhi::Swizzle{}), 0, 0, 0};
+    Rhi::ScopedMarker marker(*m_device, "Stretch to the logical size");
+    m_device->SetRenderTarget(target, nullptr);
+    m_device->SetViewport(0.0f, 0.0f, float(target.Width()), float(target.Height()));
+    m_device->SetScissor(target_rect.left, target_rect.top, std::min(target_rect.right, int32_t(target.Width())),
+                         std::min(target_rect.bottom, int32_t(target.Height())));
+    m_device->SetPipeline(*m_stretch);
+    m_device->SetConstants(Rhi::ConstantBlock::Vertex, constants, sizeof(constants));
+    m_device->SetConstants(Rhi::ConstantBlock::Pixel, constants, sizeof(constants));
     m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
     m_device->Draw(3);
 }

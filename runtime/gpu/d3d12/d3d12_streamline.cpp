@@ -338,15 +338,48 @@ namespace
                 return false;
             }
             auto set_options = reinterpret_cast<PFun_slDLSSSetOptions*>(fn);
+            fn = nullptr;
+            if (m_s.feature_function(sl::kFeatureDLSS, "slDLSSGetOptimalSettings", fn) != sl::Result::eOk || fn == nullptr)
+            {
+                LOG_GPU(ERROR, "DLSS: slDLSSGetOptimalSettings unavailable");
+                return false;
+            }
+            auto get_optimal = reinterpret_cast<PFun_slDLSSGetOptimalSettings*>(fn);
             sl::DLSSOptions options{};
-            // Equal sizes: DLAA (native anti-aliasing); other ratios come with render scaling.
-            options.mode = desc.render_width == desc.display_width && desc.render_height == desc.display_height
-                               ? sl::DLSSMode::eDLAA
-                               : sl::DLSSMode::eMaxQuality;
+            // DLSS's modes of the same names; Native is DLAA.
+            const char* mode_name = "DLAA";
+            switch (desc.quality)
+            {
+            case Rhi::UpscalerQuality::Quality:
+                options.mode = sl::DLSSMode::eMaxQuality, mode_name = "Quality";
+                break;
+            case Rhi::UpscalerQuality::Balanced:
+                options.mode = sl::DLSSMode::eBalanced, mode_name = "Balanced";
+                break;
+            case Rhi::UpscalerQuality::Performance:
+                options.mode = sl::DLSSMode::eMaxPerformance, mode_name = "Performance";
+                break;
+            case Rhi::UpscalerQuality::UltraPerformance:
+                options.mode = sl::DLSSMode::eUltraPerformance, mode_name = "Ultra Performance";
+                break;
+            default:
+                options.mode = sl::DLSSMode::eDLAA;
+                break;
+            }
             options.outputWidth = desc.display_width;
             options.outputHeight = desc.display_height;
             options.colorBuffersHDR = sl::Boolean::eFalse; // the title's 8-bit picture
             options.useAutoExposure = sl::Boolean::eFalse;
+            // The render size DLSS asks for in this mode.
+            sl::DLSSOptimalSettings optimal{};
+            if (const sl::Result r = get_optimal(options, optimal); r != sl::Result::eOk || optimal.optimalRenderWidth == 0 ||
+                                                                    optimal.optimalRenderHeight == 0)
+            {
+                LOG_GPU(ERROR, "DLSS: no render size for the %s mode (%s)", mode_name, ResultName(r));
+                return false;
+            }
+            render_size[0] = optimal.optimalRenderWidth;
+            render_size[1] = optimal.optimalRenderHeight;
             if (const sl::Result r = set_options(m_viewport, options); r != sl::Result::eOk)
             {
                 LOG_GPU(ERROR, "DLSS: slDLSSSetOptions failed (%s)", ResultName(r));
@@ -361,7 +394,7 @@ namespace
                 snprintf(name, sizeof(name), "NVIDIA DLSS");
             m_name = name;
             LOG_GPU(INFO, "DLSS: %s (%s), render %ux%u, output %ux%u", m_name.c_str(),
-                    options.mode == sl::DLSSMode::eDLAA ? "DLAA" : "Quality", desc.render_width, desc.render_height,
+                    mode_name, render_size[0], render_size[1],
                     desc.display_width, desc.display_height);
             return true;
         }

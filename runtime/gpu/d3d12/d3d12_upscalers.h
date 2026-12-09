@@ -29,6 +29,9 @@ namespace Rhi::D3D12
     public:
         virtual ~UpscalerBackend() = default;
         virtual const std::string& Name() const = 0;
+        // The render resolution chosen at creation (UpscalerDesc's proposal unless the SDK has
+        // its own optimum for the mode).
+        uint32_t render_size[2] = {};
         // Records into list; the list's descriptor heaps and root signatures are the SDK's
         // afterwards. False on failure (logged).
         virtual bool Dispatch(ID3D12GraphicsCommandList* list, const UpscaleResources& resources, const UpscaleParams& params) = 0;

@@ -99,7 +99,11 @@ private:
                     const CompiledShader& ps);
     void Resolve(const CompiledShader& vs);
     void ClearAfterResolve(uint32_t copy_control, const Rhi::Rect& rect);
-    void PackDepth(Rhi::Texture& target, const Rhi::Rect& rect);
+    // scale: render pixels per logical pixel of the depth read (1 unless the scene is drawn
+    // at a lower render resolution, see m_scaled).
+    void PackDepth(Rhi::Texture& target, const Rhi::Rect& rect, float scale_x = 1.0f, float scale_y = 1.0f);
+    // Bilinear copy of source_rect of source into target_rect of target (a render target).
+    void Stretch(Rhi::Texture& target, const Rhi::Rect& target_rect, Rhi::Texture& source, const Rhi::Rect& source_rect);
     bool ReadVertexBuffer(uint32_t fetch_constant, std::vector<uint8_t>& out);
     // Bindless index of the texture; kind: 0 2D, 1 3D, 2 cube (its slot group in the shared
     // constants: s{n}_Texture2D/3D/CubeDescriptorIndex).
@@ -164,6 +168,9 @@ private:
     {
         std::unique_ptr<Rhi::Texture> texture;
         bool swap_rb = false; // RB_COPY_DEST_INFO swap: red and blue exchanged in memory
+        // Resolves of a scene drawn at a lower render resolution land here first, at the
+        // render size, before they are upscaled or stretched into texture.
+        std::unique_ptr<Rhi::Texture> low;
     };
 
     struct FrameStats
@@ -211,11 +218,13 @@ private:
     std::map<std::string, std::unique_ptr<Rhi::Pipeline>> m_pipelines;    // by pipeline description
     std::unique_ptr<Rhi::Pipeline> m_depth_pack;                          // depth resolve packing pass
     bool m_depth_pack_failed = false;
+    std::unique_ptr<Rhi::Pipeline> m_stretch;                             // Stretch's pass
+    bool m_stretch_failed = false;
     std::set<std::string> m_logged_once;
     Rhi::Texture* m_front = nullptr;
     Rhi::Texture* m_present = nullptr; // debug view shown instead of m_front (this frame)
     // Camera jitter. While on, the 3D scene's draws of each frame are shifted by m_jitter
-    // pixels (a Halton(2, 3) sequence of kJitterPhases offsets in [-0.5, 0.5)), folded into the
+    // pixels (a Halton(2, 3) sequence of m_jitter_phases offsets in [-0.5, 0.5)), folded into the
     // viewport offset (g_NdcOffset). The scene is drawn in tiles (predicated tiling: 640-pixel
     // eDRAM surfaces at 1728x720, each ending in a colour resolve to the full-size scene
     // texture), then post-processing and the HUD. Jittered: draws with a full-height scissor
@@ -223,6 +232,7 @@ private:
     // passes), while the frame has a scene camera and the scene colour has not been resolved
     // across the whole width yet, i.e. before post-processing and the HUD.
     bool JitterDraw(uint32_t prim) const;
+    bool SceneDraw() const; // JitterDraw without the primitive test
     void NoteSceneColourResolve(uint32_t base, int32_t left, int32_t right);
     bool m_jitter_on = false;          // --jitter (also on while an upscaler is)
     uint32_t m_jitter_index = 0;
@@ -240,12 +250,28 @@ private:
     // Temporal upscaler (graphics.ini Upscaler, PC Settings > Upscaler). Once the scene colour
     // is resolved across the width, the scene buffers are exported and the upscaler
     // reconstructs the scene texture from it, the depth and the motion vectors; the result
-    // replaces the scene texture before post-processing and the HUD sample it. For now at the
-    // render resolution (native anti-aliasing).
+    // replaces the scene texture before post-processing and the HUD sample it. At the logical
+    // size (native anti-aliasing), or from a lower render resolution (UpscalerMode, below).
     void UpdateUpscaler(); // at each swap: follow the setting (create / drop the upscaler)
-    void UpscaleScene(Rhi::Texture& scene);
+    // input: the scene colour at the render resolution (scene itself at native resolution).
+    // True if scene now holds the upscaled picture.
+    bool UpscaleScene(Rhi::Texture& scene, Rhi::Texture& input);
+    // Upscaler modes below Native (graphics.ini UpscalerMode): the 3D scene is drawn at
+    // m_render_size, the top-left of the logical targets, and its resolves are upscaled to the
+    // logical size; post-processing and the HUD that follow are drawn at the logical size as
+    // before. Scaled: the draws JitterDraw picks (rectangle lists included), and any other draw
+    // on the same eDRAM surface (RB_SURFACE_INFO) until the scene colour is resolved; the
+    // full-size resolves of that phase read and clear the scaled rectangle.
+    bool ScaledDraw();
+    Rhi::Rect ScaleRect(const Rhi::Rect& logical) const;
+    bool m_scaled = false;             // the upscaler renders below the logical size
+    uint32_t m_render_size[2] = {};    // then its render size
+    bool m_scaled_drawn = false;       // this frame: a draw was scaled
+    uint32_t m_scaled_surface = 0;     // its RB_SURFACE_INFO
+    uint32_t m_partial_scene_draws = 0; // scaled draws without a full-height scissor (the first are logged)
+    uint32_t m_jitter_phases = 8;      // Halton phases: 8 x (display / render size)^2
     std::unique_ptr<Rhi::Upscaler> m_upscaler;
-    int m_upscaler_setting = -1;       // Port::Config::Upscaler the upscaler was made for
+    int m_upscaler_setting = -1;       // Port::Config::Upscaler and UpscalerMode the upscaler was made for
     uint32_t m_upscaler_size[2] = {};  // and its size
     std::unique_ptr<Rhi::Texture> m_upscaled;
     bool m_upscaler_reset = true;      // no history for the next upscale

@@ -549,6 +549,11 @@ float4 main(V i) : SV_Target
             // The SDK frees resources the GPU may still use.
             ~Upscaler() override { m_owner.WaitIdle(); }
             const std::string& Name() const override { return m_backend->Name(); }
+            void RenderSize(uint32_t& width, uint32_t& height) const override
+            {
+                width = m_backend->render_size[0];
+                height = m_backend->render_size[1];
+            }
             bool Dispatch(const Rhi::UpscaleParams& p) override { return m_owner.DispatchUpscaler(*m_backend, p); }
 
         private:

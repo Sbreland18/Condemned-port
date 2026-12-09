@@ -59,10 +59,11 @@ namespace
             auto build = Load<decltype(&xessD3D12BuildPipelines)>("xessD3D12BuildPipelines");
             auto init = Load<decltype(&xessD3D12Init)>("xessD3D12Init");
             auto set_log = Load<decltype(&xessSetLoggingCallback)>("xessSetLoggingCallback");
+            auto optimal = Load<decltype(&xessGetOptimalInputResolution)>("xessGetOptimalInputResolution");
             m_execute = Load<decltype(&xessD3D12Execute)>("xessD3D12Execute");
             m_destroy = Load<decltype(&xessDestroyContext)>("xessDestroyContext");
             if (get_version == nullptr || create == nullptr || build == nullptr || init == nullptr || set_log == nullptr ||
-                m_execute == nullptr || m_destroy == nullptr)
+                optimal == nullptr || m_execute == nullptr || m_destroy == nullptr)
             {
                 LOG_GPU(ERROR, "XeSS: libxess.dll lacks its exports");
                 return false;
@@ -85,8 +86,36 @@ namespace
             build(m_context, nullptr, false, flags); // starts compiling; Init waits for it
             xess_d3d12_init_params_t params{};
             params.outputResolution = {desc.display_width, desc.display_height};
-            // Equal sizes: native anti-aliasing (1.0x); other ratios come with render scaling.
-            params.qualitySetting = XESS_QUALITY_SETTING_AA;
+            // XeSS's modes of the same names; since XeSS 1.3 their ratios are its own (Quality
+            // 1.7, Balanced 2, Performance 2.3, Ultra Performance 3; xess.h), so the render size
+            // is the one XeSS asks for.
+            switch (desc.quality)
+            {
+            case Rhi::UpscalerQuality::Quality:
+                params.qualitySetting = XESS_QUALITY_SETTING_QUALITY;
+                break;
+            case Rhi::UpscalerQuality::Balanced:
+                params.qualitySetting = XESS_QUALITY_SETTING_BALANCED;
+                break;
+            case Rhi::UpscalerQuality::Performance:
+                params.qualitySetting = XESS_QUALITY_SETTING_PERFORMANCE;
+                break;
+            case Rhi::UpscalerQuality::UltraPerformance:
+                params.qualitySetting = XESS_QUALITY_SETTING_ULTRA_PERFORMANCE;
+                break;
+            default:
+                params.qualitySetting = XESS_QUALITY_SETTING_AA;
+                break;
+            }
+            xess_2d_t best{}, smallest{}, largest{};
+            if (const xess_result_t rc = optimal(m_context, &params.outputResolution, params.qualitySetting, &best, &smallest, &largest);
+                rc != XESS_RESULT_SUCCESS || best.x == 0 || best.y == 0)
+            {
+                LOG_GPU(ERROR, "XeSS: no input resolution for quality setting %d (%d)", int(params.qualitySetting), int(rc));
+                return false;
+            }
+            render_size[0] = best.x;
+            render_size[1] = best.y;
             params.initFlags = flags;
             if (const xess_result_t rc = init(m_context, &params); rc < XESS_RESULT_SUCCESS)
             {
@@ -95,7 +124,7 @@ namespace
             }
             else if (rc != XESS_RESULT_SUCCESS)
                 LOG_GPU(WARN, "XeSS: initialisation warning %d (1: missing folder, 2: old driver)", int(rc));
-            LOG_GPU(INFO, "XeSS: %s, render %ux%u, output %ux%u", m_name.c_str(), desc.render_width, desc.render_height,
+            LOG_GPU(INFO, "XeSS: %s, render %ux%u, output %ux%u", m_name.c_str(), render_size[0], render_size[1],
                     desc.display_width, desc.display_height);
             return true;
         }

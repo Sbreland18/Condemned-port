@@ -70,10 +70,14 @@ Letterbox = on
 # memory. F3 shows or hides it while playing.
 PerformanceOverlay = off
 
-# Anti-aliasing by a temporal upscaler, at the game's resolution: off, fsr (AMD FSR), xess
-# (Intel XeSS), both on any DirectX 12 GPU, or dlss (NVIDIA DLSS, GeForce RTX only). It replaces
-# the jagged edges of the original picture.
+# Temporal upscaler: off, fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12 GPU, or dlss
+# (NVIDIA DLSS, GeForce RTX only). It replaces the jagged edges of the original picture.
 Upscaler = off
+
+# The upscaler's mode: native (the game's resolution, anti-aliasing only), or quality, balanced,
+# performance, ultraperformance: the 3D scene is drawn at a lower resolution, each a little
+# faster and softer than the one before, and upscaled. The menus and HUD stay sharp.
+UpscalerMode = native
 
 # NVIDIA Reflex: lower input latency on NVIDIA GPUs (no effect on others). off, on, or boost
 # (also keeps the GPU clocks up: a little lower latency, more power).
@@ -221,6 +225,22 @@ Reflex = on
                         c.upscaler = Config::Upscaler::Xess;
                     else if (Is(value, "dlss"))
                         c.upscaler = Config::Upscaler::Dlss;
+                    else
+                        ok = false;
+                }
+                else if (Is(name, "UpscalerMode"))
+                {
+                    ok = true;
+                    if (Is(value, "native"))
+                        c.upscaler_mode = Config::UpscalerMode::Native;
+                    else if (Is(value, "quality"))
+                        c.upscaler_mode = Config::UpscalerMode::Quality;
+                    else if (Is(value, "balanced"))
+                        c.upscaler_mode = Config::UpscalerMode::Balanced;
+                    else if (Is(value, "performance"))
+                        c.upscaler_mode = Config::UpscalerMode::Performance;
+                    else if (Is(value, "ultraperformance"))
+                        c.upscaler_mode = Config::UpscalerMode::UltraPerformance;
                     else
                         ok = false;
                 }

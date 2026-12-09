@@ -364,16 +364,15 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         LOG_GPU(INFO, "Camera jitter: first jittered frame (VdSwap #%llu), offset (%.3f, %.3f) pixels",
                 static_cast<unsigned long long>(swap_index), m_jitter[0], m_jitter[1]);
     }
-    // Next frame's jitter: Halton(2, 3), indices 1..kJitterPhases, centred on 0.
+    // Next frame's jitter: Halton(2, 3), indices 1..m_jitter_phases, centred on 0.
     {
-        constexpr uint32_t kJitterPhases = 8;
         auto halton = [](uint32_t i, uint32_t b) {
             float f = 1.0f, r = 0.0f;
             for (; i > 0; i /= b)
                 f /= float(b), r += f * float(i % b);
             return r;
         };
-        m_jitter_index = m_jitter_index % kJitterPhases + 1;
+        m_jitter_index = m_jitter_index % m_jitter_phases + 1;
         m_jitter[0] = halton(m_jitter_index, 2) - 0.5f;
         m_jitter[1] = halton(m_jitter_index, 3) - 0.5f;
         m_jittered = false;
@@ -381,6 +380,8 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         m_scene_colour_right = 0;
         m_scene_resolved = false;
         m_scene_camera = -1;
+        m_scaled_drawn = false;
+        m_scaled_surface = 0;
         m_last_swap = swap_index;
         m_frame_started = false;
     }

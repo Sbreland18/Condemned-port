@@ -47,10 +47,14 @@ namespace Port
         bool performance_overlay = false;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
-        // post-processing and the HUD, at the render resolution (native AA). Only the
-        // upscalers this build has (tools/fetch_sdks.py) are offered.
+        // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)
+        // are offered.
         enum class Upscaler : unsigned char { Off, Fsr, Xess, Dlss };
         Upscaler upscaler = Upscaler::Off;
+        // The upscaler's mode: Native draws the scene at the game's resolution (anti-aliasing
+        // only); the others draw it smaller and upscale it (Rhi::UpscalerQuality, same order).
+        enum class UpscalerMode : unsigned char { Native, Quality, Balanced, Performance, UltraPerformance };
+        UpscalerMode upscaler_mode = UpscalerMode::Native;
         // NVIDIA Reflex Low Latency (runtime/gpu/d3d12/d3d12_streamline.cpp): the game thread
         // waits at the start of each frame so that it does not run ahead of the GPU. On by
         // default, as NVIDIA's Reflex checklist asks; no effect on other GPUs.

@@ -169,10 +169,32 @@ namespace Rhi
         Xess, // Intel XeSS Super Resolution: XMX on Intel Arc, DP4a elsewhere
         Dlss, // NVIDIA DLSS Super Resolution through Streamline: GeForce RTX
     };
+    // How far below the display the scene is drawn: Native is the display resolution (native
+    // anti-aliasing: DLAA, XeSS AA, FSR at 1x); the others are each vendor's mode of that name.
+    enum class UpscalerQuality : uint8_t { Native, Quality, Balanced, Performance, UltraPerformance };
+    // Display size / render size of a mode by the ratios FSR and DLSS share (1.5, 1.7, 2, 3).
+    // An SDK with ratios of its own (XeSS 1.3 and later) picks its own render size.
+    inline float UpscaleRatio(UpscalerQuality quality)
+    {
+        switch (quality)
+        {
+        case UpscalerQuality::Quality:
+            return 1.5f;
+        case UpscalerQuality::Balanced:
+            return 1.7f;
+        case UpscalerQuality::Performance:
+            return 2.0f;
+        case UpscalerQuality::UltraPerformance:
+            return 3.0f;
+        default:
+            return 1.0f;
+        }
+    }
     struct UpscalerDesc
     {
         UpscalerKind kind = UpscalerKind::Fsr;
-        uint32_t render_width = 0, render_height = 0;   // the most the inputs will be
+        UpscalerQuality quality = UpscalerQuality::Native;
+        uint32_t render_width = 0, render_height = 0;   // proposed: display size / UpscaleRatio
         uint32_t display_width = 0, display_height = 0; // the output
     };
     // One frame's inputs, at render resolution unless noted. Textures are sampled, except
@@ -216,6 +238,9 @@ namespace Rhi
     public:
         virtual ~Upscaler() = default;
         virtual const std::string& Name() const = 0; // e.g. "AMD FSR 3.1.6" (the version that runs)
+        // The render resolution the upscaler was made for: the proposed one, or the SDK's own
+        // optimum for the mode. The inputs of every Dispatch are this size.
+        virtual void RenderSize(uint32_t& width, uint32_t& height) const = 0;
         // Records the upscale into the current frame. False on failure (logged).
         virtual bool Dispatch(const UpscaleParams& params) = 0;
     };

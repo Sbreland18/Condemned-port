@@ -76,6 +76,8 @@ namespace
             create.header.pNext = &backend.header;
             // The title's projection: depth = 1 - near / z, 0 at the near plane, 1 at infinity.
             create.flags = FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
+            render_size[0] = desc.render_width;
+            render_size[1] = desc.render_height;
             create.maxRenderSize = {desc.render_width, desc.render_height};
             create.maxUpscaleSize = {desc.display_width, desc.display_height};
             create.fpMessage = Message;

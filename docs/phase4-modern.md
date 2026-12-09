@@ -716,7 +716,8 @@ Verified (HDR10 display, 240 nits paper white):
 The first upscaler SDK. It runs at the game's own resolution for now ("native AA"): FSR
 rebuilds each frame from the jittered scene, the depth, the motion vectors and its history.
 That replaces the original picture's jagged, shimmering edges with stable anti-aliased
-ones. Rendering the scene at a lower resolution and upscaling it is the next step (below).
+ones. Rendering the scene at a lower resolution and upscaling it came later (Upscaler modes,
+below).
 
 - **SDK.** AMD FSR SDK (FidelityFX SDK) v2.4.0, commit 7539ae8b, from its GitHub repository.
   `tools/fetch_sdks.py` downloads the headers and AMD's signed DLLs into the git-ignored
@@ -765,10 +766,7 @@ ones. Rendering the scene at a lower resolution and upscaling it is the next ste
 
 Limits, to come:
 
-- Native resolution only. The game draws the scene and the HUD into one target at the
-  back-buffer size. Rendering at a lower resolution needs the scene tiles drawn smaller and
-  the scene textures and depth copies that post-processing samples handled at both sizes.
-  That is the next step.
+- ~~Native resolution only.~~ Done: see Upscaler modes.
 - Motion vectors are the camera's (see Scene buffers). Characters and props moving on their
   own can smear under FSR until per-object motion vectors exist. Upscaler quality is not
   called done before that.
@@ -801,7 +799,8 @@ Limits, to come:
 ## Intel XeSS (XeSS SDK v3.0.2)
 
 The second upscaler, behind the same `Rhi::Upscaler` interface and at the same point in the
-frame as FSR. It runs at native resolution (`XESS_QUALITY_SETTING_AA`).
+frame as FSR. At native resolution it runs `XESS_QUALITY_SETTING_AA`; for the other modes see
+Upscaler modes.
 
 - **SDK.** Intel XeSS SDK v3.0.2, commit 8fe81bdb, from its GitHub repository.
   `tools/fetch_sdks.py` fetches the following into the git-ignored `runtime/thirdparty/xess/`,
@@ -844,7 +843,7 @@ frame as FSR. It runs at native resolution (`XESS_QUALITY_SETTING_AA`).
 ## NVIDIA DLSS (Streamline SDK v2.14.16)
 
 The third upscaler, behind the same `Rhi::Upscaler` interface and at the same point in the
-frame. At native resolution it runs DLAA.
+frame. At native resolution it runs DLAA; for the other modes see Upscaler modes.
 
 - **SDK.** NVIDIA Streamline v2.14.16, fetched by `tools/fetch_sdks.py` from the GitHub
   release archive. The archive and every file kept from it are checked against pinned
@@ -963,3 +962,83 @@ to the executable.
 - **Menu.** Right on the "NVIDIA Reflex" row went On to On + Boost; Left went back to On,
   then to Off. Each change was saved and applied at once.
 - **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.
+
+## Upscaler modes (rendering below the display resolution)
+
+With an upscaler on, `graphics.ini` `UpscalerMode` (or "Upscaler mode" on PC Settings >
+Graphics) picks the render resolution of the 3D scene:
+
+| Mode | FSR | DLSS | XeSS |
+| --- | --- | --- | --- |
+| Native (default) | 1x, anti-aliasing only | DLAA | AA (1x) |
+| Quality | 1.5x | 1.5x | 1.7x |
+| Balanced | 1.7x | 1.72x | 2x |
+| Performance | 2x | 2x | 2.3x |
+| Ultra Perf. | 3x | 3x | 3x |
+
+The ratios are each SDK's own, divided per axis. `Rhi::UpscalerDesc::quality` carries the
+mode.
+- FSR takes the proposed size: display / `Rhi::UpscaleRatio`.
+- DLSS and XeSS are asked for their own (`slDLSSGetOptimalSettings`,
+  `xessGetOptimalInputResolution`).
+- `Rhi::Upscaler::RenderSize` reports the chosen size.
+- At 1728x720: FSR and DLSS Performance render 864x360, DLSS Quality 1152x480, DLSS Balanced
+  1002x418, XeSS Quality 1017x424.
+
+Only the 3D scene is drawn smaller. Post-processing, the HUD and the menus stay at full
+resolution. Menus have no scene camera, so they are never scaled.
+
+How (`CommandProcessor::ScaledDraw`, `Resolve`, `UpscaleScene`):
+
+- **Draws.** The scene's draws are the ones camera jitter picks (`SceneDraw`, see Camera
+  jitter), rectangle lists included. They keep their clip space, but the viewport and scissor
+  shrink to the render size, so each tile lands in the top-left render-size part of the
+  logical targets. Any other draw on the same eDRAM surface (`RB_SURFACE_INFO`) before the
+  scene colour is resolved is scaled too. These are the scissored light passes the game draws
+  in some scenes, e.g. scissor (0,210)-(331,720) in the first cut-scene; the first three are
+  logged.
+- **Jitter.** It is in render pixels. The Halton sequence has 8 x ratio² phases (FSR's and
+  DLSS's advice): 18 at Quality, 32 at Performance.
+- **Resolves.** Full-size resolves of that phase read and clear the scaled rectangle.
+  - Colour is copied into a render-size texture (`ResolvedTexture::low`).
+  - When the scene colour is complete (all three tiles), the upscaler writes the full-size
+    scene texture from it. If it cannot run (no scene buffers that frame), a bilinear
+    stretch (`Stretch`) fills the texture instead.
+  - Other full-size colour resolves of the phase are stretched at once. None were seen in
+    level 1.
+  - Depth resolves for the game's post-processing are packed at full size, each pixel reading
+    the scaled depth (`PackDepth` scale).
+  - The scene-buffer depth copy, and so linear depth, normals and motion vectors, are at the
+    render size: what the upscalers take.
+
+### Verification
+
+- **Startup.** DLSS Performance logs `DLSS: NVIDIA DLSS 310.9.16 (Performance), render
+  864x360, output 1728x720`, then `Upscaler: ... Performance mode: the scene at 864x360,
+  upscaled to 1728x720 (32 jitter phases)`, then the first upscaled frame. Scene buffers
+  report 864x360. XeSS Quality and FSR Performance log the same way. No SDK warnings.
+- **Pictures.** First level, standing (175 s) and walking forward (178 s): DLSS Performance,
+  XeSS Quality and FSR Performance, against the upscaler off.
+  - The picture is complete and in place: no offset, no seams between the three tiles, no
+    missing post-processing (bloom, the depth-based haze).
+  - The HUD and subtitles are sharp.
+  - At 4x zoom the fire escapes and brick walls are a little softer than native in
+    Performance mode, as expected, and stable while walking.
+  - The first cut-scene (the scissored light passes) is correct as well.
+- **Menu.** Right on "Upscaler mode" went Native to Quality to Balanced. Each change was
+  saved and the upscaler was remade at once (`DLSS ... (Quality), render 1152x480`, then
+  `(Balanced), render 1002x418`).
+- **Speed.** On the RTX 3080 Ti there is no measurable gain. I compared the driver's Reflex
+  report with DLSS DLAA and with DLSS Performance (VSync off, 175 s in level 1). Both give 6.4
+  to 6.5 ms of GPU frame in the opening scenes and about 18 ms in level 1, where the frame
+  rate limit's pacing is counted in. The game's GPU work is light and the game thread is the
+  limit, so drawing fewer pixels does not show. The modes are for slower GPUs and for the
+  heavier rendering to come (Phase 5).
+- **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.
+
+Limits:
+
+- The reprojection debug view (`--scene-view reprojection`) compares display-size frames
+  using render-size motion vectors. In the modes below Native it is only right for Native.
+- A full-size colour resolve of the scene phase other than the scene texture would be
+  stretched, not upscaled. None was seen.
