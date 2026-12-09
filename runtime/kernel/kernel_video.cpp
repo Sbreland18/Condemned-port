@@ -118,6 +118,14 @@ namespace
     std::mutex g_scene_camera_mutex;
     std::array<SceneCameraSlot, 8> g_scene_cameras;
 
+    struct SceneLightSlot
+    {
+        uint64_t frame = 0;
+        std::vector<Video::SceneLight> lights;
+    };
+    std::mutex g_scene_light_mutex;
+    std::array<SceneLightSlot, 8> g_scene_lights;
+
     struct NullGpu
     {
         PPCContext* ctx = nullptr;
@@ -639,6 +647,29 @@ bool Video::GetSceneCamera(uint64_t frame, SceneCamera& out)
         return false;
     out = slot.camera;
     return true;
+}
+
+void Video::AddSceneLight(uint64_t frame, const SceneLight& light)
+{
+    std::lock_guard lock(g_scene_light_mutex);
+    auto& slot = g_scene_lights[frame % g_scene_lights.size()];
+    if (slot.frame != frame)
+    {
+        slot.frame = frame;
+        slot.lights.clear();
+    }
+    if (slot.lights.size() < kMaxSceneLights)
+        slot.lights.push_back(light);
+}
+
+void Video::GetSceneLights(uint64_t frame, std::vector<SceneLight>& out)
+{
+    std::lock_guard lock(g_scene_light_mutex);
+    const auto& slot = g_scene_lights[frame % g_scene_lights.size()];
+    if (frame != 0 && slot.frame == frame)
+        out = slot.lights;
+    else
+        out.clear();
 }
 
 uint32_t Video::ReadRegister(uint32_t index)

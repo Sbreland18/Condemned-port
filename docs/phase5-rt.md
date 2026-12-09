@@ -79,6 +79,85 @@ settings.
 - **Debug layer.** See "D3D12 debug layer pass" below.
 - **Build.** No warnings; `ctest` passes 8 of 8.
 
+## Milestone 2: the engine's lights
+
+### How the engine lights a frame (from the disassembly)
+
+Condemned is a forward renderer: each lit object is drawn again once per light that reaches
+it.
+- **The pass:** for each light type, a pass function hands the object drawer two things: a
+  callback, and that light's parameter block (`sub_822ABD50`, `sub_822BBE00`).
+- **The callback:** the drawer calls it once per object, as `(r3 mode, r4 object,
+  r5, r6 object transform, r7 block)`. It sets the light's shader parameters, which are global
+  records named by their constructors (`patches/scene_lights.cpp` lists their addresses).
+- **Finding them:** the parameter names are strings in the executable
+  (`vObjectSpaceLightPos`, `fInvLightRadius`, `vObjectLightColor`,
+  `mSpotProjector_LightTransform`, ...). Each record's constructor loads its string; the code
+  that writes each record is the callbacks; the address of each callback is loaded only by
+  its pass function.
+
+| Callback | Pass | Sets | Type recorded |
+|---|---|---|---|
+| `sub_822C18D0` | `sub_822C1B60` | light pos, inv radius, spot projector | spot projector |
+| `sub_822C3BB0` | `sub_822C3E78` | light pos, inv radius, cube projector | cube projector |
+| `sub_822C4308` | `sub_822C4598` | light pos, inv radius, spot projector | spot projector 2 |
+| `sub_822C4C10` | `sub_822C4DC8` | light pos, inv radius | point |
+| `sub_822C2ED0` | `sub_822C3248` | directional direction, far plane | directional |
+
+Block layout, read from the callbacks:
+- **+16 position:** world space. Mode 1 (world geometry, as in `scene_camera.cpp`) copies it
+  unchanged; the other modes move it into the object's space.
+- **+28 inverse radius.**
+- **+4 colour (r, g, b).** It goes to `vObjectLightColor` through `sub_822BDC90`.
+- **+32 projector transform:** the 4 x 4 world-to-projector matrix, copied before it is
+  combined with the object's.
+- **Directional blocks** differ: +4 direction, +16 far plane, +68 colour.
+
+### Capture
+
+`patches/scene_lights.cpp` overrides the five callbacks. Before calling the original, each one
+records its block once per frame (`Video::AddSceneLight`, deduplicated by contents). The
+renderer passes the frame's lights to the ray-tracing observer with the captured geometry
+(`CapturedScene::lights`).
+
+The log lists them every 600 frames. In the first level's alley:
+
+| Light | Position, radius | Colour | What it is |
+|---|---|---|---|
+| spot projector 2 | (-2405, -2415, 570), 502 | (3.98, 3.92, 3.09) | the lamp over the taped door; its axis (transform row 3) is (0, -1, 0): it points down |
+| spot projector 2 | (-3010, -2275, -465), 880 | (1.7, 1.7, 1.7) | a lamp further down the alley, pointing down |
+| spot projector 2 | near the eye, 1000 | (1, 1, 1) | moves and turns with the camera every frame; probably the flashlight (not yet checked with it switched off) |
+| point | (-2796, -2406, 1602), 1000 | alternates red and blue | probably the light bar of the police car beyond the fence |
+| directional | direction (-0.59, -0.24, 0.77) | (0.78, 0.58, 0.40) | not yet identified |
+
+The projector transform maps a point to (u·w, v·w, w), where (u, v) is in [0, 1] inside the
+projected texture and w is the distance along the light's axis. For the camera-following light,
+row 0 and row 1 dotted with the axis give 0.5, so the axis meets the texture's centre.
+
+### Check: `--rt-view lights`
+
+The traced view lights the captured geometry with these lights:
+- traced shadow rays;
+- NdotL and a (1 - d / radius)^2 falloff;
+- spot projectors limited to a round cone through their transform (the textures are not
+  sampled);
+- a dot drawn at each light's position.
+
+Compared with the raster frame at the same moment (175 s after the load screen):
+- The dot for the lamp sits on the lamp fixture above the taped door, to the pixel.
+- Its pool of light falls on the floor in front of the door and on the door's recess, where
+  the raster frame has it.
+
+The view is not meant to match the game's shading. The game's walls also get ambient light,
+which is not in this light list, and its falloff curve and projector textures are not used
+yet.
+
+**Not yet:**
+- **Fill lights:** `sub_822C25B8`, several per object, set through `sub_822C24B8`.
+- **The directional light's meaning.**
+- **The game's attenuation curve,** to be read from the translated lighting shaders before RT
+  shadows use these lights.
+
 ### D3D12 debug layer pass
 
 Run after Graphics Tools was installed. `--gpu-validation` turns on the debug layer, and

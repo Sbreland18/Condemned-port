@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 namespace Video
 {
@@ -77,4 +78,23 @@ namespace Video
     // GPU thread, at the frame's swap: false if no camera was set for `frame` (menus, loading
     // screens) or it is too old to be kept.
     bool GetSceneCamera(uint64_t frame, SceneCamera& out);
+
+    // The lights the title shaded the frame's objects with (patches/scene_lights.cpp), for ray
+    // tracing (runtime/rt/). The engine lights each object once per light, setting that light's
+    // shader parameters from a parameter block: these are the blocks, world space.
+    struct SceneLight
+    {
+        enum class Type : uint8_t { Point, SpotProjector, CubeProjector, SpotProjector2, Directional };
+        Type type = Type::Point;
+        float position[3] = {};  // world (not for Directional)
+        float inv_radius = 0.0f; // fInvLightRadius (not for Directional)
+        float colour[3] = {};    // vObjectLightColor
+        float direction[3] = {}; // Directional only: vDirectional_Dir
+        float transform[16] = {}; // the projector's light transform (projector types), row-major
+    };
+    // Game thread: a light of frame `frame` (SwapsIssued() + 1), at most kMaxSceneLights each.
+    constexpr size_t kMaxSceneLights = 256;
+    void AddSceneLight(uint64_t frame, const SceneLight& light);
+    // GPU thread, at the frame's swap: the frame's lights (empty if none or too old).
+    void GetSceneLights(uint64_t frame, std::vector<SceneLight>& out);
 }

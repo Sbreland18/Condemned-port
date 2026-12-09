@@ -38,6 +38,7 @@ struct CapturedScene
     float clip_to_world[16] = {};    // clip to eye-relative world, row-major, column vectors
     uint32_t width = 0, height = 0;  // the logical render target (the frame's size)
     Rhi::Texture* frame_texture = nullptr; // the frame as resolved (may be null)
+    std::vector<Video::SceneLight> lights; // the frame's lights (Video::GetSceneLights)
 };
 
 class SceneObserver

@@ -12,6 +12,11 @@
 //   depth    view distance on the scene buffers' log scale (white at the near plane, black at
 //            4096 units and for misses)
 //   draws    a colour per captured draw (which triangles came from which draw)
+//   lights   the frame's lights (Video::SceneLight) on the traced geometry, with traced
+//            shadows: each light but the directional one lights what it reaches within its
+//            radius, NdotL and a (1 - d / radius)^2 falloff, spot projectors in a round cone
+//            (their textures are not sampled), plus a dot at each light's position; to check
+//            the light list against the frame
 
 #include "rhi.h"
 #include "scene_capture.h"
@@ -21,7 +26,7 @@
 class RtScene final : public SceneObserver
 {
 public:
-    enum class DebugView : uint8_t { Off, Normals, Depth, Draws };
+    enum class DebugView : uint8_t { Off, Normals, Depth, Draws, Lights };
     static bool ParseDebugView(const char* text, DebugView& out);
 
     // device must outlive this; false (logged) if it has no ray tracing.
@@ -37,7 +42,7 @@ private:
     Rhi::Device& m_device;
     DebugView m_view = DebugView::Off;
     std::unique_ptr<Rhi::AccelerationStructure> m_blas, m_tlas;
-    std::unique_ptr<Rhi::Buffer> m_draw_ids; // per triangle: its draw's index (Draws view)
+    std::unique_ptr<Rhi::Buffer> m_view_data; // Draws view: each draw's first triangle; Lights view: the lights
     std::unique_ptr<Rhi::ComputePipeline> m_view_pipeline;
     bool m_view_failed = false;
     std::unique_ptr<Rhi::Texture> m_output;

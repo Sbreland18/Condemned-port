@@ -212,6 +212,7 @@ if(CONDEMNED_RHI_D3D12)
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/focus_pause.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/post_fx.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/scene_camera.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/scene_lights.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_center.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_menu_input.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/xui_pc_settings.cpp"

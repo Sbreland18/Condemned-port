@@ -12,7 +12,7 @@
 //                      depth, normals, motion, reprojection or objects (per-object motion)
 //   --rt-view V        ray tracing (Phase 5): capture the scene geometry, build its acceleration
 //                      structures and present a traced view of them instead of the frame
-//                      (runtime/rt/rt_scene.h): normals, depth or draws
+//                      (runtime/rt/rt_scene.h): normals, depth, draws or lights
 //   --no-streamline    do not load NVIDIA Streamline (DLSS) on an NVIDIA GPU
 //   --jitter           jitter the 3D scene as for a temporal upscaler, without one (to check the
 //                      jitter's cancellation with --scene-view reprojection)
@@ -151,7 +151,7 @@ int main(int argc, char** argv)
         else if (strcmp(argv[i], "--rt-view") == 0 && i + 1 < argc)
         {
             if (!RtScene::ParseDebugView(argv[i + 1], rt_view))
-                LOG_RT(WARN, "--rt-view %s: not off, normals, depth or draws; ignored", argv[i + 1]);
+                LOG_RT(WARN, "--rt-view %s: not off, normals, depth, draws or lights; ignored", argv[i + 1]);
             consumed = 2;
         }
         else if (strcmp(argv[i], "--mute") == 0)

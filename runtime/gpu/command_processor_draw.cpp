@@ -1779,9 +1779,11 @@ void CommandProcessor::EndCaptureFrame(uint64_t swap_index)
     m_captured.width = RenderWidth();
     m_captured.height = RenderHeight();
     m_captured.frame_texture = m_front;
+    Video::GetSceneLights(swap_index, m_captured.lights);
     if ((m_capture_frames++ % 600) == 0)
-        LOG_GPU(INFO, "Scene capture: frame %llu, %zu draws, %u triangles%s", static_cast<unsigned long long>(swap_index),
-                m_captured.draws.size(), m_captured.vertex_count / 3,
+        LOG_GPU(INFO, "Scene capture: frame %llu, %zu draws, %u triangles, %zu lights%s",
+                static_cast<unsigned long long>(swap_index), m_captured.draws.size(), m_captured.vertex_count / 3,
+                m_captured.lights.size(),
                 m_capture_skipped != 0 ? (", " + std::to_string(m_capture_skipped) + " left out (buffer full)").c_str() : "");
     if (Rhi::Texture* view = m_observer->OnSceneCaptured(m_captured))
         m_present = view;
