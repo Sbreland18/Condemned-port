@@ -82,6 +82,27 @@ namespace Port
     // from its own thread (a single bool, read once per present). False if `value` is invalid.
     bool SetConfigValue(const char* name, const std::string& value);
 
+    // Settings kept in the runner's other files (bindings.ini: HostInput, audio.ini: HostAudio),
+    // set from the PC Settings pages too. Each file's owner registers itself before the guest
+    // starts; it applies a value at once and saves it to its file.
+    class SettingsOwner
+    {
+    public:
+        virtual ~SettingsOwner() = default;
+        // The setting's current value as its file writes it ("" if this owner does not keep it).
+        virtual std::string GetSetting(const char* name) const = 0;
+        // False if this owner does not keep the setting or `value` is invalid.
+        virtual bool SetSetting(const char* name, const std::string& value) = 0;
+    };
+    void AddSettingsOwner(SettingsOwner* owner); // host main thread, before the guest starts
+    // Through the owners: "" / false when none keeps `name`. Game thread.
+    std::string GetOwnedSetting(const char* name);
+    bool SetOwnedSetting(const char* name, const std::string& value);
+    // `path` with its `name = value` line replaced (a line added if there is none), every other
+    // line kept. False (logged) if the file could not be written.
+    bool WriteIniValue(const std::string& path, const char* name, const std::string& value,
+                       const char* old_name = nullptr);
+
     // Borderless fullscreen switched from the PC Settings page: the presenter's event loop
     // (main thread) takes the request and switches, as Alt+Enter / F11 do.
     void RequestBorderless(bool on);

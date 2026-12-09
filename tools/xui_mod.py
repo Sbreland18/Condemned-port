@@ -586,6 +586,7 @@ def float_of(bits):
 
 PC_SCENE = 'frontEnd_PC.xur'
 FX_SCENE = 'frontEnd_PCFx.xur'
+IN_SCENE = 'frontEnd_PCIn.xur'
 # The rows of the PC Settings page, top to bottom. The Ids are what patches/xui_pc_settings.cpp
 # looks up; it fills the choice lists and reads every row back. A 'button' row opens the scene
 # named in its fourth field.
@@ -595,12 +596,14 @@ PC_ROWS = [
     ('PC_Borderless', 'check', 'Borderless fullscreen'),
     ('PC_PauseUnfocused', 'check', 'Pause in background'),
     ('PC_BackgroundFps', 'list', 'Background frame rate'),
-    ('PC_HDR', 'check', 'HDR output *'),
-    ('PC_Aspect', 'list', 'Aspect ratio *'),
+    ('PC_HDR', 'check', 'HDR output (restart)'),
+    ('PC_Aspect', 'list', 'Aspect ratio (restart)'),
     ('PC_PerfOverlay', 'check', 'Performance overlay'),
     ('PC_Effects', 'button', 'Graphics', FX_SCENE),
+    ('PC_Controls', 'button', 'Controls & Audio', IN_SCENE),
 ]
-PC_NOTE = '* Applies after restarting the game'
+# No room for a footnote below the rows: the two settings that apply at the next start say so.
+PC_NOTE = None
 # The Graphics page (PC Settings > Graphics, frontEnd_PCFx.xur): the upscaler, then the game's
 # own effects, each on or off (patches/post_fx.cpp).
 FX_ROWS = [
@@ -613,6 +616,20 @@ FX_ROWS = [
     ('FX_DamageBlur', 'check', 'Blur when hit'),
     ('FX_Bloom', 'check', 'Bloom'),
     ('FX_Letterbox', 'check', 'Letterbox in scenes'),
+]
+
+
+# The Controls & Audio page (PC Settings > Controls & Audio, frontEnd_PCIn.xur): the mouse and
+# gamepad options of bindings.ini and the audio.ini settings.
+IN_ROWS = [
+    ('IN_MouseSens', 'list', 'Mouse sensitivity'),
+    ('IN_InvertY', 'check', 'Invert look'),
+    ('IN_GyroAim', 'check', 'Gyro aim'),
+    ('IN_GyroSens', 'list', 'Gyro sensitivity'),
+    ('IN_AdaptiveTriggers', 'check', 'Adaptive triggers'),
+    ('IN_Volume', 'list', 'Volume'),
+    ('IN_DynamicRange', 'list', 'Dynamic range'),
+    ('IN_MuteUnfocused', 'check', 'Mute in background'),
 ]
 
 
@@ -722,8 +739,8 @@ def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note
 
 
 def build_package(archive):
-    """The edited assets.xzp: Options gains the PC Settings button, and frontEnd_PC.xur and
-    frontEnd_PCFx.xur (its Effects page) are added."""
+    """The edited assets.xzp: Options gains the PC Settings button, and frontEnd_PC.xur,
+    frontEnd_PCFx.xur (its Graphics page) and frontEnd_PCIn.xur (Controls & Audio) are added."""
     schema = load_schema()
     header, files = xzp_read(read_archive_file(archive, PACKAGE))
     names = [n.lower() for n, _, _ in files]
@@ -733,13 +750,16 @@ def build_package(archive):
     name, blob, trailer = files[i]
     pc = make_pc_scene(blob, schema).serialize()
     fx = make_pc_scene(blob, schema, 'Graphics', FX_ROWS, None).serialize()
+    inp = make_pc_scene(blob, schema, 'Controls & Audio', IN_ROWS, None).serialize()
     files[i] = (name, edit_options(Scene(blob, schema)).serialize(), trailer)
     files.insert(i + 1, (PC_SCENE, pc, trailer))
     files.insert(i + 2, (FX_SCENE, fx, trailer))
+    files.insert(i + 3, (IN_SCENE, inp, trailer))
     # The edited scenes must read back.
     Scene(files[i][1], schema)
     Scene(pc, schema)
     Scene(fx, schema)
+    Scene(inp, schema)
     return xzp_write(header, files)
 
 

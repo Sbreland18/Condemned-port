@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace
@@ -141,7 +142,9 @@ void HostInput::OnGyro(uint32_t user, const float rate[3], uint64_t sensor_ns)
 bool HostInput::Init(SDL_Window* window, const std::string& bindings_path)
 {
     m_window = window;
+    m_bindings_path = bindings_path;
     m_bindings = LoadBindings(bindings_path);
+    m_owned = m_bindings;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD))
     {
         LOG_INPUT(ERROR, "SDL_InitSubSystem(GAMEPAD) failed: %s (keyboard and mouse only)", SDL_GetError());
@@ -253,9 +256,9 @@ void HostInput::HandleEvent(const SDL_Event& e)
 
 bool HostInput::TakeLookDelta(float& yaw_degrees, float& pitch_degrees)
 {
+    std::lock_guard lock(m_mutex); // m_bindings changes under it (ApplyBindings)
     if (!m_bindings.mouse_aim_direct && !m_bindings.gyro_aim)
         return false;
-    std::lock_guard lock(m_mutex);
     const float scale = kMouseDegreesPerCount * m_bindings.mouse_sensitivity;
     yaw_degrees = m_look_dx * scale + m_gyro_yaw;
     pitch_degrees = (m_bindings.invert_y ? m_look_dy : -m_look_dy) * scale + m_gyro_pitch; // mouse up (dy < 0) looks up
@@ -381,6 +384,13 @@ void HostInput::QueueKeystrokes(uint32_t user, const Kernel::PadState& pad, uint
 
 void HostInput::Update()
 {
+    std::optional<Bindings> changed;
+    {
+        std::lock_guard lock(m_mutex);
+        changed.swap(m_new_bindings);
+    }
+    if (changed)
+        ApplyBindings(std::move(*changed));
     const uint64_t now_ns = SDL_GetTicksNS();
     const Kernel::PadState keyboard_mouse = ReadKeyboardMouse(now_ns);
     m_last_update_ns = now_ns;
@@ -417,6 +427,73 @@ void HostInput::Update()
         if (m_pads[user] != nullptr && m_bindings.adaptive_triggers)
             SetTriggerEffect(user, !m_focused ? kTriggerOff : m_vibration[user] != 0 ? kTriggerVibrate : kTriggerResist);
     }
+}
+
+void HostInput::ApplyBindings(Bindings bindings)
+{
+    const bool gyro_was = m_bindings.gyro_aim;
+    {
+        std::lock_guard lock(m_mutex);
+        m_bindings = std::move(bindings);
+        if (!m_bindings.gyro_aim)
+            m_gyro_yaw = m_gyro_pitch = 0;
+    }
+    for (uint32_t user = 0; user < kUsers; user++)
+    {
+        if (m_pads[user] == nullptr)
+            continue;
+        if (m_bindings.gyro_aim != gyro_was && SDL_GamepadHasSensor(m_pads[user], SDL_SENSOR_GYRO))
+        {
+            SDL_SetGamepadSensorEnabled(m_pads[user], SDL_SENSOR_GYRO, m_bindings.gyro_aim);
+            m_gyro_ns[user] = 0;
+        }
+        if (!m_bindings.adaptive_triggers)
+            SetTriggerEffect(user, kTriggerOff); // Update sets them again while on
+    }
+    LOG_INPUT(INFO, "Input options: mouse sensitivity %.2f, invert Y %s, gyro aim %s x%.2f, adaptive triggers %s",
+              double(m_bindings.mouse_sensitivity), m_bindings.invert_y ? "on" : "off", m_bindings.gyro_aim ? "on" : "off",
+              double(m_bindings.gyro_sensitivity), m_bindings.adaptive_triggers ? "on" : "off");
+}
+
+namespace
+{
+    // The options of bindings.ini set from PC Settings, as the file writes them.
+    std::string OptionText(const Bindings& b, const char* name)
+    {
+        char s[32] = "";
+        if (_stricmp(name, "MouseSensitivity") == 0)
+            snprintf(s, sizeof(s), "%g", double(b.mouse_sensitivity));
+        else if (_stricmp(name, "GyroSensitivity") == 0)
+            snprintf(s, sizeof(s), "%g", double(b.gyro_sensitivity));
+        else if (_stricmp(name, "InvertY") == 0)
+            return b.invert_y ? "on" : "off";
+        else if (_stricmp(name, "GyroAim") == 0)
+            return b.gyro_aim ? "on" : "off";
+        else if (_stricmp(name, "AdaptiveTriggers") == 0)
+            return b.adaptive_triggers ? "on" : "off";
+        return s;
+    }
+}
+
+std::string HostInput::GetSetting(const char* name) const
+{
+    return OptionText(m_owned, name);
+}
+
+bool HostInput::SetSetting(const char* name, const std::string& value)
+{
+    if (OptionText(m_owned, name).empty() || m_bindings_path.empty())
+        return false;
+    // Written to the file and the whole file read again, so the value is checked as at start-up.
+    const std::string before = OptionText(m_owned, name);
+    if (!Port::WriteIniValue(m_bindings_path, name, value))
+        return false;
+    Bindings b = LoadBindings(m_bindings_path);
+    const bool ok = OptionText(b, name) != before || value == before;
+    m_owned = b;
+    std::lock_guard lock(m_mutex);
+    m_new_bindings = std::move(b);
+    return ok;
 }
 
 bool HostInput::GetPad(uint32_t user, Kernel::PadState& out)

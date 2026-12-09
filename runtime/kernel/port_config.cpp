@@ -20,6 +20,7 @@ namespace Port
         std::atomic<bool> g_focused{true}, g_ignore_focus{false};
         std::string g_xui_schema_names, g_xui_schema_out; // set before the title starts
         std::string g_config_path;                         // set by LoadConfig
+        std::vector<SettingsOwner*> g_settings_owners;     // AddSettingsOwner
         std::atomic<int> g_borderless_request{-1};         // -1 none, else 0 / 1
         std::atomic<bool> g_menu_active{false};
 
@@ -329,17 +330,43 @@ LowLatency = on
             return false;
         g_config = c;
 
-        // Rewrite the file: the setting's line replaced, everything else kept.
-        if (g_config_path.empty())
-            return true;
+        // Rewrite the file: the setting's line replaced, everything else kept. A key's earlier
+        // name is replaced too (Reflex became LowLatency).
+        if (!g_config_path.empty())
+            WriteIniValue(g_config_path, name, value, Is(name, "LowLatency") ? "Reflex" : nullptr);
+        return true;
+    }
+
+    void AddSettingsOwner(SettingsOwner* owner)
+    {
+        g_settings_owners.push_back(owner);
+    }
+
+    std::string GetOwnedSetting(const char* name)
+    {
+        for (const SettingsOwner* owner : g_settings_owners)
+            if (std::string v = owner->GetSetting(name); !v.empty())
+                return v;
+        return {};
+    }
+
+    bool SetOwnedSetting(const char* name, const std::string& value)
+    {
+        for (SettingsOwner* owner : g_settings_owners)
+            if (!owner->GetSetting(name).empty())
+                return owner->SetSetting(name, value);
+        return false;
+    }
+
+    bool WriteIniValue(const std::string& path, const char* name, const std::string& value, const char* old_name)
+    {
+        const std::string line = std::string(name) + " = " + value;
         std::vector<std::string> lines;
         {
-            std::ifstream file(g_config_path);
+            std::ifstream file(path);
             for (std::string l; std::getline(file, l);)
                 lines.push_back(l);
         }
-        // A key's earlier name is replaced too (Reflex became LowLatency).
-        const char* old_name = Is(name, "LowLatency") ? "Reflex" : nullptr;
         bool found = false;
         for (std::string& l : lines)
         {
@@ -354,13 +381,15 @@ LowLatency = on
         }
         if (!found)
             lines.push_back(line);
-        std::ofstream out(g_config_path, std::ios::trunc);
+        std::ofstream out(path, std::ios::trunc);
         for (const std::string& l : lines)
             out << l << '\n';
         if (!out)
-            LOG_PATCH(WARN, "Graphics settings: %s could not be written", g_config_path.c_str());
-        else
-            LOG_PATCH(INFO, "Graphics settings: %s saved to %s", line.c_str(), g_config_path.c_str());
+        {
+            LOG_PATCH(WARN, "Settings: %s could not be written", path.c_str());
+            return false;
+        }
+        LOG_PATCH(INFO, "Settings: %s saved to %s", line.c_str(), path.c_str());
         return true;
     }
 

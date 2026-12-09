@@ -3,8 +3,11 @@
 // The page itself is a scene, frontEnd_PC.xur, that tools/xui_mod.py `build` adds to the
 // player's own assets.xzp (written to the git-ignored mods folder, loaded through
 // patches/mods_archive.cpp), together with a "PC Settings" button on frontEnd_Options.xur.
-// Its last row, Graphics, opens a second page, frontEnd_PCFx.xur, with the upscaler and the
-// effect toggles (patches/post_fx.cpp); both pages work the same way.
+// Its last rows open two more pages: Graphics (frontEnd_PCFx.xur) with the upscaler and the
+// effect toggles (patches/post_fx.cpp), and Controls & Audio (frontEnd_PCIn.xur) with the
+// mouse and gamepad options of bindings.ini and the audio.ini settings, which go through
+// their owners (Port::SetOwnedSetting: runtime/input/host_input.h, runtime/audio/host_audio.h)
+// instead of graphics.ini. All pages work the same way.
 // Its rows are plain XUI checkboxes and choice lists with the Ids below and no class override
 // (the game's own option classes would write its profile settings). This file gives them
 // their values and applies what the player picks:
@@ -38,6 +41,7 @@
 
 #include <ppc_recomp_shared.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -66,15 +70,16 @@ namespace
     {
         kPcPage,
         kEffectsPage,
+        kInputPage, // its settings are Port::SetOwnedSetting's, not graphics.ini's
         kPageCount
     };
-    constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur"};
+    constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur", "frontEnd_PCIn.xur"};
 
     struct Row
     {
         Page page;
         const char* id;
-        const char* setting; // graphics.ini name
+        const char* setting; // graphics.ini name (on kInputPage: bindings.ini's or audio.ini's)
         bool list;
         std::vector<Choice> choices;
         uint32_t handle = 0;
@@ -83,7 +88,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 17> g_rows = {{
+    std::array<Row, 25> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -101,6 +106,14 @@ namespace
         {kEffectsPage, "FX_DamageBlur", "DamageBlur", false, {}},
         {kEffectsPage, "FX_Bloom", "Bloom", false, {}},
         {kEffectsPage, "FX_Letterbox", "Letterbox", false, {}},
+        {kInputPage, "IN_MouseSens", "MouseSensitivity", true, {}},
+        {kInputPage, "IN_InvertY", "InvertY", false, {}},
+        {kInputPage, "IN_GyroAim", "GyroAim", false, {}},
+        {kInputPage, "IN_GyroSens", "GyroSensitivity", true, {}},
+        {kInputPage, "IN_AdaptiveTriggers", "AdaptiveTriggers", false, {}},
+        {kInputPage, "IN_Volume", "Volume", true, {}},
+        {kInputPage, "IN_DynamicRange", "DynamicRange", true, {}},
+        {kInputPage, "IN_MuteUnfocused", "MuteOnFocusLoss", false, {}},
     }};
     // Each page's scene while it is (or was last) open: the Effects page opens on top of the
     // PC Settings page, which stays and is used again after Back.
@@ -162,6 +175,21 @@ namespace
                   {"90 fps", "90"}, {"120 fps", "120"}, {"144 fps", "144"}, {"165 fps", "165"}};
             current = c.dynamic_res_fps <= 0.0f ? "off" : Number(c.dynamic_res_fps);
         }
+        else if (row.page == kInputPage)
+        {
+            // Values as the owners write them (%g numbers, the presets' names).
+            if (strcmp(row.setting, "MouseSensitivity") == 0 || strcmp(row.setting, "GyroSensitivity") == 0)
+                for (const float v : {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f})
+                    ch.push_back({"x" + Number(v), Number(v)});
+            else if (strcmp(row.setting, "Volume") == 0)
+                for (int pct = 0; pct <= 100; pct += 10)
+                    ch.push_back({std::to_string(pct) + "%", Number(float(pct) / 100.0f)});
+            else
+                ch = {{"Home theater", "home_theater"}, {"Headphones", "headphones"}, {"Night", "night"}};
+            current = Port::GetOwnedSetting(row.setting);
+            if (current.empty()) // no owner (the headless runner): shown, but nothing to change
+                current = ch.back().value;
+        }
         else if (strcmp(row.setting, "LowLatency") == 0)
         {
             // Offered on every GPU: Reflex on NVIDIA's, Anti-Lag 2 on AMD's (Boost = On); no
@@ -196,6 +224,8 @@ namespace
 
     bool CheckValue(const Row& row, const Port::Config& c)
     {
+        if (row.page == kInputPage)
+            return Port::GetOwnedSetting(row.setting) == "on";
         if (strcmp(row.setting, "VSync") == 0)
             return c.vsync;
         if (strcmp(row.setting, "Borderless") == 0)
@@ -313,7 +343,9 @@ namespace
     void Apply(const Row& row, int value)
     {
         bool ok = true;
-        if (!row.list)
+        if (row.page == kInputPage)
+            ok = Port::SetOwnedSetting(row.setting, row.list ? row.choices[size_t(value)].value : value ? "on" : "off");
+        else if (!row.list)
         {
             ok = Port::SetConfigValue(row.setting, value ? "on" : "off");
             if (strcmp(row.setting, "Borderless") == 0)
@@ -390,7 +422,7 @@ PPC_FUNC(sub_82C86090)
     const uint32_t handle = ctx.r3.u32, msg = ctx.r4.u32;
     if (msg != 0)
         XuiMenuMessage(handle, PPC_LOAD_U32(msg + 4));
-    if ((g_scenes[kPcPage] == 0 && g_scenes[kEffectsPage] == 0) || msg == 0)
+    if (msg == 0 || std::all_of(g_scenes.begin(), g_scenes.end(), [](uint32_t s) { return s == 0; }))
     {
         __imp__sub_82C86090(ctx, base);
         return;

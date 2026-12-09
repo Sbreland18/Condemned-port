@@ -18,7 +18,8 @@ namespace
     constexpr const char* kMouseButtonNames[] = {"", "Mouse Left", "Mouse Middle", "Mouse Right", "Mouse X1", "Mouse X2"};
 
     // The default file, also the source of the defaults.
-    constexpr char kDefaultFile[] = R"(# Condemned keyboard and mouse bindings (user 0). Edit and restart the game.
+    constexpr char kDefaultFile[] = R"(# Condemned keyboard and mouse bindings (user 0). Edit and restart the game; the mouse and
+# gamepad options below are also in Options > PC Settings > Controls & Audio.
 # Each line: Control = input[, input...]. Inputs are SDL key names (W, Space, Left Ctrl,
 # Left Shift, Return, Escape, Up, ...) or Mouse Left / Mouse Right / Mouse Middle / Mouse X1 /
 # Mouse X2. A control left empty is unbound. A gamepad works at the same time.
@@ -128,20 +129,18 @@ AdaptiveTriggers = on
                     LOG_INPUT(WARN, "%s:%d: GyroSensitivity must be above 0", source, number);
                 continue;
             }
-            if (_stricmp(name.c_str(), "GyroAim") == 0 || _stricmp(name.c_str(), "AdaptiveTriggers") == 0)
+            if (_stricmp(name.c_str(), "GyroAim") == 0 || _stricmp(name.c_str(), "AdaptiveTriggers") == 0 ||
+                _stricmp(name.c_str(), "InvertY") == 0)
             {
-                bool& flag = _stricmp(name.c_str(), "GyroAim") == 0 ? b.gyro_aim : b.adaptive_triggers;
+                bool& flag = _stricmp(name.c_str(), "GyroAim") == 0            ? b.gyro_aim
+                             : _stricmp(name.c_str(), "AdaptiveTriggers") == 0 ? b.adaptive_triggers
+                                                                               : b.invert_y;
                 if (_stricmp(value.c_str(), "on") == 0 || _stricmp(value.c_str(), "true") == 0 || value == "1")
                     flag = true;
                 else if (_stricmp(value.c_str(), "off") == 0 || _stricmp(value.c_str(), "false") == 0 || value == "0")
                     flag = false;
                 else
                     LOG_INPUT(WARN, "%s:%d: %s must be on or off", source, number, name.c_str());
-                continue;
-            }
-            if (_stricmp(name.c_str(), "InvertY") == 0)
-            {
-                b.invert_y = _stricmp(value.c_str(), "true") == 0 || value == "1";
                 continue;
             }
             size_t c = 0;

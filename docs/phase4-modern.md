@@ -1364,3 +1364,63 @@ scale):
   is for slower GPUs and the heavier rendering of Phase 5.
 - In Native mode, DLSS (DLAA) and XeSS (AA) take only the native size, so the size stays
   there; FSR can scale.
+
+## Controls & Audio page (PC Settings > Controls & Audio)
+
+The mouse, gamepad and audio options were only in `bindings.ini` and `audio.ini`, read at
+start-up. They are now also on a third PC Settings page, below Graphics, and take effect at
+once.
+
+- **Page.** `frontEnd_PCIn.xur`, built by `tools/xui_mod.py` like the Graphics page (`IN_ROWS`).
+  Its rows:
+  - Mouse sensitivity (x0.25 to x4)
+  - Invert look
+  - Gyro aim
+  - Gyro sensitivity (x0.25 to x4)
+  - Adaptive triggers
+  - Volume (0 to 100 % in steps of 10)
+  - Dynamic range (Home theater, Headphones, Night)
+  - Mute in background
+- **Not on the page.** `MouseAim` (direct or stick) and audio `Output` stay in the files only.
+  `Output` needs a restart.
+- **The PC page's footnote.** The PC page now has a second button. That left no room for the
+  "* Applies after restarting the game" footnote, which overlapped Select / Back. HDR output
+  and Aspect ratio now say "(restart)" in their labels instead.
+- **Owners.** The settings are not graphics.ini's, so `patches/xui_pc_settings.cpp` sends them
+  through `Port::SetOwnedSetting` (`port_config.h`).
+  - The runner registers `HostInput` (bindings.ini) and `HostAudio` (audio.ini) as
+    `Port::SettingsOwner`s.
+  - An owner rewrites its file's line with `Port::WriteIniValue`. This is the same code that
+    rewrites graphics.ini: other lines and comments are kept, and a missing line is added.
+  - It then reads the whole file again, so a value is checked exactly as at start-up.
+- **Threads.**
+  - `HostInput`: the new options are handed to the main thread, which takes them in `Update`.
+    `TakeLookDelta` now reads them under the input mutex.
+  - Turning gyro aim on or off turns the gyro sensor of connected pads on or off. Turning
+    adaptive triggers off clears the DualSense trigger effect.
+  - `HostAudio`: volume and mute-on-focus-loss are atomics read by the render driver. A new
+    dynamic-range preset is taken at its next frame.
+- **InvertY.** It now accepts `on` / `off` like the other switches, and still accepts
+  `true` / `false`.
+- **`--config-dir DIR`.** A new runner option reads and writes the three .ini files in DIR.
+  Scripted test runs use it, with `--save-dir`, so that they never change the player's own
+  settings or saves.
+
+### Verification
+
+All runs used a scratch `--config-dir` and `--save-dir`. The player's own graphics.ini,
+bindings.ini and audio.ini kept their hashes.
+
+- **Changes take effect and are saved.** In the first run:
+  - Mouse sensitivity was set to x1.25 and Invert look turned on. The log shows
+    `Input options: mouse sensitivity 1.25, invert Y on, ...`.
+  - Volume was set to 90 % and Dynamic range to Headphones. The log shows `Audio settings: ...
+    dynamic range headphones, ..., volume 0.90`.
+  - The scratch files then held `MouseSensitivity = 1.25`, `InvertY = on`, `Volume = 0.9` and
+    `DynamicRange = headphones`, with their comments kept.
+- **Values come back.** Leaving the page and opening it again showed the new values.
+- **Switches off.** In a second run, Gyro aim, Adaptive triggers and Mute in background were
+  each turned off, and each was logged as applied.
+- **Layout.** Both pages fit the notepad. On the PC page, Controls & Audio sits above
+  Select / Back.
+- **Build and tests.** No warnings. `ctest --test-dir build` passes 8 of 8.

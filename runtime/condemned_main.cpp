@@ -206,14 +206,16 @@ int main(int argc, char** argv)
     HostInput input;
     input.Init(presenter.Window(), config_dir + "bindings.ini"); // failures logged
     Kernel::SetInputProvider(&input);
+    Port::AddSettingsOwner(&input); // PC Settings > Controls & Audio
     // Audio output for the XAudio render driver (audio.ini next to the executable: backend,
     // dynamic-range preset, mute on focus loss, volume); --mute keeps it (and so the title's
     // audio clock) running at volume 0, as the ctest runs do.
     Audio::HostAudio audio;
     {
         const Audio::Settings audio_settings = Audio::LoadSettings(config_dir + "audio.ini"); // problems logged
-        if (audio.Init(audio_settings, mute)) // failures logged; the render driver then paces itself
+        if (audio.Init(audio_settings, mute, config_dir + "audio.ini")) // failures logged; the render driver then paces itself
             Kernel::SetAudioSink(&audio);
+        Port::AddSettingsOwner(&audio);
     }
     CommandProcessor command_processor(&presenter.GetDevice());
     command_processor.SetDrawTrace(trace_draw_frames, trace_draw_first);

@@ -9,21 +9,28 @@
 // Threads: Init, HandleEvent and Update run on the host main thread (SDL's event thread);
 // GetPad, PopKeystroke and SetVibration are called on guest threads and only touch the
 // snapshot that Update publishes.
+//
+// The mouse and gamepad options of bindings.ini (MouseSensitivity, InvertY, GyroAim,
+// GyroSensitivity, AdaptiveTriggers) are also set from the PC Settings pages
+// (Port::SettingsOwner, game thread): the file is rewritten and read again, and the next
+// Update takes the new options.
 
 #include "bindings.h"
 #include "input_provider.h"
+#include "port_config.h"
 
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 
 struct SDL_Window;
 struct SDL_Gamepad;
 union SDL_Event;
 
-class HostInput final : public Kernel::InputProvider
+class HostInput final : public Kernel::InputProvider, public Port::SettingsOwner
 {
 public:
     ~HostInput() override;
@@ -38,6 +45,9 @@ public:
     bool PopKeystroke(uint32_t user, Kernel::Keystroke& out) override;
     bool SetVibration(uint32_t user, uint16_t left, uint16_t right) override;
     bool TakeLookDelta(float& yaw_degrees, float& pitch_degrees) override;
+
+    std::string GetSetting(const char* name) const override;
+    bool SetSetting(const char* name, const std::string& value) override;
 
 private:
     static constexpr uint32_t kUsers = 4;
@@ -54,9 +64,13 @@ private:
     void OnGyro(uint32_t user, const float rate[3], uint64_t sensor_ns);
     // DualSense trigger effect of a user's pad: kTriggerOff, kTriggerResist or kTriggerVibrate.
     void SetTriggerEffect(uint32_t user, uint8_t effect);
+    // Main thread: options changed from the PC Settings pages take effect.
+    void ApplyBindings(Bindings bindings);
 
     SDL_Window* m_window = nullptr;
-    Bindings m_bindings;
+    std::string m_bindings_path;
+    Bindings m_bindings;                              // main thread; TakeLookDelta under m_mutex
+    Bindings m_owned;                                 // game thread (GetSetting / SetSetting)
     std::array<SDL_Gamepad*, kUsers> m_pads{};        // main thread
     bool m_focused = true, m_captured = false;
     float m_mouse_dx = 0, m_mouse_dy = 0;             // relative motion since the last Update
@@ -75,4 +89,5 @@ private:
     std::array<uint32_t, kUsers> m_vibration{};       // left << 16 | right, requested by the guest
     std::array<uint32_t, kUsers> m_applied_vibration{};
     std::array<uint64_t, kUsers> m_vibration_ns{};
+    std::optional<Bindings> m_new_bindings;           // set from PC Settings, taken by Update
 };

@@ -12,7 +12,8 @@ namespace Audio
 {
     namespace
     {
-        constexpr char kDefaultFile[] = R"(# Condemned audio settings. Edit and restart the game.
+        constexpr char kDefaultFile[] = R"(# Condemned audio settings. Edit and restart the game; all but Output are also in
+# Options > PC Settings > Controls & Audio.
 
 # auto: Windows spatial audio (Windows Sonic, Dolby Atmos, DTS:X) when one is turned on for the
 # output device in Windows sound settings, otherwise XAudio2. spatial / xaudio2 force one.

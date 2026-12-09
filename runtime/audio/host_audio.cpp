@@ -4,6 +4,7 @@
 #include "spatial_output.h"
 #include "xaudio2_output.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace Audio
@@ -17,9 +18,12 @@ namespace Audio
     HostAudio::HostAudio() = default;
     HostAudio::~HostAudio() = default;
 
-    bool HostAudio::Init(const Settings& settings, bool muted)
+    bool HostAudio::Init(const Settings& settings, bool muted, const std::string& path)
     {
         m_settings = settings;
+        m_path = path;
+        m_volume = settings.volume;
+        m_mute_on_focus_loss = settings.mute_on_focus_loss;
         m_muted = muted;
         m_dynamics.SetPreset(settings.dynamic_range);
 
@@ -50,7 +54,7 @@ namespace Audio
 
     void HostAudio::SetFocused(bool focused)
     {
-        if (m_focused.exchange(focused) != focused && m_settings.mute_on_focus_loss)
+        if (m_focused.exchange(focused) != focused && m_mute_on_focus_loss.load())
             LOG_AUDIO(INFO, "Audio %s (window focus %s)", focused ? "unmuted" : "muted", focused ? "gained" : "lost");
     }
 
@@ -61,9 +65,47 @@ namespace Audio
 
     float HostAudio::TargetGain() const
     {
-        if (m_muted || (m_settings.mute_on_focus_loss && !m_focused.load()))
+        if (m_muted || (m_mute_on_focus_loss.load() && !m_focused.load()))
             return 0.0f;
-        return m_settings.volume;
+        return m_volume.load();
+    }
+
+    namespace
+    {
+        // The settings of audio.ini set from PC Settings, as the file writes them.
+        std::string SettingText(const Settings& s, const char* name)
+        {
+            char text[32] = "";
+            if (_stricmp(name, "Volume") == 0)
+                snprintf(text, sizeof(text), "%g", double(s.volume));
+            else if (_stricmp(name, "DynamicRange") == 0)
+                return DynamicRangeName(s.dynamic_range);
+            else if (_stricmp(name, "MuteOnFocusLoss") == 0)
+                return s.mute_on_focus_loss ? "on" : "off";
+            return text;
+        }
+    }
+
+    std::string HostAudio::GetSetting(const char* name) const
+    {
+        return SettingText(m_settings, name);
+    }
+
+    bool HostAudio::SetSetting(const char* name, const std::string& value)
+    {
+        const std::string before = SettingText(m_settings, name);
+        if (before.empty() || m_path.empty() || !Port::WriteIniValue(m_path, name, value))
+            return false;
+        // The whole file read again, so the value is checked as at start-up.
+        const Settings s = LoadSettings(m_path);
+        const bool ok = SettingText(s, name) != before || value == before;
+        m_settings.volume = s.volume;
+        m_settings.dynamic_range = s.dynamic_range;
+        m_settings.mute_on_focus_loss = s.mute_on_focus_loss; // Output: at the next start
+        m_volume = s.volume;
+        m_mute_on_focus_loss = s.mute_on_focus_loss;
+        m_new_preset = int(s.dynamic_range);
+        return ok;
     }
 
     uint32_t HostAudio::WaitForSpace(uint32_t max_queued, uint32_t timeout_ms)
@@ -75,6 +117,8 @@ namespace Audio
     {
         if (m_backend == nullptr)
             return;
+        if (const int preset = m_new_preset.exchange(-1); preset >= 0)
+            m_dynamics.SetPreset(DynamicRange(preset));
         std::memcpy(m_frame.data(), interleaved, sizeof(m_frame));
         m_dynamics.Process(m_frame.data(), Kernel::kAudioFrameSamples, Kernel::kAudioFrameChannels, kLfeChannel,
                            TargetGain());
