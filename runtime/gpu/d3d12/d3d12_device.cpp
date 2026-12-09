@@ -43,6 +43,8 @@ namespace
 {
     constexpr uint32_t kBackBufferCount = 3;
     constexpr uint32_t kFramesInFlight = 3;
+    // Presents queued ahead of the display (frame pacing, below: Wait for a present slot).
+    constexpr uint32_t kMaxFrameLatency = 2;
     constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
     constexpr uint64_t kUploadRingSize = 64ull << 20;   // per frame in flight
     constexpr uint32_t kDepthStencilViewCount = 64;
@@ -346,6 +348,8 @@ float4 main(V i) : SV_Target
             SavePipelineLibrary();
             if (m_fence_event != nullptr)
                 CloseHandle(m_fence_event);
+            if (m_present_slot != nullptr)
+                CloseHandle(m_present_slot);
             m_antilag.reset(); // its interface before the device
             if (m_streamline != nullptr)
             {
@@ -449,21 +453,22 @@ float4 main(V i) : SV_Target
             if (SUCCEEDED(m_factory.As(&factory5)) &&
                 SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))))
                 m_tearing = tearing != FALSE;
-            sc.Flags = m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+            sc.Flags = SwapChainFlags();
             LOG_GPU(INFO, "D3D12: tearing presents %s", m_tearing ? "supported" : "not supported");
             ComPtr<IDXGISwapChain1> swap_chain;
             if (!Check(m_factory->CreateSwapChainForHwnd(m_queue.Get(), m_hwnd, &sc, nullptr, nullptr, &swap_chain),
                        "CreateSwapChainForHwnd") ||
-                !Check(swap_chain.As(&m_swap_chain), "IDXGISwapChain3"))
+                !Check(swap_chain.As(&m_swap_chain), "IDXGISwapChain3") ||
+                !Check(m_swap_chain->SetMaximumFrameLatency(kMaxFrameLatency), "SetMaximumFrameLatency"))
                 return false;
+            m_present_slot = m_swap_chain->GetFrameLatencyWaitableObject();
             m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER); // SDL handles fullscreen
             if (m_hdr && !SetHdrColorSpace())
             {
                 // The display reported HDR but the swap chain refused the colour space: SDR.
                 m_hdr = false;
                 m_back_format = kBackBufferFormat;
-                if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, m_back_format,
-                                                        m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0),
+                if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, m_back_format, SwapChainFlags()),
                            "ResizeBuffers (SDR fallback)"))
                     return false;
             }
@@ -617,8 +622,25 @@ float4 main(V i) : SV_Target
             if (m_antilag != nullptr)
                 m_antilag->SetEnabled(mode != Rhi::LowLatencyMode::Off); // Anti-Lag 2 has no Boost
         }
+        // Frame pacing. Without it, the game thread was paced by Present blocking on the GPU
+        // thread (the guest waits for each frame's GPU work after VdSwap), and at the refresh
+        // rate with VSync on that block lasted two refreshes about every tenth frame, followed
+        // by two frames that did not block (menu: 14 / 3.5 / 3.5 ms in place of 7). The game
+        // thread now waits, before each frame's simulation, until the swap chain has room for
+        // one more present (at most kMaxFrameLatency queued), so frames start one refresh apart.
+        // Each wait is matched by a present: a frame whose present failed or has not happened
+        // yet does not leave the game thread waiting on a slot that will not come.
         void LatencySleep(uint64_t frame) override
         {
+            if (m_present_slot != nullptr && m_slot_waits < m_presents.load() + kMaxFrameLatency)
+            {
+                m_slot_waits++;
+                if (WaitForSingleObjectEx(m_present_slot, 1000, TRUE) == WAIT_TIMEOUT && !m_slot_timeout_logged)
+                {
+                    m_slot_timeout_logged = true;
+                    LOG_GPU(WARN, "D3D12: no present slot after 1 s (frame %llu); continuing", static_cast<unsigned long long>(frame));
+                }
+            }
             if (m_streamline != nullptr)
                 m_streamline->Sleep(frame);
             if (m_antilag != nullptr)
@@ -701,6 +723,7 @@ float4 main(V i) : SV_Target
                 m_streamline->Mark(Rhi::LatencyMarker::PresentStart, latency_frame);
             const HRESULT result =
                 m_swap_chain->Present(sync_interval, sync_interval == 0 && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            m_presents.fetch_add(1);
             if (m_streamline != nullptr)
                 m_streamline->Mark(Rhi::LatencyMarker::PresentEnd, latency_frame);
             Frame& f = m_frames[m_frame_slot];
@@ -851,8 +874,7 @@ float4 main(V i) : SV_Target
             WaitIdle();
             for (auto& b : m_back_buffers)
                 b.Reset();
-            if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, m_back_format,
-                                                    m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0), "ResizeBuffers") ||
+            if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, width, height, m_back_format, SwapChainFlags()), "ResizeBuffers") ||
                 !CreateBackBufferViews())
                 return false;
             m_width = width;
@@ -2289,6 +2311,16 @@ float4 main(V i) : SV_Target
         ComPtr<ID3D12GraphicsCommandList> m_list;
         ComPtr<ID3D12Fence> m_fence;
         HANDLE m_fence_event = nullptr;
+        // Frame pacing (LatencySleep): the swap chain's frame-latency waitable object, presents
+        // made (GPU thread) and waits on it (game thread).
+        HANDLE m_present_slot = nullptr;
+        std::atomic<uint64_t> m_presents{0};
+        uint64_t m_slot_waits = 0;
+        bool m_slot_timeout_logged = false;
+        UINT SwapChainFlags() const
+        {
+            return DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (m_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+        }
         std::array<Frame, kFramesInFlight> m_frames;
         uint32_t m_frame_slot = 0;
         uint64_t m_fence_counter = 0;

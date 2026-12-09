@@ -707,9 +707,9 @@ Verified (HDR10 display, 240 nits paper white):
   ratio, and the page still fits. Selecting it logs `Graphics settings: PerformanceOverlay =
   on saved to ...graphics.ini` and `PC Settings: PC_PerfOverlay -> on`, and the overlay
   appears at once.
-- **Menu frame pacing.** The graph shows a regular frame-time spike in the menus, which the
-  1% low (58 against a 139 average) reflects. This is the menu's own pacing as presented.
-  The overlay only makes it visible; it is not caused by it.
+- **Menu frame pacing.** The graph showed a regular frame-time spike in the menus, which the
+  1% low (58 against a 139 average) reflected. The overlay only made it visible; it did not
+  cause it. The cause was found and fixed later (Frame pacing, below).
 
 ## AMD FSR (temporal anti-aliasing, FSR SDK v2.4.0)
 
@@ -1253,3 +1253,50 @@ A texture or vertex chunk that has never changed could be rewritten in place onl
 samples do not look. That change would then show up to 30 frames (about 0.4 s) late. After it,
 the item counts as dynamic and is fully hashed every frame. Replacing whole contents (streaming
 a different texture or mesh into the same memory) changes the samples and is caught at once.
+
+## Frame pacing (the menu frame-time spike)
+
+The performance overlay's graph showed a spike in the main menu about every tenth frame.
+
+### Cause
+
+I measured it on the 144 Hz display with VSync on:
+
+- Most menu frames took 7 ms. About every tenth took 14 ms, followed by two frames of 3.5 ms.
+  - The spikes came every 69.5 ms on average, which is ten refreshes.
+  - In 9 s there were 128 frames over 10 ms.
+- All the extra time was spent in `Present` on the GPU thread. It blocked about 3.7 ms on
+  most frames and 12 ms on the spike frames.
+- The game thread waits for each frame's GPU work after `VdSwap` (`sub_826DFD88` waits on the
+  event the GPU interrupt sets). So the stall in `Present` held up the next frame's
+  simulation, and the game advanced unevenly: 14 ms of time, then two steps of 3.5 ms.
+- What did not help:
+  - limiting the swap-chain queue to 1, 2 or 3 frames while still waiting on the GPU thread;
+  - a frame-rate cap of 138, which hid the spikes but made frames alternate between 6.2 and
+    7.7 ms.
+- With VSync off there were no spikes.
+
+### Fix
+
+- The swap chain is created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` and
+  `SetMaximumFrameLatency(2)`.
+- The game thread waits on that object in `LatencySleep` before each frame's simulation
+  starts. This is where Reflex also sleeps (`Presenter::OnSwapIssued`). A frame therefore
+  starts only when the swap chain has room for its present, and `Present` no longer blocks.
+- Each wait is matched with a present already made, so a frame whose present failed cannot
+  leave the game thread waiting. A wait gives up after 1 s and logs a warning once.
+- A queue of 1 frame was too shallow: 128.6 fps, with spikes.
+
+### Result
+
+Frame intervals logged on the GPU thread, main menu, 35 to 44 s, two runs:
+
+| | Frames | Average | Over 10 ms | 99th percentile | Worst |
+| --- | --- | --- | --- | --- | --- |
+| Before | 1,294 | 6.95 ms (143.8 fps) | 128 | 15.6 ms | 17.6 ms |
+| After | 1,296 | 6.94 ms (144.0 fps) | 0 and 1 | 8.5 ms | 8.9 / 10.3 ms |
+
+- **VSync off, main menu:** 273 fps before, 319 fps after. The 99th percentile is 4.0 ms.
+- **Level 1:** about 81 fps, unchanged. The first cut-scene runs at 66 fps.
+- **Tests:** no warnings, and `ctest --test-dir build` passes 8 of 8.
+- **Latency:** at most 2 presents wait ahead of the display, against the DXGI default of 3.
