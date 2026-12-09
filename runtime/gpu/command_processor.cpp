@@ -111,6 +111,12 @@ void CommandProcessor::IndexImageShaders()
 
 void CommandProcessor::ExecutePacket(uint32_t opcode, const uint32_t* data, uint32_t count)
 {
+    if (!m_frame_started && m_device != nullptr)
+    {
+        // The first packet of a frame: its render submission starts (low-latency markers).
+        m_frame_started = true;
+        m_device->MarkLatency(Rhi::LatencyMarker::RenderSubmitStart, m_last_swap + 1);
+    }
     switch (opcode)
     {
     case PM4_SET_CONSTANT:
@@ -376,6 +382,7 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         m_scene_resolved = false;
         m_scene_camera = -1;
         m_last_swap = swap_index;
+        m_frame_started = false;
     }
     m_frames++;
     const bool changed = !(m_frame == m_last_logged);

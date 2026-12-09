@@ -74,6 +74,10 @@ PerformanceOverlay = off
 # (Intel XeSS), both on any DirectX 12 GPU, or dlss (NVIDIA DLSS, GeForce RTX only). It replaces
 # the jagged edges of the original picture.
 Upscaler = off
+
+# NVIDIA Reflex: lower input latency on NVIDIA GPUs (no effect on others). off, on, or boost
+# (also keeps the GPU clocks up: a little lower latency, more power).
+Reflex = on
 )";
 
         std::string Trim(const std::string& s)
@@ -217,6 +221,18 @@ Upscaler = off
                         c.upscaler = Config::Upscaler::Xess;
                     else if (Is(value, "dlss"))
                         c.upscaler = Config::Upscaler::Dlss;
+                    else
+                        ok = false;
+                }
+                else if (Is(name, "Reflex"))
+                {
+                    ok = true;
+                    if (Is(value, "off"))
+                        c.reflex = Config::Reflex::Off;
+                    else if (Is(value, "on"))
+                        c.reflex = Config::Reflex::On;
+                    else if (Is(value, "boost"))
+                        c.reflex = Config::Reflex::Boost;
                     else
                         ok = false;
                 }

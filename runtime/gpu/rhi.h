@@ -177,6 +177,12 @@ namespace Rhi
     };
     // One frame's inputs, at render resolution unless noted. Textures are sampled, except
     // output, which needs unordered_access.
+    // Low-latency markers (NVIDIA Reflex / PC Latency through Streamline), for the frame with
+    // the given VdSwap number. Simulation: the title's game thread, between swaps. Render
+    // submit: the command processor executing that frame. Present: the device's present.
+    enum class LatencyMarker : uint8_t { SimulationStart, SimulationEnd, RenderSubmitStart, RenderSubmitEnd, PresentStart, PresentEnd };
+    enum class LowLatencyMode : uint8_t { Off, On, Boost };
+
     // The scene camera of the frame, without jitter, for upscalers that take its matrices
     // (DLSS). Column vectors (clip = M * v), stored row by row.
     struct UpscaleCamera
@@ -203,6 +209,7 @@ namespace Rhi
         float sharpness = 0.0f;    // 0 = no extra sharpening, up to 1
         bool reset = false;        // no history: first frame, cut, or the inputs changed
         const UpscaleCamera* camera = nullptr;
+        uint64_t frame = 0;        // the frame's VdSwap number (Streamline's frame token)
     };
     class Upscaler
     {
@@ -300,6 +307,15 @@ namespace Rhi
             (void)desc;
             return nullptr;
         }
+
+        // Low latency (NVIDIA Reflex through Streamline). Backends without it ignore these:
+        // there is then nothing to mark or wait for. Thread safe, except that SetLowLatency and
+        // LatencySleep must come from one thread (the game thread). LatencySleep: at the start
+        // of a frame's simulation, may wait so that the CPU does not run ahead of the GPU.
+        virtual bool LowLatencyAvailable() const { return false; }
+        virtual void SetLowLatency(LowLatencyMode mode) { (void)mode; }               // VERIFIED_NOOP: no low-latency SDK
+        virtual void LatencySleep(uint64_t frame) { (void)frame; }                    // VERIFIED_NOOP: no low-latency SDK
+        virtual void MarkLatency(LatencyMarker marker, uint64_t frame) { (void)marker, (void)frame; } // VERIFIED_NOOP: as above
 
         // Video memory in use by this process and the budget the OS gives it (bytes, the
         // adapter's local memory). False if unknown.

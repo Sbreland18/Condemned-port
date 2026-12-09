@@ -104,6 +104,7 @@ namespace
     Video::SwapHandler g_swap_handler; // set before the title starts, read-only afterwards
     Video::CommandSink* g_sink = nullptr; // likewise
     std::atomic<uint64_t> g_swaps_issued{0}; // VdSwap calls
+    Video::SwapIssuedHandler g_swap_issued_handler;
 
     // Scene cameras of the last frames, by frame number (slot = frame % size). The game thread
     // sets the frame it builds while the GPU thread may still be on earlier ones.
@@ -558,12 +559,19 @@ PPC_FUNC(__imp__VdSwap)
         LOG_GPU(INFO, "VdSwap #%llu: buffer 0x%08X, r4=%08X r5=%08X (lr=%08X)", static_cast<unsigned long long>(n), buffer,
                 ctx.r4.u32, ctx.r5.u32, uint32_t(ctx.lr));
     Kernel::NoteSwap(n);
+    if (g_swap_issued_handler)
+        g_swap_issued_handler(n);
     ctx.r3.u64 = 0;
 }
 
 void Video::SetSwapHandler(SwapHandler handler)
 {
     g_swap_handler = std::move(handler);
+}
+
+void Video::SetSwapIssuedHandler(SwapIssuedHandler handler)
+{
+    g_swap_issued_handler = std::move(handler);
 }
 
 void Video::SetCommandSink(CommandSink* sink)

@@ -1519,6 +1519,7 @@ void CommandProcessor::UpscaleScene(Rhi::Texture& scene)
     p.fov_y = m_scene.FovY();
     p.reset = m_upscaler_reset || !m_scene.HasHistory();
     p.camera = &m_scene.Camera();
+    p.frame = m_last_swap + 1;
     m_last_upscale = now;
     if (!m_upscaler->Dispatch(p))
         return;

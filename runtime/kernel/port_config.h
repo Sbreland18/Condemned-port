@@ -51,6 +51,11 @@ namespace Port
         // upscalers this build has (tools/fetch_sdks.py) are offered.
         enum class Upscaler : unsigned char { Off, Fsr, Xess, Dlss };
         Upscaler upscaler = Upscaler::Off;
+        // NVIDIA Reflex Low Latency (runtime/gpu/d3d12/d3d12_streamline.cpp): the game thread
+        // waits at the start of each frame so that it does not run ahead of the GPU. On by
+        // default, as NVIDIA's Reflex checklist asks; no effect on other GPUs.
+        enum class Reflex : unsigned char { Off, On, Boost };
+        Reflex reflex = Reflex::On;
 
         static const Config& Get();
     };

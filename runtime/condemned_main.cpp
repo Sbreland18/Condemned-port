@@ -212,6 +212,7 @@ int main(int argc, char** argv)
     command_processor.SetJitter(jitter);
     command_processor.IndexImageShaders();
     Video::SetCommandSink(&command_processor);
+    Video::SetSwapIssuedHandler([&](uint64_t index) { presenter.OnSwapIssued(index); });
     Video::SetSwapHandler([&](const Video::SwapInfo& swap) {
         command_processor.EndFrame(swap.index);
         presenter.OnSwap(swap, command_processor.FrontBuffer());

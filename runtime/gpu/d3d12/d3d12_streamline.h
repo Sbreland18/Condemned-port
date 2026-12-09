@@ -1,7 +1,7 @@
 #pragma once
-// NVIDIA Streamline inside the D3D12 backend (d3d12_streamline.cpp): DLSS Super Resolution
-// now, Reflex next. Streamline SDK v2.14.16, pinned and fetched by tools/fetch_sdks.py into
-// runtime/thirdparty/streamline/ (docs/third-party-licenses.md); built only when CMake finds it
+// NVIDIA Streamline inside the D3D12 backend (d3d12_streamline.cpp): DLSS Super Resolution and
+// Reflex Low Latency with PC Latency markers. Streamline SDK v2.14.16, pinned and fetched by
+// tools/fetch_sdks.py into runtime/thirdparty/streamline/ (docs/third-party-licenses.md); built only when CMake finds it
 // (CONDEMNED_HAS_STREAMLINE).
 //
 // Manual hooking (Streamline's ProgrammingGuideManualHooking.md): the backend keeps native
@@ -38,12 +38,22 @@ namespace Rhi::D3D12
 
         bool DlssSupported() const { return m_dlss; }
 
+        // Reflex: Low Latency available on this GPU (for the menu; the markers and the sleep
+        // are used regardless, as Streamline's Reflex guide asks). Mark and Sleep are thread
+        // safe; SetReflexMode must come from the thread that calls Sleep. No-ops when the
+        // Reflex / PCL plugins did not load.
+        bool ReflexAvailable() const { return m_reflex_low_latency; }
+        void SetReflexMode(LowLatencyMode mode);
+        void Sleep(uint64_t frame);
+        void Mark(LatencyMarker marker, uint64_t frame);
+
         struct State;
 
     private:
         Streamline() = default;
         std::unique_ptr<State> m_state;
         bool m_dlss = false;
+        bool m_reflex = false, m_pcl = false, m_reflex_low_latency = false;
 
         friend std::unique_ptr<UpscalerBackend> CreateDlssUpscaler(Streamline* streamline, const UpscalerDesc& desc);
     };

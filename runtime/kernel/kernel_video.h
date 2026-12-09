@@ -17,6 +17,12 @@ namespace Video
     using SwapHandler = std::function<void(const SwapInfo&)>;
     void SetSwapHandler(SwapHandler handler);
 
+    // Called on the title's thread inside VdSwap, after the swap packet is written: the end of
+    // frame `index`'s simulation and the start of the next (low-latency markers and the Reflex
+    // wait, runtime/gpu/presenter.cpp). Set before the title starts.
+    using SwapIssuedHandler = std::function<void(uint64_t index)>;
+    void SetSwapIssuedHandler(SwapIssuedHandler handler);
+
     // Writes the 0x30-byte X_VIDEO_MODE of the presented mode (kernel_video_info.cpp); shared
     // by VdQueryVideoMode and xam's XGetVideoMode.
     void WriteVideoModeForXam(uint32_t mode);

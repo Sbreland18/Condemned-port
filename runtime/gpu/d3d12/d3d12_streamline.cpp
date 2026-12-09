@@ -16,6 +16,8 @@
 
 #include <sl.h>
 #include <sl_dlss.h>
+#include <sl_pcl.h>
+#include <sl_reflex.h>
 #include <sl_security.h> // sl::security::verifyEmbeddedSignature (defined in the header: this file only)
 
 #include <atomic>
@@ -99,6 +101,18 @@ struct Rhi::D3D12::Streamline::State
     PFun_slSetConstants* set_constants = nullptr;
     PFun_slEvaluateFeature* evaluate = nullptr;
     PFun_slFreeResources* free_resources = nullptr;
+    PFun_slReflexSleep* reflex_sleep = nullptr;
+    PFun_slReflexSetOptions* reflex_set_options = nullptr;
+    PFun_slReflexGetState* reflex_get_state = nullptr;
+    PFun_slPCLSetMarker* pcl_marker = nullptr;
+    uint32_t failures = 0;
+
+    sl::FrameToken* Token(uint64_t frame)
+    {
+        sl::FrameToken* token = nullptr;
+        const uint32_t index = uint32_t(frame);
+        return frame_token(token, &index) == sl::Result::eOk ? token : nullptr;
+    }
 
     template <typename F> bool Get(F*& out, const char* name)
     {
@@ -148,7 +162,7 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
         return nullptr;
     }
 
-    static const sl::Feature features[] = {sl::kFeatureDLSS};
+    static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureReflex, sl::kFeaturePCL};
     const wchar_t* plugin_paths[] = {s.folder.c_str()};
     sl::Preferences pref{};
     pref.showConsole = false;
@@ -184,6 +198,33 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
     info.deviceLUIDSizeInBytes = sizeof(luid);
     const sl::Result dlss = s.is_supported(sl::kFeatureDLSS, info);
     sl->m_dlss = dlss == sl::Result::eOk;
+    // Reflex and PC Latency: their functions once the device is set; slReflexSetOptions must
+    // be called once even with Reflex off.
+    void* fn = nullptr;
+    if (s.is_supported(sl::kFeaturePCL, info) == sl::Result::eOk &&
+        s.feature_function(sl::kFeaturePCL, "slPCLSetMarker", fn) == sl::Result::eOk && fn != nullptr)
+        s.pcl_marker = reinterpret_cast<PFun_slPCLSetMarker*>(fn), sl->m_pcl = true;
+    const sl::Result reflex = s.is_supported(sl::kFeatureReflex, info);
+    if (reflex == sl::Result::eOk && s.feature_function(sl::kFeatureReflex, "slReflexSleep", fn) == sl::Result::eOk && fn != nullptr)
+    {
+        s.reflex_sleep = reinterpret_cast<PFun_slReflexSleep*>(fn);
+        void* set = nullptr;
+        void* get = nullptr;
+        if (s.feature_function(sl::kFeatureReflex, "slReflexSetOptions", set) == sl::Result::eOk && set != nullptr &&
+            s.feature_function(sl::kFeatureReflex, "slReflexGetState", get) == sl::Result::eOk && get != nullptr)
+        {
+            s.reflex_set_options = reinterpret_cast<PFun_slReflexSetOptions*>(set);
+            s.reflex_get_state = reinterpret_cast<PFun_slReflexGetState*>(get);
+            sl->m_reflex = s.reflex_set_options(sl::ReflexOptions{}) == sl::Result::eOk; // mode off until SetReflexMode
+            sl::ReflexState state{};
+            if (reinterpret_cast<PFun_slReflexGetState*>(get)(state) == sl::Result::eOk)
+                sl->m_reflex_low_latency = state.lowLatencyAvailable;
+        }
+    }
+    LOG_GPU(INFO, "Streamline: Reflex %s (Low Latency %s), PC Latency markers %s", sl->m_reflex ? "loaded" : "unavailable",
+            sl->m_reflex_low_latency ? "available" : "unavailable", sl->m_pcl ? "on" : "off");
+    if (reflex != sl::Result::eOk)
+        LOG_GPU(INFO, "Streamline: Reflex not supported (%s)", ResultName(reflex));
     sl::FeatureVersion version{};
     if (sl->m_dlss && s.feature_version(sl::kFeatureDLSS, version) == sl::Result::eOk)
         LOG_GPU(INFO, "Streamline %u.%u.%u: DLSS Super Resolution %u.%u.%u available", version.versionSL.major,
@@ -216,6 +257,62 @@ bool Rhi::D3D12::Streamline::Upgrade(void** object)
         return false;
     }
     return true;
+}
+
+void Rhi::D3D12::Streamline::SetReflexMode(LowLatencyMode mode)
+{
+    if (!m_reflex)
+        return; // VERIFIED_NOOP: the Reflex plugin did not load (logged at start)
+    sl::ReflexOptions options{};
+    options.mode = mode == LowLatencyMode::On      ? sl::ReflexMode::eLowLatency
+                   : mode == LowLatencyMode::Boost ? sl::ReflexMode::eLowLatencyWithBoost
+                                                   : sl::ReflexMode::eOff;
+    const sl::Result r = m_state->reflex_set_options(options);
+    if (r != sl::Result::eOk)
+        LOG_GPU(WARN, "Reflex: slReflexSetOptions failed (%s)", ResultName(r));
+    else
+        LOG_GPU(INFO, "Reflex: %s", mode == LowLatencyMode::On ? "On" : mode == LowLatencyMode::Boost ? "On + Boost" : "Off");
+}
+
+void Rhi::D3D12::Streamline::Sleep(uint64_t frame)
+{
+    if (!m_reflex)
+        return; // VERIFIED_NOOP: the Reflex plugin did not load (logged at start)
+    sl::FrameToken* token = m_state->Token(frame);
+    const sl::Result r = token != nullptr ? m_state->reflex_sleep(*token) : sl::Result::eErrorInvalidParameter;
+    if (r != sl::Result::eOk && m_state->failures++ < 8)
+        LOG_GPU(WARN, "Reflex: slReflexSleep failed (%s)", ResultName(r));
+    // Every 3000 frames, the driver's latency report (NVAPI's timestamps, in microseconds):
+    // simulation start to the end of the GPU's rendering, averaged over the reported frames.
+    if (frame % 3000 == 0 && m_state->reflex_get_state != nullptr)
+    {
+        static sl::ReflexState state; // large; this thread only
+        state = sl::ReflexState{};
+        if (m_state->reflex_get_state(state) == sl::Result::eOk && state.latencyReportAvailable)
+        {
+            double sum = 0, gpu = 0;
+            uint32_t n = 0;
+            for (const sl::ReflexReport& f : state.frameReport)
+                if (f.simStartTime != 0 && f.gpuRenderEndTime > f.simStartTime)
+                    sum += double(f.gpuRenderEndTime - f.simStartTime), gpu += f.gpuFrameTimeUs, n++;
+            if (n != 0)
+                LOG_GPU(INFO, "Reflex: frame %llu, simulation start to GPU end %.1f ms, GPU frame %.1f ms (mean of %u frames)",
+                        static_cast<unsigned long long>(frame), sum / n / 1000.0, gpu / n / 1000.0, n);
+        }
+    }
+}
+
+void Rhi::D3D12::Streamline::Mark(LatencyMarker marker, uint64_t frame)
+{
+    if (!m_pcl)
+        return; // VERIFIED_NOOP: the PC Latency plugin did not load (logged at start)
+    static constexpr sl::PCLMarker kMarkers[] = {sl::PCLMarker::eSimulationStart,   sl::PCLMarker::eSimulationEnd,
+                                                 sl::PCLMarker::eRenderSubmitStart, sl::PCLMarker::eRenderSubmitEnd,
+                                                 sl::PCLMarker::ePresentStart,      sl::PCLMarker::ePresentEnd};
+    sl::FrameToken* token = m_state->Token(frame);
+    const sl::Result r = token != nullptr ? m_state->pcl_marker(kMarkers[size_t(marker)], *token) : sl::Result::eErrorInvalidParameter;
+    if (r != sl::Result::eOk && m_state->failures++ < 8)
+        LOG_GPU(WARN, "Reflex: slPCLSetMarker %u failed (%s)", unsigned(marker), ResultName(r));
 }
 
 namespace
@@ -273,9 +370,8 @@ namespace
 
         bool Dispatch(ID3D12GraphicsCommandList* list, const Rhi::D3D12::UpscaleResources& r, const Rhi::UpscaleParams& p) override
         {
-            sl::FrameToken* token = nullptr;
-            const uint32_t index = r.frame_index;
-            if (m_s.frame_token(token, &index) != sl::Result::eOk || token == nullptr)
+            sl::FrameToken* token = m_s.Token(p.frame);
+            if (token == nullptr)
                 return Fail("slGetNewFrameToken failed");
 
             static const Rhi::UpscaleCamera kNoCamera = []
@@ -391,6 +487,21 @@ bool Rhi::D3D12::Streamline::Upgrade(void** object)
 {
     (void)object;
     return false;
+}
+
+void Rhi::D3D12::Streamline::SetReflexMode(LowLatencyMode mode)
+{
+    (void)mode; // VERIFIED_NOOP: never created without the SDK
+}
+
+void Rhi::D3D12::Streamline::Sleep(uint64_t frame)
+{
+    (void)frame; // VERIFIED_NOOP: never created without the SDK
+}
+
+void Rhi::D3D12::Streamline::Mark(LatencyMarker marker, uint64_t frame)
+{
+    (void)marker, (void)frame; // VERIFIED_NOOP: never created without the SDK
 }
 
 std::unique_ptr<Rhi::D3D12::UpscalerBackend> Rhi::D3D12::CreateDlssUpscaler(Streamline* streamline, const UpscalerDesc& desc)

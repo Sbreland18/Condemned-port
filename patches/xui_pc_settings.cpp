@@ -83,7 +83,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 14> g_rows = {{
+    std::array<Row, 15> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -93,6 +93,7 @@ namespace
         {kPcPage, "PC_Aspect", "AspectRatio", true, {}},
         {kPcPage, "PC_PerfOverlay", "PerformanceOverlay", false, {}},
         {kEffectsPage, "FX_Upscaler", "Upscaler", true, {}},
+        {kEffectsPage, "FX_Reflex", "Reflex", true, {}},
         {kEffectsPage, "FX_HeadBob", "HeadBob", false, {}},
         {kEffectsPage, "FX_CameraShake", "CameraShake", false, {}},
         {kEffectsPage, "FX_DamageBlur", "DamageBlur", false, {}},
@@ -140,6 +141,12 @@ namespace
                       : c.upscaler == Port::Config::Upscaler::Xess ? "xess"
                       : c.upscaler == Port::Config::Upscaler::Dlss ? "dlss"
                                                                    : "off";
+        }
+        else if (strcmp(row.setting, "Reflex") == 0)
+        {
+            // Offered on every GPU; on others than NVIDIA's it has no effect (logged).
+            ch = {{"Off", "off"}, {"On", "on"}, {"On + Boost", "boost"}};
+            current = c.reflex == Port::Config::Reflex::On ? "on" : c.reflex == Port::Config::Reflex::Boost ? "boost" : "off";
         }
         else
         {

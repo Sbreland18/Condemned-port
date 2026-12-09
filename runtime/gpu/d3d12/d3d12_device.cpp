@@ -591,10 +591,28 @@ float4 main(V i) : SV_Target
             Use(depth, read);
             Use(motion, read);
             Use(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            const bool ok = backend.Dispatch(
-                m_list.Get(), {colour.resource.Get(), depth.resource.Get(), motion.resource.Get(), output.resource.Get(), m_present_index}, p);
+            const bool ok = backend.Dispatch(m_list.Get(), {colour.resource.Get(), depth.resource.Get(), motion.resource.Get(), output.resource.Get()}, p);
             BindRootState();
             return ok;
+        }
+
+        bool LowLatencyAvailable() const override { return m_streamline != nullptr && m_streamline->ReflexAvailable(); }
+        void SetLowLatency(Rhi::LowLatencyMode mode) override
+        {
+            if (m_streamline != nullptr)
+                m_streamline->SetReflexMode(mode);
+        }
+        void LatencySleep(uint64_t frame) override
+        {
+            if (m_streamline != nullptr)
+                m_streamline->Sleep(frame);
+        }
+        void MarkLatency(Rhi::LatencyMarker marker, uint64_t frame) override
+        {
+            if (marker == Rhi::LatencyMarker::RenderSubmitEnd)
+                m_latency_frame = frame;
+            if (m_streamline != nullptr)
+                m_streamline->Mark(marker, frame);
         }
 
         bool QueryVideoMemory(uint64_t& used, uint64_t& budget) override
@@ -661,9 +679,13 @@ float4 main(V i) : SV_Target
             m_open = false;
             ID3D12CommandList* lists[] = {m_list.Get()};
             m_queue->ExecuteCommandLists(1, lists);
+            const uint64_t latency_frame = m_latency_frame.load();
+            if (m_streamline != nullptr)
+                m_streamline->Mark(Rhi::LatencyMarker::PresentStart, latency_frame);
             const HRESULT result =
                 m_swap_chain->Present(sync_interval, sync_interval == 0 && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
-            ++m_present_index;
+            if (m_streamline != nullptr)
+                m_streamline->Mark(Rhi::LatencyMarker::PresentEnd, latency_frame);
             Frame& f = m_frames[m_frame_slot];
             f.fence_value = ++m_fence_counter;
             m_queue->Signal(m_fence.Get(), f.fence_value);
@@ -2232,7 +2254,7 @@ float4 main(V i) : SV_Target
         std::unique_ptr<Rhi::Texture> m_overlay_target;
         ComPtr<ID3D12PipelineState> m_overlay_blit;
         ComPtr<IDXGIAdapter3> m_adapter3; // video memory queries
-        uint32_t m_present_index = 0;
+        std::atomic<uint64_t> m_latency_frame{0}; // the frame of the last RenderSubmitEnd: the one presented next
         // NVIDIA Streamline, when loaded (declared last: destroyed explicitly in ~D3D12Device);
         // m_sl_device is its proxy of m_device, used only to create m_queue.
         ComPtr<ID3D12Device> m_sl_device;

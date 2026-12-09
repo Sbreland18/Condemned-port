@@ -127,6 +127,24 @@ void Presenter::SetCaptures(const std::string& prefix, std::vector<double> secon
     m_capture_seconds = std::move(seconds);
 }
 
+// Game thread, inside VdSwap: frame `index`'s simulation ends; the Reflex setting is applied
+// (here, the thread that also sleeps); Reflex may wait; the next frame's simulation starts.
+void Presenter::OnSwapIssued(uint64_t index)
+{
+    const auto reflex = Port::Config::Get().reflex;
+    m_device->MarkLatency(Rhi::LatencyMarker::SimulationEnd, index);
+    if (!m_reflex_set || reflex != m_reflex)
+    {
+        m_reflex_set = true;
+        m_reflex = reflex;
+        m_device->SetLowLatency(reflex == Port::Config::Reflex::On      ? Rhi::LowLatencyMode::On
+                                : reflex == Port::Config::Reflex::Boost ? Rhi::LowLatencyMode::Boost
+                                                                        : Rhi::LowLatencyMode::Off);
+    }
+    m_device->LatencySleep(index + 1);
+    m_device->MarkLatency(Rhi::LatencyMarker::SimulationStart, index + 1);
+}
+
 void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
 {
     if (!m_capture_seconds.empty() &&
@@ -140,6 +158,7 @@ void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
     m_overlay->OnFrame(SDL_GetTicksNS());
     // VSync on (graphics.ini): present on the host's vertical blank, like the console's swap.
     // Off: at once (tearing where supported).
+    m_device->MarkLatency(Rhi::LatencyMarker::RenderSubmitEnd, swap.index);
     if (m_device->EndFrame(frame, Port::Config::Get().vsync ? 1 : 0))
     {
         const uint64_t n = m_presented.fetch_add(1) + 1;

@@ -851,7 +851,7 @@ frame. At native resolution it runs DLAA.
   SHA-256s.
   - Files kept: the headers, the NVIDIA-signed `sl.interposer.dll`, `sl.common.dll` and
     `sl.dlss.dll`, `nvngx_dlss.dll` (DLSS 310.9.16), and the licence files.
-  - The Reflex DLLs are fetched for the next step.
+  - The Reflex DLLs are used by NVIDIA Reflex, below.
   - They go into the git-ignored `runtime/thirdparty/streamline/`. Spencer accepted the
     NVIDIA RTX SDKs License before the download; see `docs/third-party-licenses.md`.
 - **Loading (`d3d12_streamline.cpp`).** Streamline loads only on an NVIDIA adapter (vendor
@@ -859,7 +859,7 @@ frame. At native resolution it runs DLAA.
   - The interposer's signatures are checked by full path (`sl::security::verifyEmbeddedSignature`)
     before it is loaded from the executable's folder.
   - `slInit` uses manual hooking, frame-based tagging and no over-the-air updates. The
-    plugins load from the executable's folder; only DLSS is requested for now.
+    plugins load from the executable's folder. DLSS, Reflex and PCL are requested.
   - `slSetD3DDevice` is given the native device.
   - On anything else, or with `--no-streamline`, the backend runs as before, and the log says
     why.
@@ -906,4 +906,60 @@ frame. At native resolution it runs DLAA.
 - **Menu.** In PC Settings > Graphics, the Upscaler list went from Off through AMD FSR and
   Intel XeSS to NVIDIA DLSS. Each change was saved and switched the upscaler live; the log
   shows each one created in turn.
+- **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.
+
+## NVIDIA Reflex (Streamline SDK v2.14.16)
+
+Reflex Low Latency and PC Latency (PCL) markers come from the same Streamline instance as
+DLSS (`d3d12_streamline.cpp`). Their DLLs, `sl.reflex.dll` and `sl.pcl.dll`, are copied next
+to the executable.
+
+- **Markers** (`Rhi::LatencyMarker`). The frame is the VdSwap number, which is also DLSS's
+  frame token.
+  - Simulation start / end: the title's thread, inside VdSwap (`Video::SetSwapIssuedHandler`,
+    `Presenter::OnSwapIssued`). Swap n ends frame n's simulation and starts frame n + 1's.
+  - Render submit start: the command processor's first packet of a frame.
+  - Render submit end: the presenter, before the device's `EndFrame`.
+  - Present start / end: around `IDXGISwapChain::Present` in the device. They carry the frame
+    of the last render submit end.
+- **Sleep.** `slReflexSleep(n + 1)` runs on the title's thread inside VdSwap, before frame
+  n + 1's simulation starts. That is where Reflex holds back the CPU so it does not run ahead
+  of the GPU.
+  - As Streamline's Reflex guide asks, the sleep and the markers run whatever the mode.
+  - `slReflexSetOptions` is called once at start-up (Off) and again from the same thread
+    whenever the setting changes.
+- **Setting.** `graphics.ini` `Reflex = off | on | boost`, default `on` (NVIDIA's checklist).
+  The menu row is "NVIDIA Reflex" on PC Settings > Graphics: Off, On, On + Boost. It is
+  applied at the next swap.
+  - On other GPUs, and with `--no-streamline`, the device's latency calls are documented
+    no-ops.
+- **Latency report.** Every 3000 frames the driver's report is logged: simulation start to
+  GPU end, and GPU frame time, averaged over its 64 frames.
+- **Not done yet:**
+  - The PCL ping message (`statsWindowMessage`, for NVIDIA's Reflex Test Utility): SDL owns
+    the message loop.
+  - The Reflex Flash Indicator (`eTriggerFlash` on left clicks).
+  - Hiding the menu row on GPUs without Low Latency (the RTX UI guidelines).
+
+### Verification
+
+- **Startup on the RTX 3080 Ti.** The log has `Streamline: Reflex loaded (Low Latency
+  available), PC Latency markers on`, then `Reflex: On`. In gameplay there are no warnings:
+  every marker and sleep was accepted.
+- **Driver latency report, 175 s of standing in the first level.** The means are over 64
+  frames at frames 3000 to 15000.
+
+  | VSync | Reflex | Simulation start to GPU end | GPU frame |
+  | --- | --- | --- | --- |
+  | On (60 Hz) | On | 36.1 / 35.7 / 44.4 / 52.4 / 51.2 ms | 6.9 to 16.7 ms |
+  | On (60 Hz) | Off | 35.2 / 35.7 / 45.6 / 53.0 / 51.7 ms | 7.0 to 16.8 ms |
+  | Off | On | 24.9 ms at frame 9000 | 6.3 ms |
+  | Off | Off | 23.7 ms at frame 9000 | 5.9 ms |
+
+  The same within noise. The game is bound by its own (recompiled) game thread, with the GPU
+  busy about 6 ms a frame, so the CPU never runs ahead of the GPU and there is no queue for
+  Reflex to remove. Reflex's gain shows when the GPU is the limit, for example with heavier
+  rendering later (path tracing). Frame rates were the same with it on and off.
+- **Menu.** Right on the "NVIDIA Reflex" row went On to On + Boost; Left went back to On,
+  then to Off. Each change was saved and applied at once.
 - **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.

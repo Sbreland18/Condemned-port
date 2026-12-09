@@ -234,6 +234,7 @@ private:
     bool m_scene_resolved = false;     // the scene colour is resolved across the whole width
     mutable int m_scene_camera = -1; // this frame: -1 not known yet, 0 none, 1 has one
     uint64_t m_last_swap = 0;        // index of the last swap (the frame drawn now is the next)
+    bool m_frame_started = false;    // a packet of the next frame was executed (RenderSubmitStart marked)
     SceneBuffers m_scene;
 
     // Temporal upscaler (graphics.ini Upscaler, PC Settings > Upscaler). Once the scene colour

@@ -605,6 +605,7 @@ PC_NOTE = '* Applies after restarting the game'
 # own effects, each on or off (patches/post_fx.cpp).
 FX_ROWS = [
     ('FX_Upscaler', 'list', 'Upscaler'),
+    ('FX_Reflex', 'list', 'NVIDIA Reflex'),
     ('FX_HeadBob', 'check', 'Head bob'),
     ('FX_CameraShake', 'check', 'Camera kick when hit'),
     ('FX_DamageBlur', 'check', 'Blur when hit'),
