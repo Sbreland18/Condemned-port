@@ -51,6 +51,10 @@ namespace
     constexpr uint32_t kDepthStencilViewCount = 64;
     constexpr uint32_t kShaderViewCount = 16384;        // bindless texture views
     constexpr uint32_t kOverlayViewCount = 16;          // the heap's last views: Dear ImGui's textures
+    // Before them, per frame in flight: views made for each fixed-binding dispatch (DispatchFixed).
+    constexpr uint32_t kFixedViewCount = 512;
+    constexpr uint32_t kFixedViewBase = kShaderViewCount - kOverlayViewCount - kFixedViewCount * kFramesInFlight;
+    constexpr uint32_t kBindlessViewLimit = kFixedViewBase; // views TextureIndex and outputs hand out
     constexpr uint32_t kSamplerCount = 256;
     constexpr uint32_t kRenderTargetViewCount = 256;    // back buffers + render target textures
 
@@ -154,6 +158,12 @@ namespace
         case Rhi::Format::BC3_UNORM: return DXGI_FORMAT_BC3_UNORM;
         case Rhi::Format::BC5_UNORM: return DXGI_FORMAT_BC5_UNORM;
         case Rhi::Format::D32_FLOAT_S8: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        case Rhi::Format::R8_UINT: return DXGI_FORMAT_R8_UINT;
+        case Rhi::Format::R16_FLOAT: return DXGI_FORMAT_R16_FLOAT;
+        case Rhi::Format::R16_UNORM: return DXGI_FORMAT_R16_UNORM;
+        case Rhi::Format::R16_UINT: return DXGI_FORMAT_R16_UINT;
+        case Rhi::Format::R16G16B16A16_UNORM: return DXGI_FORMAT_R16G16B16A16_UNORM;
+        case Rhi::Format::R16G16B16A16_SNORM: return DXGI_FORMAT_R16G16B16A16_SNORM;
         case Rhi::Format::Unknown: break;
         }
         return DXGI_FORMAT_UNKNOWN;
@@ -379,6 +389,8 @@ float4 main(V i) : SV_Target
     {
     public:
         ComPtr<ID3D12PipelineState> state;
+        ComPtr<ID3D12RootSignature> root; // fixed bindings (CreateFixedComputePipeline) only
+        uint32_t textures = 0, storage_textures = 0;
     };
 
     // Compute root parameters (Rhi::ComputeBindings).
@@ -649,6 +661,7 @@ float4 main(V i) : SV_Target
                     width = m_backend->render_size[0], height = m_backend->render_size[1];
             }
             bool Dispatch(const Rhi::UpscaleParams& p) override { return m_owner.DispatchUpscaler(*m_backend, p); }
+            bool RayReconstruction() const override { return m_backend->ray_reconstruction; }
 
         private:
             D3D12Device& m_owner;
@@ -690,7 +703,20 @@ float4 main(V i) : SV_Target
             Use(depth, read);
             Use(motion, read);
             Use(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            const bool ok = backend.Dispatch(m_list.Get(), {colour.resource.Get(), depth.resource.Get(), motion.resource.Get(), output.resource.Get()}, p);
+            Rhi::D3D12::UpscaleResources r{colour.resource.Get(), depth.resource.Get(), motion.resource.Get(), output.resource.Get()};
+            if (backend.ray_reconstruction)
+            {
+                if (p.diffuse_albedo == nullptr || p.specular_albedo == nullptr || p.normal_roughness == nullptr)
+                    return false;
+                D3D12Texture* guides[3] = {&static_cast<D3D12Texture&>(*p.diffuse_albedo), &static_cast<D3D12Texture&>(*p.specular_albedo),
+                                           &static_cast<D3D12Texture&>(*p.normal_roughness)};
+                for (D3D12Texture* g : guides)
+                    Use(*g, read);
+                r.diffuse_albedo = guides[0]->resource.Get();
+                r.specular_albedo = guides[1]->resource.Get();
+                r.normal_roughness = guides[2]->resource.Get();
+            }
+            const bool ok = backend.Dispatch(m_list.Get(), r, p);
             BindRootState();
             return ok;
         }
@@ -1743,7 +1769,7 @@ float4 main(V i) : SV_Target
                 }
                 if (out->uav < 0)
                 {
-                    if (m_srv_next >= kShaderViewCount - kOverlayViewCount && m_free_srv.empty())
+                    if (m_srv_next >= kBindlessViewLimit && m_free_srv.empty())
                     {
                         LOG_GPU(ERROR, "D3D12: out of descriptor slots for a compute output");
                         return;
@@ -1759,6 +1785,154 @@ float4 main(V i) : SV_Target
             m_list->SetPipelineState(static_cast<D3D12ComputePipeline&>(pipeline).state.Get());
             m_list->Dispatch(x, y, z);
             m_current_pipeline = nullptr; // the next draw sets its graphics pipeline again
+        }
+
+        std::unique_ptr<Rhi::ComputePipeline> CreateFixedComputePipeline(const Rhi::FixedComputeDesc& desc, std::string& error) override
+        {
+            if (desc.dxil == nullptr || desc.dxil_size == 0 || desc.sampler_count > 4 ||
+                desc.textures + desc.storage_textures > kFixedViewCount)
+            {
+                error = "unsupported fixed-binding pipeline";
+                return nullptr;
+            }
+            D3D12_DESCRIPTOR_RANGE ranges[2]{};
+            UINT range_count = 0;
+            if (desc.textures != 0)
+            {
+                D3D12_DESCRIPTOR_RANGE& r = ranges[range_count++];
+                r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                r.NumDescriptors = desc.textures;
+                r.BaseShaderRegister = desc.resources_register;
+                r.RegisterSpace = desc.resources_space;
+                r.OffsetInDescriptorsFromTableStart = 0;
+            }
+            if (desc.storage_textures != 0)
+            {
+                D3D12_DESCRIPTOR_RANGE& r = ranges[range_count++];
+                r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                r.NumDescriptors = desc.storage_textures;
+                r.BaseShaderRegister = desc.resources_register;
+                r.RegisterSpace = desc.resources_space;
+                r.OffsetInDescriptorsFromTableStart = desc.textures;
+            }
+            D3D12_ROOT_PARAMETER params[2]{};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            params[0].Descriptor.ShaderRegister = desc.constants_register;
+            params[0].Descriptor.RegisterSpace = desc.constants_space;
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1].DescriptorTable.NumDescriptorRanges = range_count;
+            params[1].DescriptorTable.pDescriptorRanges = ranges;
+            D3D12_STATIC_SAMPLER_DESC samplers[4]{};
+            for (uint32_t i = 0; i < desc.sampler_count; i++)
+            {
+                D3D12_STATIC_SAMPLER_DESC& s = samplers[i];
+                s.Filter = desc.sampler_linear[i] ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_POINT;
+                s.AddressU = s.AddressV = s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+                s.MaxLOD = D3D12_FLOAT32_MAX;
+                s.ShaderRegister = desc.samplers_register + i;
+                s.RegisterSpace = desc.samplers_space;
+            }
+            D3D12_ROOT_SIGNATURE_DESC rs{};
+            rs.NumParameters = range_count != 0 ? 2 : 1;
+            rs.pParameters = params;
+            rs.NumStaticSamplers = desc.sampler_count;
+            rs.pStaticSamplers = samplers;
+            auto p = std::make_unique<D3D12ComputePipeline>();
+            ComPtr<ID3DBlob> blob, errors;
+            if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+                !Check(m_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&p->root)),
+                       "CreateRootSignature (fixed compute)"))
+            {
+                error = errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "CreateRootSignature failed";
+                return nullptr;
+            }
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = p->root.Get();
+            pd.CS = {desc.dxil, desc.dxil_size};
+            if (!Check(m_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&p->state)), "CreateComputePipelineState (fixed)"))
+            {
+                error = "CreateComputePipelineState failed";
+                return nullptr;
+            }
+            p->state->SetName(Widen(desc.name).c_str());
+            p->textures = desc.textures;
+            p->storage_textures = desc.storage_textures;
+            return p;
+        }
+
+        void DispatchFixed(Rhi::ComputePipeline& pipeline, const Rhi::FixedComputeBindings& bindings, uint32_t x, uint32_t y,
+                           uint32_t z) override
+        {
+            auto& p = static_cast<D3D12ComputePipeline&>(pipeline);
+            if (p.root == nullptr || !EnsureOpen())
+                return;
+            const uint32_t count = p.textures + p.storage_textures;
+            if (bindings.texture_count != p.textures || bindings.storage_count != p.storage_textures)
+            {
+                LOG_GPU(ERROR, "D3D12: a fixed-binding dispatch got %u textures and %u storage textures for %u and %u",
+                        bindings.texture_count, bindings.storage_count, p.textures, p.storage_textures);
+                return;
+            }
+            if (m_fixed_views_used + count > kFixedViewCount)
+            {
+                if (!m_fixed_views_full)
+                    LOG_GPU(ERROR, "D3D12: more than %u views for fixed-binding dispatches in a frame; the rest are skipped",
+                            kFixedViewCount);
+                m_fixed_views_full = true;
+                return;
+            }
+            m_current_rt = m_current_rt2 = m_current_depth = nullptr;
+            TransitionPending();
+            const uint32_t first = kFixedViewBase + m_frame_slot * kFixedViewCount + m_fixed_views_used;
+            for (uint32_t i = 0; i < count; i++)
+            {
+                const bool storage = i >= p.textures;
+                auto* t = static_cast<D3D12Texture*>(storage ? bindings.storage[i - p.textures] : bindings.textures[i]);
+                if (t == nullptr || t->kind != Rhi::TextureKind::Texture2D)
+                {
+                    LOG_GPU(ERROR, "D3D12: a fixed-binding dispatch's resource %u is missing", i);
+                    return;
+                }
+            }
+            for (uint32_t i = 0; i < count; i++)
+            {
+                const bool storage = i >= p.textures;
+                auto* t = static_cast<D3D12Texture*>(storage ? bindings.storage[i - p.textures] : bindings.textures[i]);
+                const D3D12_CPU_DESCRIPTOR_HANDLE h = CpuHandle(m_srv_heap.Get(), m_srv_size, first + i);
+                if (storage)
+                {
+                    Use(*t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    m_device->CreateUnorderedAccessView(t->resource.Get(), nullptr, nullptr, h);
+                }
+                else
+                {
+                    Use(*t, kShaderResourceState);
+                    m_device->CreateShaderResourceView(t->resource.Get(), nullptr, h);
+                }
+            }
+            m_fixed_views_used += count;
+            // The dispatches before may have written what this one reads or writes.
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            m_list->ResourceBarrier(1, &uav);
+            m_list->SetComputeRootSignature(p.root.Get());
+            if (bindings.constants_size != 0)
+            {
+                Upload u;
+                if (!Allocate(bindings.constants_size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, u))
+                    return;
+                memcpy(u.cpu, bindings.constants, bindings.constants_size);
+                m_list->SetComputeRootConstantBufferView(0, u.gpu);
+            }
+            else
+                m_list->SetComputeRootConstantBufferView(0, m_frames[m_frame_slot].upload_gpu);
+            if (count != 0)
+                m_list->SetComputeRootDescriptorTable(1, {m_srv_heap->GetGPUDescriptorHandleForHeapStart().ptr + uint64_t(first) * m_srv_size});
+            m_list->SetPipelineState(p.state.Get());
+            m_list->Dispatch(x, y, z);
+            m_current_pipeline = nullptr; // the next draw sets its graphics pipeline again
+            // As BindRootState: no bindings of this pipeline's views stay for later draws to check.
+            m_list->SetComputeRootSignature(m_compute_root != nullptr ? m_compute_root.Get() : m_root_signature.Get());
         }
 
         void SetColorMatrix(const float* matrix) override
@@ -1936,7 +2110,7 @@ float4 main(V i) : SV_Target
             for (const auto& [s, index] : t.views)
                 if (s == swizzle)
                     return index;
-            if (m_srv_next >= kShaderViewCount - kOverlayViewCount && m_free_srv.empty())
+            if (m_srv_next >= kBindlessViewLimit && m_free_srv.empty())
             {
                 LOG_GPU(ERROR, "D3D12: out of bindless texture views");
                 return 0;
@@ -2731,6 +2905,7 @@ float4 main(V i) : SV_Target
                 m_list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, m_frame_slot * 2);
             f.upload_used = 0;
             f.overflow.clear();
+            m_fixed_views_used = 0;
             m_open = true;
             PIXBeginEvent(m_list.Get(), "Frame");
             m_raster_ray = {}; // set again by the frame that uses them (SetRasterRayBindings)
@@ -3255,6 +3430,8 @@ float4 main(V i) : SV_Target
         // Overlay (Dear ImGui).
         bool m_overlay_ready = false;
         uint32_t m_overlay_views = 0; // bit n: view kShaderViewCount - kOverlayViewCount + n in use
+        uint32_t m_fixed_views_used = 0; // this frame's, from kFixedViewBase + m_frame_slot * kFixedViewCount
+        bool m_fixed_views_full = false;
         ImDrawData* m_overlay_data = nullptr;
         std::unique_ptr<Rhi::Texture> m_overlay_target;
         ComPtr<ID3D12PipelineState> m_overlay_blit;

@@ -756,10 +756,103 @@ Level 1 alley, the lamp at the taped doorway:
 
 - **Only directly lit hits.** One bounce of the engine's lights, as RtGi: no multi-bounce and
   no emissive surfaces.
-- **No denoiser.** Little noise is left at this sample count, but a moving camera's newly seen
-  pixels start with one sample. NRD / Ray Reconstruction come with the denoiser milestone
-  (its downloads need approval).
+- **Denoising.** Little noise is left at this sample count, but a moving camera's newly seen
+  pixels start with one sample. The denoisers below now handle that.
 - **ReSTIR DI.** Direct light still comes from the engine (or the traced shadows); with a
   handful of lights a scene, there is nothing for ReSTIR DI to resample yet.
 - **Cached geometry.** The bounce rays need the hit's texture, so they see the frame's own
   geometry only, not the static geometry cache. The visibility rays see both.
+
+## Denoising (`RtNrd`, `RtRayReconstruction`)
+
+ReSTIR's bounce light goes through a denoiser. DLSS Ray Reconstruction is used on GeForce RTX
+GPUs when DLSS is the upscaler. NVIDIA's NRD (ReBLUR, diffuse) is used everywhere else. Both
+are on by default:
+
+- `RtNrd = on`: PC Settings > Ray tracing > Denoiser (NRD).
+- `RtRayReconstruction = on`: PC Settings > Ray tracing > DLSS Ray Reconstruction.
+
+Both apply only with RtGi and RtRestir. With both off, the resolve's output is applied as
+before.
+
+### NRD ReBLUR
+
+- **Build.** NRD v4.18.0 is built from source as a static library: clang-cl and Ninja, NRI off,
+  DXIL shaders only. `tools/fetch_sdks.py` fetches it, pinned; see
+  `docs/third-party-licenses.md`. A build without it logs why and skips the denoiser.
+- **RHI.** NRD's shaders have their own fixed register layout, which the bindless compute
+  path cannot run. The RHI gained `CreateFixedComputePipeline` and `DispatchFixed`, with a
+  per-pipeline root signature: a CBV, an SRV/UAV table and clamp samplers. Their descriptors
+  come from a per-frame block at the end of the shader-visible heap (512 a frame), so the
+  bindless table stops below it. It also gained the formats NRD's pools use (R8/R16 variants,
+  RGBA16 UNORM/SNORM).
+- **Per tile.** The GI query runs once per predicated tile (three on the 1728x720 ultrawide
+  frame), and each tile's light is applied before the next tile is drawn. So each tile has its
+  own NRD instance (`RtScene::NrdTileFor`, at most six; stale ones are dropped). Each tile
+  gets its own inputs and an off-centre projection for its rectangle. A tile not seen in the
+  previous frame restarts its history.
+- **Inputs** (written by the resolve pass, built with `RESTIR_NRD`; marker "ReSTIR GI:
+  spatial reuse and NRD inputs"):
+  - motion: previous minus current position, in the tile's uv;
+  - normal with roughness 1, packed by NRD's own front end (R10G10B10A2);
+  - positive view depth, with 1e7 where there is no surface;
+  - the irradiance (before the texture is applied) with the normalised hit distance.
+  The matrices are column-major and eye-relative. Their row lengths are logged once as a
+  rigidity check; the result was 1.0000.
+- **After.** "NRD ReBLUR: diffuse" (one marker per NRD pass) runs the denoiser, then "NRD
+  ReBLUR: composite" multiplies the denoised irradiance by the texture into the GI output. The
+  rest of the GI's apply step is unchanged.
+
+### DLSS Ray Reconstruction
+
+Streamline's `sl.dlss_d` plugin and `nvngx_dlssd.dll` come from the same pinned Streamline
+release as DLSS.
+
+- **When.** With Upscaler = dlss, RtGi, RtRestir and RtRayReconstruction all on, the upscaler is
+  made as Ray Reconstruction (`UpscalerDesc::ray_reconstruction`). It is used only if
+  Streamline reports the feature; otherwise, or if it fails to start, Super Resolution is
+  used instead (logged).
+- **Instead of NRD.** The GI query then carries `guides`. The resolve skips NRD and also writes
+  RR's guides for the whole frame: diffuse albedo, specular albedo (4%) and world normal with
+  roughness 1, packed. The marker is "ReSTIR GI: spatial reuse, resolve and Ray Reconstruction
+  guides".
+- **At the upscale.** `UpscaleScene` fetches the guides (`SceneObserver::GetRayReconstructionGuides`)
+  and tags them as albedo, specular albedo and normal-roughness. Streamline's DLSS-D options
+  get the camera's world-to-view and view-to-world each frame. A frame without guides (no GI
+  drawn yet) is not upscaled; this is logged once.
+
+### Verification
+
+Level 1 alley, the lamp at the taped doorway (RTX 3080 Ti, driver's DLSS 310.9.16):
+
+- **NRD, GI term alone.** A temporary build output only the GI term (since reverted). NRD off
+  against NRD on at 160–161 s:
+
+  | Region | Mean brightness, off → on | Change between frames, off → on |
+  |---|---|---|
+  | Lit floor | 113.6 → 113.4 (same detail) | 0.345 → 0.095 |
+  | Dim floor | — | 0.045 → 0.004 |
+
+  - The brick wall's changes are the flashing police light.
+  - No seams at the tile edges.
+- **NRD cost.** Reflex GPU frame time 14.4–14.8 ms without NRD, 15.0 ms with it: about
+  +0.3 ms.
+- **Ray Reconstruction.** The log shows "DLSS Ray Reconstruction 310.9.16 available" and the
+  upscaler made as Ray Reconstruction (DLAA, 1728x720). The first frame before any GI is not
+  upscaled, as designed; every frame from the first GI query on is. The picture at 160 s
+  shows the bounce light at the doorway with no artefacts. GPU frame time at frames 9000 /
+  12000 was 22.1 / 18.5 ms with RR, against 22.4 / 18.1 ms with DLSS and NRD: the same,
+  within noise.
+- **Debug layer.** GPU-based validation shows no new messages with NRD, or with RR.
+- **Tests.** ctest 8/8.
+
+### Limits
+
+- **Diffuse only.** ReBLUR denoises the bounce light. Reflections and shadows are not denoised
+  (one ray a pixel each, already clean at these counts).
+- **Guides.** The specular albedo is a constant dielectric 4%, and roughness is 1, until PBR
+  material overrides supply real values.
+- **Ray Reconstruction denoises the whole frame**, including the rasterised lighting, so the
+  picture is a little softer than with Super Resolution. Turn it off to compare.
+- **FSR Ray Regeneration** needs an AMD SDK not yet fetched. On AMD and Intel GPUs, NRD is the
+  denoiser.

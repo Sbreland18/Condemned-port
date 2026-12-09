@@ -23,6 +23,7 @@
 //            kept stays in the structures when it is off screen
 
 #include "rhi.h"
+#include "rt_denoiser.h"
 #include "scene_capture.h"
 
 #include <memory>
@@ -42,6 +43,8 @@ public:
     void SetStaticCache(bool on) { m_static_cache = on; }
     // ReSTIR GI for TraceIndirect (below; graphics.ini RtRestir).
     void SetRestir(bool on) { m_restir = on; }
+    // NRD ReBLUR on ReSTIR GI's light (below; graphics.ini RtNrd).
+    void SetNrd(bool on) { m_nrd = on; }
 
     Rhi::Texture* OnSceneCaptured(const CapturedScene& scene) override;
     // Ray-traced shadows: rays from each pixel of the rectangle to the light, through the last
@@ -56,6 +59,9 @@ public:
     // Ray-traced reflections from the scene's pixel shaders (xenos_shader_common.h): the last
     // frame's structures, vertices and hit table.
     bool ReflectionBindings(const ReflectionQuery& query, Rhi::RasterRayBindings& bindings) override;
+    // DLSS Ray Reconstruction's guides, written by TraceIndirect (ReSTIR's resolve) for queries
+    // with guides set.
+    bool GetRayReconstructionGuides(uint32_t width, uint32_t height, RayReconstructionGuides& out) override;
 
 private:
     Rhi::Texture* DrawDebugView(const CapturedScene& scene);
@@ -112,6 +118,26 @@ private:
     uint64_t m_restir_frame = UINT64_MAX; // m_frames at the last query
     bool m_restir_history = false;      // the other set holds the last frame's reservoirs
     Video::SceneCamera m_restir_camera, m_restir_camera_prev; // of m_restir_frame, and of the frame before
+    // NRD ReBLUR (docs/phase5-rt.md "Denoising"): the resolve pass writes NRD's inputs for the
+    // query's rectangle, NrdDiffuse denoises them, and a composite pass applies the textures.
+    // One denoiser per rectangle (the frame's tiles), each with its own history; those not
+    // queried for kNrdTileFrames frames are freed.
+    static constexpr uint32_t kNrdTiles = 6;
+    static constexpr uint64_t kNrdTileFrames = 120;
+    struct NrdTile
+    {
+        uint32_t rect[4] = {};
+        uint32_t width = 0, height = 0; // of the depth it is a part of
+        std::unique_ptr<NrdDiffuse> nrd;
+        uint64_t frame = UINT64_MAX;    // m_frames when it last ran
+    };
+    NrdTile* NrdTileFor(const uint32_t (&rect)[4], uint32_t width, uint32_t height);
+    std::vector<NrdTile> m_nrd_tiles;
+    TracePass m_restir_resolve_nrd, m_nrd_composite;
+    // DLSS Ray Reconstruction (TraceQuery::guides): the resolve also writes its guides.
+    TracePass m_restir_resolve_rr;
+    std::unique_ptr<Rhi::Texture> m_rr_albedo, m_rr_normal, m_rr_specular;
+    bool m_nrd = false, m_nrd_failed = false, m_nrd_checked = false;
     // Static geometry cache (docs/phase5-rt.md "Static geometry cache"). The frame's BVH holds
     // only what the camera drew, so geometry off screen casts no shadow. Every frame a compute
     // pass finds each captured draw's world bounds, read back a few frames later. A draw whose

@@ -65,6 +65,17 @@ struct TraceQuery
     Rhi::Rect rect;                 // the pixels to trace, in depth's pixels
     Video::SceneCamera camera;      // this frame's
     float clip_to_world[16] = {};   // this frame's clip to eye-relative world
+    // TraceIndirect: the frame is upscaled by DLSS Ray Reconstruction, which denoises the
+    // light itself and needs its guides (SceneObserver::RayReconstructionGuides) for the rectangle.
+    bool guides = false;
+};
+
+// DLSS Ray Reconstruction's guides for the frame (Rhi::UpscaleParams), at the depth's size.
+struct RayReconstructionGuides
+{
+    Rhi::Texture* diffuse_albedo = nullptr;
+    Rhi::Texture* specular_albedo = nullptr;
+    Rhi::Texture* normal_roughness = nullptr;
 };
 
 // Ray-traced reflections: what the scene's pixel shaders that sample a cube map need to trace
@@ -104,6 +115,13 @@ public:
     virtual bool ReflectionBindings(const ReflectionQuery& query, Rhi::RasterRayBindings& bindings)
     {
         (void)query, (void)bindings;
+        return false;
+    }
+    // The guides TraceIndirect wrote for queries with guides set; false if there are none of
+    // the given size.
+    virtual bool GetRayReconstructionGuides(uint32_t width, uint32_t height, RayReconstructionGuides& out)
+    {
+        (void)width, (void)height, (void)out;
         return false;
     }
     // GPU thread, at the frame's swap, while its commands are still being recorded. Returns a

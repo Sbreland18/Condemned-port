@@ -16,6 +16,7 @@
 
 #include <sl.h>
 #include <sl_dlss.h>
+#include <sl_dlss_d.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
 #include <sl_security.h> // sl::security::verifyEmbeddedSignature (defined in the header: this file only)
@@ -162,7 +163,7 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
         return nullptr;
     }
 
-    static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureReflex, sl::kFeaturePCL};
+    static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureReflex, sl::kFeaturePCL};
     const wchar_t* plugin_paths[] = {s.folder.c_str()};
     sl::Preferences pref{};
     pref.showConsole = false;
@@ -198,6 +199,8 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
     info.deviceLUIDSizeInBytes = sizeof(luid);
     const sl::Result dlss = s.is_supported(sl::kFeatureDLSS, info);
     sl->m_dlss = dlss == sl::Result::eOk;
+    const sl::Result dlss_rr = s.is_supported(sl::kFeatureDLSS_RR, info);
+    sl->m_dlss_rr = dlss_rr == sl::Result::eOk;
     // Reflex and PC Latency: their functions once the device is set; slReflexSetOptions must
     // be called once even with Reflex off.
     void* fn = nullptr;
@@ -232,6 +235,11 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
                 version.versionNGX.build);
     else
         LOG_GPU(INFO, "Streamline: DLSS Super Resolution unavailable on this GPU (%s)", ResultName(dlss));
+    if (sl->m_dlss_rr && s.feature_version(sl::kFeatureDLSS_RR, version) == sl::Result::eOk)
+        LOG_GPU(INFO, "Streamline: DLSS Ray Reconstruction %u.%u.%u available", version.versionNGX.major, version.versionNGX.minor,
+                version.versionNGX.build);
+    else
+        LOG_GPU(INFO, "Streamline: DLSS Ray Reconstruction unavailable (%s)", ResultName(dlss_rr));
     return sl;
 }
 
@@ -317,20 +325,27 @@ void Rhi::D3D12::Streamline::Mark(LatencyMarker marker, uint64_t frame)
 
 namespace
 {
+    // DLSS Super Resolution, or with rr DLSS Ray Reconstruction (sl.dlss_d, nvngx_dlssd.dll):
+    // the same modes and inputs, plus the guides and the camera's view matrices.
     class DlssUpscaler final : public Rhi::D3D12::UpscalerBackend
     {
     public:
-        explicit DlssUpscaler(Rhi::D3D12::Streamline::State& s) : m_s(s) {}
+        DlssUpscaler(Rhi::D3D12::Streamline::State& s, bool rr) : m_s(s), m_feature(rr ? sl::kFeatureDLSS_RR : sl::kFeatureDLSS)
+        {
+            ray_reconstruction = rr;
+        }
 
         ~DlssUpscaler() override
         {
             // The owner waited for the GPU before destroying this.
             if (m_allocated)
-                m_s.free_resources(sl::kFeatureDLSS, m_viewport);
+                m_s.free_resources(m_feature, m_viewport);
         }
 
         bool Init(const Rhi::UpscalerDesc& desc)
         {
+            if (ray_reconstruction)
+                return InitRayReconstruction(desc);
             void* fn = nullptr;
             if (m_s.feature_function(sl::kFeatureDLSS, "slDLSSSetOptions", fn) != sl::Result::eOk || fn == nullptr)
             {
@@ -401,6 +416,64 @@ namespace
             return true;
         }
 
+        bool InitRayReconstruction(const Rhi::UpscalerDesc& desc)
+        {
+            void* set = nullptr;
+            void* get = nullptr;
+            if (m_s.feature_function(sl::kFeatureDLSS_RR, "slDLSSDSetOptions", set) != sl::Result::eOk || set == nullptr ||
+                m_s.feature_function(sl::kFeatureDLSS_RR, "slDLSSDGetOptimalSettings", get) != sl::Result::eOk || get == nullptr)
+            {
+                LOG_GPU(ERROR, "DLSS Ray Reconstruction: its functions are unavailable");
+                return false;
+            }
+            m_rr_set_options = reinterpret_cast<PFun_slDLSSDSetOptions*>(set);
+            const char* mode_name = "DLAA";
+            switch (desc.quality)
+            {
+            case Rhi::UpscalerQuality::Quality:
+                m_rr_options.mode = sl::DLSSMode::eMaxQuality, mode_name = "Quality";
+                break;
+            case Rhi::UpscalerQuality::Balanced:
+                m_rr_options.mode = sl::DLSSMode::eBalanced, mode_name = "Balanced";
+                break;
+            case Rhi::UpscalerQuality::Performance:
+                m_rr_options.mode = sl::DLSSMode::eMaxPerformance, mode_name = "Performance";
+                break;
+            case Rhi::UpscalerQuality::UltraPerformance:
+                m_rr_options.mode = sl::DLSSMode::eUltraPerformance, mode_name = "Ultra Performance";
+                break;
+            default:
+                m_rr_options.mode = sl::DLSSMode::eDLAA;
+                break;
+            }
+            m_rr_options.outputWidth = desc.display_width;
+            m_rr_options.outputHeight = desc.display_height;
+            m_rr_options.colorBuffersHDR = sl::Boolean::eFalse; // the title's 8-bit picture
+            m_rr_options.normalRoughnessMode = sl::DLSSDNormalRoughnessMode::ePacked;
+            sl::DLSSDOptimalSettings optimal{};
+            if (const sl::Result r = reinterpret_cast<PFun_slDLSSDGetOptimalSettings*>(get)(m_rr_options, optimal);
+                r != sl::Result::eOk || optimal.optimalRenderWidth == 0 || optimal.optimalRenderHeight == 0)
+            {
+                LOG_GPU(ERROR, "DLSS Ray Reconstruction: no render size for the %s mode (%s)", mode_name, ResultName(r));
+                return false;
+            }
+            render_size[0] = optimal.optimalRenderWidth;
+            render_size[1] = optimal.optimalRenderHeight;
+            min_render_size[0] = optimal.renderWidthMin;
+            min_render_size[1] = optimal.renderHeightMin;
+            sl::FeatureVersion version{};
+            char name[64];
+            if (m_s.feature_version(sl::kFeatureDLSS_RR, version) == sl::Result::eOk)
+                snprintf(name, sizeof(name), "NVIDIA DLSS Ray Reconstruction %u.%u.%u", version.versionNGX.major, version.versionNGX.minor,
+                         version.versionNGX.build);
+            else
+                snprintf(name, sizeof(name), "NVIDIA DLSS Ray Reconstruction");
+            m_name = name;
+            LOG_GPU(INFO, "DLSS: %s (%s), render %ux%u, output %ux%u", m_name.c_str(), mode_name, render_size[0], render_size[1],
+                    desc.display_width, desc.display_height);
+            return true;
+        }
+
         const std::string& Name() const override { return m_name; }
 
         bool Dispatch(ID3D12GraphicsCommandList* list, const Rhi::D3D12::UpscaleResources& r, const Rhi::UpscaleParams& p) override
@@ -447,12 +520,42 @@ namespace
             c.motionVectorsJittered = sl::Boolean::eFalse;
             if (const sl::Result rc = m_s.set_constants(c, *token, m_viewport); rc != sl::Result::eOk)
                 return Fail("slSetConstants failed", rc);
+            if (ray_reconstruction)
+            {
+                // The camera's view each frame (Streamline's matrices take row vectors): world to
+                // view has the view axes as columns and the eye's offsets in its last row.
+                const float* axes[3] = {cam.right, cam.up, cam.forward};
+                float to_view[4][4] = {}, to_world[4][4] = {};
+                for (int i = 0; i < 3; i++)
+                {
+                    float eye = 0.0f;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        to_view[k][i] = axes[i][k];
+                        to_world[i][k] = axes[i][k];
+                        eye += cam.position[k] * axes[i][k];
+                    }
+                    to_view[3][i] = -eye;
+                    to_world[3][i] = cam.position[i];
+                }
+                to_view[3][3] = to_world[3][3] = 1.0f;
+                for (uint32_t row = 0; row < 4; row++)
+                {
+                    m_rr_options.worldToCameraView.setRow(row, sl::float4(to_view[row][0], to_view[row][1], to_view[row][2], to_view[row][3]));
+                    m_rr_options.cameraViewToWorld.setRow(row, sl::float4(to_world[row][0], to_world[row][1], to_world[row][2], to_world[row][3]));
+                }
+                if (const sl::Result rc = m_rr_set_options(m_viewport, m_rr_options); rc != sl::Result::eOk)
+                    return Fail("slDLSSDSetOptions failed", rc);
+            }
 
             constexpr uint32_t read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             sl::Resource colour(sl::ResourceType::eTex2d, r.colour, read);
             sl::Resource depth(sl::ResourceType::eTex2d, r.depth, read);
             sl::Resource motion(sl::ResourceType::eTex2d, r.motion, read);
             sl::Resource output(sl::ResourceType::eTex2d, r.output, uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            sl::Resource albedo(sl::ResourceType::eTex2d, r.diffuse_albedo, read);
+            sl::Resource specular(sl::ResourceType::eTex2d, r.specular_albedo, read);
+            sl::Resource normal(sl::ResourceType::eTex2d, r.normal_roughness, read);
             // Evaluated right after tagging, on the same command list: no copies needed.
             constexpr auto valid = sl::ResourceLifecycle::eValidUntilEvaluate;
             const sl::ResourceTag tags[] = {
@@ -460,13 +563,16 @@ namespace
                 sl::ResourceTag(&depth, sl::kBufferTypeDepth, valid),
                 sl::ResourceTag(&motion, sl::kBufferTypeMotionVectors, valid),
                 sl::ResourceTag(&output, sl::kBufferTypeScalingOutputColor, valid),
+                sl::ResourceTag(&albedo, sl::kBufferTypeAlbedo, valid),
+                sl::ResourceTag(&specular, sl::kBufferTypeSpecularAlbedo, valid),
+                sl::ResourceTag(&normal, sl::kBufferTypeNormalRoughness, valid),
             };
+            const uint32_t tag_count = ray_reconstruction ? uint32_t(std::size(tags)) : 4u;
             auto* command_buffer = reinterpret_cast<sl::CommandBuffer*>(list);
-            if (const sl::Result rc = m_s.set_tags(*token, m_viewport, tags, uint32_t(std::size(tags)), command_buffer);
-                rc != sl::Result::eOk)
+            if (const sl::Result rc = m_s.set_tags(*token, m_viewport, tags, tag_count, command_buffer); rc != sl::Result::eOk)
                 return Fail("slSetTagForFrame failed", rc);
             const sl::BaseStructure* inputs[] = {&m_viewport};
-            if (const sl::Result rc = m_s.evaluate(sl::kFeatureDLSS, *token, inputs, uint32_t(std::size(inputs)), command_buffer);
+            if (const sl::Result rc = m_s.evaluate(m_feature, *token, inputs, uint32_t(std::size(inputs)), command_buffer);
                 rc != sl::Result::eOk)
                 return Fail("slEvaluateFeature failed", rc);
             m_allocated = true;
@@ -482,6 +588,9 @@ namespace
         }
 
         Rhi::D3D12::Streamline::State& m_s;
+        const sl::Feature m_feature;
+        sl::DLSSDOptions m_rr_options{};
+        PFun_slDLSSDSetOptions* m_rr_set_options = nullptr;
         sl::ViewportHandle m_viewport{uint32_t(0)};
         std::string m_name;
         bool m_allocated = false;
@@ -496,9 +605,19 @@ std::unique_ptr<Rhi::D3D12::UpscalerBackend> Rhi::D3D12::CreateDlssUpscaler(Stre
         LOG_GPU(WARN, "DLSS: unavailable (needs a GeForce RTX GPU and Streamline; see the Streamline lines above)");
         return nullptr;
     }
-    auto upscaler = std::make_unique<DlssUpscaler>(*streamline->m_state);
+    const bool rr = desc.ray_reconstruction && streamline->RayReconstructionSupported();
+    if (desc.ray_reconstruction && !rr)
+        LOG_GPU(INFO, "DLSS: Ray Reconstruction unavailable on this GPU or driver; Super Resolution instead");
+    auto upscaler = std::make_unique<DlssUpscaler>(*streamline->m_state, rr);
     if (!upscaler->Init(desc))
-        return nullptr;
+    {
+        if (!rr)
+            return nullptr;
+        LOG_GPU(WARN, "DLSS: Ray Reconstruction did not start; Super Resolution instead");
+        upscaler = std::make_unique<DlssUpscaler>(*streamline->m_state, false);
+        if (!upscaler->Init(desc))
+            return nullptr;
+    }
     return upscaler;
 }
 

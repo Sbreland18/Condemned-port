@@ -92,7 +92,7 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - License: MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. Keep the copyright and
   permission notice with copies of the header.
 
-## NVIDIA Streamline SDK: DLSS Super Resolution (and Reflex)
+## NVIDIA Streamline SDK: DLSS Super Resolution, Ray Reconstruction (and Reflex)
 
 - **Source.** <https://github.com/NVIDIA-RTX/Streamline>, release `v2.14.16`, tag commit
   625db07d4bca5abc67d781c42af7e7fb0761f1b6.
@@ -105,14 +105,15 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - **Files.**
   - Headers: the `include/sl*.h` that the integration uses.
   - NVIDIA-signed DLLs from `bin/x64/`: `sl.interposer.dll`, `sl.common.dll`,
-    `sl.dlss.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlss.dll`. The build copies those
-    in use next to the executable.
+    `sl.dlss.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlss.dll`, and for Ray
+    Reconstruction `sl.dlss_d.dll` and `nvngx_dlssd.dll` (with the header `sl_dlss_d.h`).
+    The build copies those in use next to the executable.
   - Licence files: `license.txt`, `3rd-party-licenses.md`,
     `bin/x64/nvngx_dlss.license.txt` and `bin/x64/reflex.license.txt`.
 - **Licences.**
   - Streamline (the headers, the interposer and common plugin) is under the MIT licence,
     `license.txt`.
-  - The DLSS runtime (`nvngx_dlss.dll`) and the DLSS / Reflex features are under the
+  - The DLSS runtimes (`nvngx_dlss.dll`, `nvngx_dlssd.dll`) and the DLSS / Reflex features are under the
     **NVIDIA RTX SDKs License** (`bin/x64/nvngx_dlss.license.txt`, `reflex.license.txt`).
     It is accepted by use, which affirms legal age and compliance with US export law. In
     brief:
@@ -132,6 +133,30 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   pinned DLLs run.
 - **Used by.** `runtime/gpu/d3d12/d3d12_streamline.cpp`; see `docs/phase4-modern.md`,
   NVIDIA DLSS.
+
+## NVIDIA Real-Time Denoisers (NRD): ReBLUR for the ray-traced GI
+
+- **Source.** <https://github.com/NVIDIA-RTX/NRD>, tag `v4.18.0`, GitHub's source archive
+  (`archive/refs/tags/v4.18.0.zip`, SHA-256 d9cb9476…). Its two build dependencies come as
+  source archives too:
+  - ShaderMake, <https://github.com/NVIDIA-RTX/ShaderMake>, commit 3f01623a (the one NRD
+    v4.18.0 pins), SHA-256 becdd459….
+  - MathLib, <https://github.com/NVIDIA-RTX/MathLib>, tag `v11`, SHA-256 33058c0f….
+  - `tools/fetch_sdks.py` downloads and checks each archive and unpacks it whole into the
+    git-ignored `runtime/thirdparty/nrd/` and `runtime/thirdparty/nrd-deps/`. No sign-in is
+    needed; Spencer approved the download and the licence below.
+- **Build.** The port's CMake builds NRD as a static library with clang-cl and Ninja, NRI off,
+  DXIL shaders only, compiled by the Windows SDK's dxc (ShaderMake's own dxc download is
+  turned off). Nothing from it is committed.
+- **Licences.**
+  - NRD: the **NVIDIA RTX SDKs License** (`runtime/thirdparty/nrd/LICENSE.txt`), the same
+    licence as the DLSS runtime above, with the same terms in brief. NRD is source: what
+    ships is the library built into the executable and its shaders.
+  - ShaderMake (`LICENSE.txt`, plus `ThirdPartyLicenses.txt`) and MathLib (`LICENSE.txt`):
+    MIT-style licences from NVIDIA. ShaderMake is a build tool only; MathLib's headers are
+    built into NRD.
+- **Used by.** `runtime/rt/rt_denoiser.cpp` and `runtime/rt/rt_scene.cpp`; see
+  `docs/phase5-rt.md`, Denoising.
 
 ## Other submodules
 

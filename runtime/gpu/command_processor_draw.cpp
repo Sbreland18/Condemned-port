@@ -1872,7 +1872,10 @@ void CommandProcessor::UpdateUpscaler()
         return;
     const auto setting = Port::Config::Get().upscaler;
     const auto mode = Port::Config::Get().upscaler_mode;
-    const int key = int(setting) | int(mode) << 4;
+    // DLSS Ray Reconstruction denoises the ray-traced GI (ReSTIR's) in place of NRD.
+    const bool rr = setting == Port::Config::Upscaler::Dlss && Port::Config::Get().rt_ray_reconstruction && m_rt_gi &&
+                    m_observer != nullptr && Port::Config::Get().rt_restir;
+    const int key = int(setting) | int(mode) << 4 | int(rr) << 8;
     const uint32_t w = RenderWidth(), h = RenderHeight();
     if (key == m_upscaler_setting && w == m_upscaler_size[0] && h == m_upscaler_size[1])
         return;
@@ -1904,6 +1907,7 @@ void CommandProcessor::UpdateUpscaler()
     desc.display_height = h;
     desc.render_width = std::max(1u, uint32_t(std::lround(float(w) / ratio)));
     desc.render_height = std::max(1u, uint32_t(std::lround(float(h) / ratio)));
+    desc.ray_reconstruction = rr;
     m_upscaler = m_device->CreateUpscaler(desc);
     if (m_upscaler == nullptr)
     {
@@ -2049,6 +2053,18 @@ bool CommandProcessor::UpscaleScene(Rhi::Texture& scene, Rhi::Texture& input)
     p.reset = m_upscaler_reset || !m_scene.HasHistory();
     p.camera = &m_scene.Camera();
     p.frame = m_last_swap + 1;
+    if (m_upscaler->RayReconstruction())
+    {
+        RayReconstructionGuides guides;
+        if (m_observer == nullptr || !m_observer->GetRayReconstructionGuides(input.Width(), input.Height(), guides))
+        {
+            LogOnce("Upscaler: DLSS Ray Reconstruction has no guides for this frame (no ray-traced GI drawn); frame not upscaled");
+            return false;
+        }
+        p.diffuse_albedo = guides.diffuse_albedo;
+        p.specular_albedo = guides.specular_albedo;
+        p.normal_roughness = guides.normal_roughness;
+    }
     m_last_upscale = now;
     if (!m_upscaler->Dispatch(p))
         return false;
@@ -2554,6 +2570,7 @@ float4 main(float4 pos : SV_Position) : SV_Target
     TraceQuery query;
     if (!MakeTraceQuery(m_ao_rect, width, height, query))
         return;
+    query.guides = m_upscaler != nullptr && m_upscaler->RayReconstruction();
     Rhi::Texture* ao = m_rt_gi ? m_observer->TraceIndirect(query, m_rt_ao) : m_observer->TraceAmbientOcclusion(query);
     if (ao == nullptr)
         return;

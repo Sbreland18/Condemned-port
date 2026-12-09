@@ -88,6 +88,12 @@ RtStaticCache = on
 # For RtGi: ReSTIR sampling, which reuses bounce-light samples across frames and between
 # neighbouring pixels (smoother bounce light).
 RtRestir = on
+# For RtGi with RtRestir: NVIDIA's NRD denoiser (ReBLUR) smooths the bounce light over time and
+# space, on any DirectX 12 GPU with ray tracing.
+RtNrd = on
+# For RtGi with RtRestir and Upscaler = dlss (GeForce RTX): DLSS Ray Reconstruction denoises the
+# bounce light as it upscales, in place of NRD.
+RtRayReconstruction = on
 
 # Temporal upscaler: off, fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12 GPU, or dlss
 # (NVIDIA DLSS, GeForce RTX only). It replaces the jagged edges of the original picture.
@@ -258,6 +264,10 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.rt_static_cache);
                 else if (Is(name, "RtRestir"))
                     ok = ParseBool(value, c.rt_restir);
+                else if (Is(name, "RtNrd"))
+                    ok = ParseBool(value, c.rt_nrd);
+                else if (Is(name, "RtRayReconstruction"))
+                    ok = ParseBool(value, c.rt_ray_reconstruction);
                 else if (Is(name, "Upscaler"))
                 {
                     ok = true;

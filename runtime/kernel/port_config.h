@@ -71,6 +71,14 @@ namespace Port
         // in place of twelve fixed rays a pixel (less noise, no fixed pattern). Used only with
         // RtGi.
         bool rt_restir = true;
+        // NRD ReBLUR (docs/phase5-rt.md "Denoising"): NVIDIA's denoiser over ReSTIR GI's bounce
+        // light, per tile of the frame, in place of the apply pass's 5x5 average alone. Used
+        // only with RtGi and RtRestir, and only in builds with NRD (tools/fetch_sdks.py).
+        bool rt_nrd = true;
+        // DLSS Ray Reconstruction (docs/phase5-rt.md "Denoising"): with Upscaler = dlss on a
+        // GeForce RTX GPU, DLSS denoises the ray-traced GI as it upscales, in place of NRD
+        // (which stays the denoiser elsewhere). Used only with RtGi and RtRestir.
+        bool rt_ray_reconstruction = true;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

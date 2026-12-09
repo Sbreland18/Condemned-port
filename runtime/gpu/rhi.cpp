@@ -18,7 +18,11 @@ uint32_t Rhi::FormatBytes(Format format)
 {
     switch (format)
     {
-    case Format::R8_UNORM: return 1;
+    case Format::R8_UNORM:
+    case Format::R8_UINT: return 1;
+    case Format::R16_FLOAT:
+    case Format::R16_UNORM:
+    case Format::R16_UINT: return 2;
     case Format::R8G8_UNORM: return 2;
     case Format::R8G8B8A8_UNORM:
     case Format::R8G8B8A8_SNORM:
@@ -27,6 +31,8 @@ uint32_t Rhi::FormatBytes(Format format)
     case Format::R16G16_FLOAT:
     case Format::R32_FLOAT: return 4;
     case Format::R16G16B16A16_FLOAT:
+    case Format::R16G16B16A16_UNORM:
+    case Format::R16G16B16A16_SNORM:
     case Format::R32G32_FLOAT: return 8;
     case Format::R32G32B32_FLOAT: return 12;
     case Format::R32G32B32A32_FLOAT: return 16;

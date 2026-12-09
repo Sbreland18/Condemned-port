@@ -52,3 +52,5 @@ __pycache__/
 /runtime/thirdparty/xess/
 /runtime/thirdparty/streamline/
 /runtime/thirdparty/antilag2/
+/runtime/thirdparty/nrd/
+/runtime/thirdparty/nrd-deps/

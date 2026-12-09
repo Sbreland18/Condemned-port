@@ -8,6 +8,11 @@ and checked against the SHA-256 recorded here, so a changed or corrupted downloa
 
     py tools/fetch_sdks.py            # fetch what is missing or wrong
     py tools/fetch_sdks.py --check    # only report the state, download nothing
+    py tools/fetch_sdks.py --cache D  # take archives already downloaded into D (checked too)
+
+Source trees (TREES: NVIDIA NRD and the two libraries its build uses) are pinned to the
+SHA-256 of their GitHub source archive and unpacked whole; a stamp file in the folder records
+the archive's hash.
 
 The build works without them: CMake compiles an SDK's integration only when its files are
 present (see runtime/CMakeLists.txt), and the game then offers only the upscalers it has.
@@ -73,10 +78,11 @@ SDKS = [
         ],
     },
     {
-        # NVIDIA Streamline SDK v2.14.16 (commit 625db07d): DLSS Super Resolution and Reflex.
-        # Streamline itself is MIT (license.txt); nvngx_dlss.dll and the DLSS / Reflex plugins
-        # are under the NVIDIA RTX SDKs License (bin/x64/nvngx_dlss.license.txt), accepted by
-        # use. The binaries exist only in the release archive, so the archive is fetched from
+        # NVIDIA Streamline SDK v2.14.16 (commit 625db07d): DLSS Super Resolution, DLSS Ray
+        # Reconstruction (sl.dlss_d, nvngx_dlssd.dll) and Reflex. Streamline itself is MIT
+        # (license.txt); nvngx_dlss.dll, nvngx_dlssd.dll and the DLSS / Reflex plugins are under
+        # the NVIDIA RTX SDKs License (bin/x64/nvngx_dlss.license.txt, which names the DLSS SDK
+        # and NGX SDK), accepted by use. The binaries exist only in the release archive, so the archive is fetched from
         # the GitHub release, checked, and only the listed members are kept.
         'name': 'NVIDIA Streamline SDK v2.14.16',
         'archive': 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip',
@@ -90,6 +96,7 @@ SDKS = [
             ('include/sl_core_types.h', 'f420cb052ce14489fc9fa0d933c3ed81a010deb01fa13b1aa8d45da1c5ba3234'),
             ('include/sl_device_wrappers.h', 'af7741305b1a468c3a83efaa2005ecd53d2ffd7aadb8ec6868c9dcb4a8a8e3a1'),
             ('include/sl_dlss.h', 'd2c8c61fa71794c8ba424cebce5b3079ebfab8e47ed98b4b00cf8b257ecfd6b5'),
+            ('include/sl_dlss_d.h', '6e51cf9815301c597d0657970a668147e34a20db5a76d0af254ec11248f5c4fe'),
             ('include/sl_helpers.h', '48629edbf25dfdb6444c91235fc278f0f9a5878243fae83204c5906ce9eacd8a'),
             ('include/sl_hooks.h', 'cfeff70a52e1cc012cf4c955a15cc9d0b290f7e084dcb3c0168a9af06ff8f122'),
             ('include/sl_pcl.h', 'f43c5135fc8d5349ccd345e424f8cf1f61953a9f17e9897204b0741a3ab7b0fb'),
@@ -104,6 +111,8 @@ SDKS = [
             ('bin/x64/sl.reflex.dll', '443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122'),
             ('bin/x64/sl.pcl.dll', '5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770'),
             ('bin/x64/nvngx_dlss.dll', 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'),
+            ('bin/x64/sl.dlss_d.dll', '8dff36fd063094eb1f659e8d4dcd52c7423859a9c4a3df3796084c48412d60ac'),
+            ('bin/x64/nvngx_dlssd.dll', 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'),
             ('bin/x64/nvngx_dlss.license.txt', '3027f23ca5a46dd9cb8183fbd522983a86f64d7daac5982912bf9f214671f294'),
             ('bin/x64/reflex.license.txt', 'ebf83c07fb3b2939908c3795d887afde3161c89a28ba391724efc784ce1bdabe'),
             ('license.txt', '7b6f23e7d6f3ad6292f9308d2b42cdc3d82ae4e9b2abb55f230279d83bedd43d'),
@@ -111,6 +120,37 @@ SDKS = [
         ],
     },
 ]
+
+
+TREES = [
+    {
+        # NVIDIA NRD v4.18.0 (Real-time Denoisers): source, built by runtime/CMakeLists.txt.
+        # NVIDIA RTX SDKs License (LICENSE.txt), accepted by use.
+        'name': 'NVIDIA NRD v4.18.0',
+        'archive': 'https://github.com/NVIDIA-RTX/NRD/archive/refs/tags/v4.18.0.zip',
+        'archive_sha256': 'd9cb9476c11a8773bfe32d99d26e7038bac0ef3e09957f63e35c3b0fe9f29790',
+        'prefix': 'NRD-4.18.0/',
+        'dest': 'runtime/thirdparty/nrd',
+    },
+    {
+        # ShaderMake at the commit NRD v4.18.0 names (its CMakeLists.txt): compiles NRD's
+        # shaders at build time. MIT (LICENSE.txt).
+        'name': 'NVIDIA ShaderMake 3f01623',
+        'archive': 'https://github.com/NVIDIA-RTX/ShaderMake/archive/3f01623a76b092ac127d2debd79a672f55d77665.zip',
+        'archive_sha256': 'becdd4593f09f42b191c3a9579569d6497869ad624fdb0275f7708508bfcadd7',
+        'prefix': 'ShaderMake-3f01623a76b092ac127d2debd79a672f55d77665/',
+        'dest': 'runtime/thirdparty/nrd-deps/shadermake',
+    },
+    {
+        # MathLib v11, as NRD v4.18.0 names it. MIT (LICENSE.txt).
+        'name': 'NVIDIA MathLib v11',
+        'archive': 'https://github.com/NVIDIA-RTX/MathLib/archive/refs/tags/v11.zip',
+        'archive_sha256': '33058c0f4452fd69dadad43e309acd276c9570a4c01dcb55a89c2ce54837cbab',
+        'prefix': 'MathLib-11/',
+        'dest': 'runtime/thirdparty/nrd-deps/mathlib',
+    },
+]
+STAMP = '.fetched-sha256'
 
 
 def sha256(path):
@@ -138,9 +178,66 @@ def install(tmp, path, rel, digest):
     return True
 
 
+def fetch_archive(url, digest, cache):
+    """A temporary copy of the archive at url (from cache if it holds a good one), or None if the
+    download's SHA-256 is not the pinned one. The caller removes it."""
+    fd, archive = tempfile.mkstemp(suffix='.zip')
+    os.close(fd)
+    cached = os.path.join(cache, url.rsplit('/', 1)[1]) if cache else None
+    if cached and os.path.isfile(cached) and sha256(cached) == digest:
+        print('  from cache ' + cached)
+        with open(cached, 'rb') as src, open(archive, 'wb') as dst:
+            while chunk := src.read(1 << 20):
+                dst.write(chunk)
+    else:
+        print('  downloading ' + url)
+        download(url, archive)
+    if sha256(archive) != digest:
+        os.remove(archive)
+        print('  REFUSED  the archive (SHA-256 does not match the pinned release)')
+        return None
+    return archive
+
+
+def fetch_tree(tree, check, cache):
+    """Unpacks a pinned source archive into its folder; the number of problems (0 or 1)."""
+    dest = os.path.join(ROOT, *tree['dest'].split('/'))
+    stamp = os.path.join(dest, STAMP)
+    if os.path.isfile(stamp) and open(stamp).read().strip() == tree['archive_sha256']:
+        print('  ok       ' + tree['dest'])
+        return 0
+    if check:
+        print('  missing  ' + tree['dest'])
+        return 1
+    archive = fetch_archive(tree['archive'], tree['archive_sha256'], cache)
+    if archive is None:
+        return 1
+    try:
+        with zipfile.ZipFile(archive) as z:
+            for info in z.infolist():
+                if not info.filename.startswith(tree['prefix']) or info.is_dir():
+                    continue
+                rel = info.filename[len(tree['prefix']):]
+                path = os.path.normpath(os.path.join(dest, *rel.split('/')))
+                if not path.startswith(os.path.normpath(dest) + os.sep):
+                    print('  REFUSED  ' + info.filename + ' (outside the folder)')
+                    return 1
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with z.open(info) as src, open(path, 'wb') as f:
+                    while chunk := src.read(1 << 20):
+                        f.write(chunk)
+        with open(stamp, 'w') as f:
+            f.write(tree['archive_sha256'] + '\n')
+        print('  unpacked ' + tree['dest'])
+        return 0
+    finally:
+        os.remove(archive)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--check', action='store_true', help='report only, download nothing')
+    ap.add_argument('--cache', help='a folder of archives already downloaded (checked like downloads)')
     args = ap.parse_args()
     bad = 0
     for sdk in SDKS:
@@ -159,13 +256,8 @@ def main():
             tmp = path + '.part'
             if 'archive' in sdk:
                 if archive is None:
-                    fd, archive = tempfile.mkstemp(suffix='.zip')
-                    os.close(fd)
-                    print('  downloading ' + sdk['archive'])
-                    download(sdk['archive'], archive)
-                    if sha256(archive) != sdk['archive_sha256']:
-                        os.remove(archive)
-                        print('  REFUSED  the archive (SHA-256 does not match the pinned release)')
+                    archive = fetch_archive(sdk['archive'], sdk['archive_sha256'], args.cache)
+                    if archive is None:
                         bad += 1
                         break
                 with zipfile.ZipFile(archive) as z, z.open(rel) as src, open(tmp, 'wb') as f:
@@ -177,6 +269,9 @@ def main():
                 bad += 1
         if archive is not None and os.path.exists(archive):
             os.remove(archive)
+    for tree in TREES:
+        print(tree['name'])
+        bad += fetch_tree(tree, args.check, args.cache)
     return 1 if bad else 0
 
 

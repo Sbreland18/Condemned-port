@@ -46,6 +46,13 @@ namespace Rhi
         BC3_UNORM,
         BC5_UNORM, // two BC4 channels (Xenos DXN)
         D32_FLOAT_S8, // depth-stencil (32-bit float depth, 8-bit stencil)
+        // Compute work's own textures (a denoiser's, runtime/rt/rt_denoiser.cpp):
+        R8_UINT,
+        R16_FLOAT,
+        R16_UNORM,
+        R16_UINT,
+        R16G16B16A16_UNORM,
+        R16G16B16A16_SNORM,
     };
     uint32_t FormatBytes(Format format); // bytes per texel / element, per 4x4 block for BCn (rhi.cpp)
     bool IsBlockCompressed(Format format);
@@ -206,6 +213,9 @@ namespace Rhi
         UpscalerQuality quality = UpscalerQuality::Native;
         uint32_t render_width = 0, render_height = 0;   // proposed: display size / UpscaleRatio
         uint32_t display_width = 0, display_height = 0; // the output
+        // DLSS only: Ray Reconstruction (DLSS's denoiser for ray-traced lighting) in place of
+        // Super Resolution, if the GPU has it; it takes the guides in UpscaleParams.
+        bool ray_reconstruction = false;
     };
     // One frame's inputs, at render resolution unless noted. Textures are sampled, except
     // output, which needs unordered_access.
@@ -242,6 +252,11 @@ namespace Rhi
         bool reset = false;        // no history: first frame, cut, or the inputs changed
         const UpscaleCamera* camera = nullptr;
         uint64_t frame = 0;        // the frame's VdSwap number (Streamline's frame token)
+        // Ray Reconstruction's guides (Upscaler::RayReconstruction), at render size: the
+        // surfaces' diffuse and specular albedo (RGBA8) and world normal (xyz) with roughness (w).
+        Texture* diffuse_albedo = nullptr;
+        Texture* specular_albedo = nullptr;
+        Texture* normal_roughness = nullptr;
     };
     class Upscaler
     {
@@ -257,6 +272,9 @@ namespace Rhi
         virtual void MinRenderSize(uint32_t& width, uint32_t& height) const = 0;
         // Records the upscale into the current frame. False on failure (logged).
         virtual bool Dispatch(const UpscaleParams& params) = 0;
+        // DLSS Ray Reconstruction (UpscalerDesc::ray_reconstruction, and the GPU has it): its
+        // Dispatch needs the guides.
+        virtual bool RayReconstruction() const { return false; }
     };
 
     // Ray tracing (Phase 5, runtime/rt/): DXR 1.1, traced with inline ray queries from compute
@@ -308,6 +326,38 @@ namespace Rhi
         Buffer* buffers[2] = {};
         Texture* output = nullptr;            // u0
         Texture* more_outputs[3] = {};        // u1-u3 (RWTexture2D, written; not read back as UAVs)
+    };
+
+    // A compute shader compiled elsewhere (DXIL, shader model 6.x) whose resources are in fixed
+    // registers rather than the bindless tables: a denoiser library's own shaders
+    // (runtime/rt/rt_denoiser.cpp). It declares
+    //   cbuffer at b<constants_register> space<constants_space>         the constants (if any)
+    //   SamplerState s<samplers_register + i> space<samplers_space>     static samplers, point or
+    //                                                                   linear, clamped
+    //   Texture2D t<resources_register>.. space<resources_space>        textures, read
+    //   RWTexture2D u<resources_register>.. space<resources_space>      storage textures, written
+    struct FixedComputeDesc
+    {
+        const void* dxil = nullptr;
+        size_t dxil_size = 0;
+        const char* name = "";
+        uint32_t constants_register = 0, constants_space = 0;
+        uint32_t samplers_register = 0, samplers_space = 0, sampler_count = 0;
+        bool sampler_linear[4] = {};
+        uint32_t resources_register = 0, resources_space = 0;
+        uint32_t textures = 0, storage_textures = 0;
+    };
+    // A dispatch's resources for a FixedComputeDesc pipeline, in register order; every one bound.
+    // The storage textures are made with unordered_access. Each dispatch waits for the writes of
+    // the dispatches before it.
+    struct FixedComputeBindings
+    {
+        const void* constants = nullptr;
+        uint32_t constants_size = 0;
+        Texture* const* textures = nullptr;
+        uint32_t texture_count = 0;
+        Texture* const* storage = nullptr;
+        uint32_t storage_count = 0;
     };
 
     // What the scene's pixel shaders trace when a draw sets SPEC_CONSTANT_RT_REFLECTIONS
@@ -498,6 +548,18 @@ namespace Rhi
         virtual void Dispatch(ComputePipeline& pipeline, const ComputeBindings& bindings, uint32_t x, uint32_t y, uint32_t z)
         {
             (void)pipeline, (void)bindings, (void)x, (void)y, (void)z; // VERIFIED_NOOP: no compute pipelines
+        }
+        // Precompiled compute shaders with fixed bindings (FixedComputeDesc); nullptr (error set)
+        // if the device has none.
+        virtual std::unique_ptr<ComputePipeline> CreateFixedComputePipeline(const FixedComputeDesc& desc, std::string& error)
+        {
+            (void)desc;
+            error = "no precompiled compute shaders on this device";
+            return nullptr;
+        }
+        virtual void DispatchFixed(ComputePipeline& pipeline, const FixedComputeBindings& bindings, uint32_t x, uint32_t y, uint32_t z)
+        {
+            (void)pipeline, (void)bindings, (void)x, (void)y, (void)z; // VERIFIED_NOOP: no such pipelines (creation fails)
         }
 
         // The GPU time of the last frame whose work has completed, in milliseconds (timestamps

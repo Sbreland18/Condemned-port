@@ -22,6 +22,10 @@ namespace Rhi::D3D12
         ID3D12Resource* depth = nullptr;
         ID3D12Resource* motion = nullptr;
         ID3D12Resource* output = nullptr;
+        // Ray Reconstruction's guides (UpscalerBackend::ray_reconstruction only).
+        ID3D12Resource* diffuse_albedo = nullptr;
+        ID3D12Resource* specular_albedo = nullptr;
+        ID3D12Resource* normal_roughness = nullptr;
     };
 
     class UpscalerBackend
@@ -34,6 +38,8 @@ namespace Rhi::D3D12
         uint32_t render_size[2] = {};
         // The smallest render resolution the SDK takes (dynamic resolution).
         uint32_t min_render_size[2] = {};
+        // DLSS Ray Reconstruction: Dispatch takes the guides too.
+        bool ray_reconstruction = false;
         // Records into list; the list's descriptor heaps and root signatures are the SDK's
         // afterwards. False on failure (logged).
         virtual bool Dispatch(ID3D12GraphicsCommandList* list, const UpscaleResources& resources, const UpscaleParams& params) = 0;

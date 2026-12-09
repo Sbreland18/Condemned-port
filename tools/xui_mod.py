@@ -630,6 +630,8 @@ RT_ROWS = [
     ('RT_Gi', 'check', 'Global illumination'),
     ('RT_StaticCache', 'check', 'Off-screen geometry'),
     ('RT_Restir', 'check', 'ReSTIR bounce light'),
+    ('RT_Nrd', 'check', 'Denoiser (NRD)'),
+    ('RT_RayRecon', 'check', 'DLSS Ray Reconstruction'),
 ]
 RT_NOTE = 'Applied at the next start.'
 

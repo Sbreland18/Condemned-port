@@ -37,6 +37,7 @@ namespace Rhi::D3D12
         bool Upgrade(void** object);
 
         bool DlssSupported() const { return m_dlss; }
+        bool RayReconstructionSupported() const { return m_dlss_rr; }
 
         // Reflex: Low Latency available on this GPU (for the menu; the markers and the sleep
         // are used regardless, as Streamline's Reflex guide asks). Mark and Sleep are thread
@@ -52,7 +53,7 @@ namespace Rhi::D3D12
     private:
         Streamline() = default;
         std::unique_ptr<State> m_state;
-        bool m_dlss = false;
+        bool m_dlss = false, m_dlss_rr = false;
         bool m_reflex = false, m_pcl = false, m_reflex_low_latency = false;
 
         friend std::unique_ptr<UpscalerBackend> CreateDlssUpscaler(Streamline* streamline, const UpscalerDesc& desc);
