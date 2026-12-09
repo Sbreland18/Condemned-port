@@ -48,6 +48,9 @@ public:
     // Sub-pixel camera jitter for temporal upscalers (see m_jitter below); also the runner's
     // --jitter, to check its cancellation in the scene buffers without an upscaler.
     void SetJitter(bool on) { m_jitter_on = on; }
+    // Per-object motion vectors (--object-motion; docs/phase4-modern.md "Per-object motion
+    // vectors: plan"), in progress.
+    void SetObjectMotion(bool on) { m_object_motion = on; }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
     void IndexImageShaders();
@@ -277,4 +280,18 @@ private:
     bool m_upscaler_reset = true;      // no history for the next upscale
     uint64_t m_upscaled_frames = 0;
     std::chrono::steady_clock::time_point m_last_upscale{};
+
+    // Per-object motion, step 1: each scene draw's vertex constants are kept under a draw key
+    // (VS, PS, vertex and index buffers, count, base vertex, and the key's occurrence in the
+    // frame), and the same key in the next frame finds them: the constants its vertices were
+    // placed with one frame earlier. NoteObjectDraw returns them, or nullptr without a match.
+    const uint32_t* NoteObjectDraw(const Geometry& g, const uint32_t* vs_constants);
+    void EndObjectFrame();
+    static constexpr uint32_t kKeptConstants = 256 * 4; // c0-c255, as uploaded
+    bool m_object_motion = false;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> m_draw_constants[2]; // [m_draw_current]: this frame
+    uint32_t m_draw_current = 0;
+    std::unordered_map<uint64_t, uint32_t> m_draw_occurrences; // this frame, per key without occurrence
+    uint32_t m_object_draws = 0, m_object_matched = 0;          // this frame
+    uint64_t m_object_frames = 0;
 };

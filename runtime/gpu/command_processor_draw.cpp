@@ -1046,6 +1046,10 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         memcpy(&vs_constants[255 * 4], &w, 4);
     }
 
+    // Per-object motion (in progress): this scene draw's previous constants.
+    if (m_object_motion && (scaled || SceneDraw()))
+        NoteObjectDraw(g, vs_constants);
+
     // Scissor (logical coordinates; the window offset is not applied, see the file comment).
     const uint32_t tl = R(PA_SC_WINDOW_SCISSOR_TL), br = R(PA_SC_WINDOW_SCISSOR_BR);
     const int32_t left = int32_t(std::min(tl & 0x3FFF, RenderWidth())), top = int32_t(std::min((tl >> 16) & 0x3FFF, RenderHeight()));
@@ -1501,6 +1505,55 @@ bool CommandProcessor::SceneDraw() const
         m_scene_camera = Video::GetSceneCamera(m_last_swap + 1, camera) ? 1 : 0;
     }
     return m_scene_camera == 1;
+}
+
+namespace
+{
+    uint64_t Mix(uint64_t h, uint64_t v)
+    {
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        return h * 0xFF51AFD7ED558CCDull;
+    }
+}
+
+const uint32_t* CommandProcessor::NoteObjectDraw(const Geometry& g, const uint32_t* vs_constants)
+{
+    // The cached GPU buffers stand for the guest buffers they copy (one per guest address and
+    // layout, kept across frames); CPU-built geometry has only its shape.
+    uint64_t key = Mix(Mix(m_vs, m_ps), (uint64_t(g.count) << 32) | g.base_vertex);
+    key = Mix(key, uint64_t(g.gpu) | uint64_t(g.indexed) << 1);
+    for (const auto& s : g.gpu_streams)
+        key = Mix(key, reinterpret_cast<uintptr_t>(s.buffer));
+    key = Mix(key, reinterpret_cast<uintptr_t>(g.gpu_index));
+    const uint32_t occurrence = m_draw_occurrences[key]++;
+    key = Mix(key, occurrence);
+
+    auto& current = m_draw_constants[m_draw_current][key];
+    current.assign(vs_constants, vs_constants + kKeptConstants);
+    m_object_draws++;
+    auto& previous = m_draw_constants[m_draw_current ^ 1];
+    const auto it = previous.find(key);
+    if (it == previous.end())
+        return nullptr;
+    m_object_matched++;
+    return it->second.data();
+}
+
+void CommandProcessor::EndObjectFrame()
+{
+    if (!m_object_motion)
+        return;
+    if (m_object_draws != 0 && (m_object_frames++ % 600) == 0)
+        LOG_GPU(INFO, "Object motion: frame %llu, %u scene draws, %u (%.0f%%) matched to the previous frame",
+                static_cast<unsigned long long>(m_last_swap + 1), m_object_draws, m_object_matched,
+                100.0 * double(m_object_matched) / double(m_object_draws));
+    // A frame without scene draws (menus, loading) breaks the chain: nothing to match next.
+    m_draw_current ^= 1;
+    m_draw_constants[m_draw_current].clear();
+    if (m_object_draws == 0)
+        m_draw_constants[m_draw_current ^ 1].clear();
+    m_draw_occurrences.clear();
+    m_object_draws = m_object_matched = 0;
 }
 
 bool CommandProcessor::ScaledDraw()

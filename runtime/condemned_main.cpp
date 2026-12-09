@@ -12,6 +12,8 @@
 //   --no-streamline    do not load NVIDIA Streamline (DLSS) on an NVIDIA GPU
 //   --jitter           jitter the 3D scene as for a temporal upscaler, without one (to check the
 //                      jitter's cancellation with --scene-view reprojection)
+//   --object-motion    per-object motion vectors (docs/phase4-modern.md, in progress): keeps
+//                      each 3D draw's constants for the next frame and logs the match rate
 //   --check-frame N    at VdSwap N read back the presented frame and exit: 0 if it looks rendered
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 //   --capture-output PREFIX@S1,S2,...  write the back buffer as presented (HDR10: PQ / Rec.2020)
@@ -90,6 +92,7 @@ int main(int argc, char** argv)
     uint32_t show_resolve = 0, show_draw = 0;
     SceneBuffers::DebugView scene_view = SceneBuffers::DebugView::Off;
     bool jitter = false;
+    bool object_motion = false;
     uint64_t check_frame = 0;
     std::string capture_prefix;
     std::vector<double> capture_seconds;
@@ -117,6 +120,8 @@ int main(int argc, char** argv)
             streamline = false, consumed = 1;
         else if (strcmp(argv[i], "--jitter") == 0)
             jitter = true, consumed = 1;
+        else if (strcmp(argv[i], "--object-motion") == 0)
+            object_motion = true, consumed = 1;
         else if (strcmp(argv[i], "--scene-view") == 0 && i + 1 < argc)
         {
             if (!SceneBuffers::ParseDebugView(argv[i + 1], scene_view))
@@ -210,6 +215,7 @@ int main(int argc, char** argv)
     command_processor.SetShowDraw(show_draw);
     command_processor.SetSceneDebugView(scene_view);
     command_processor.SetJitter(jitter);
+    command_processor.SetObjectMotion(object_motion);
     command_processor.IndexImageShaders();
     Video::SetCommandSink(&command_processor);
     Video::SetSwapIssuedHandler([&](uint64_t index) { presenter.OnSwapIssued(index); });
