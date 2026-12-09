@@ -1070,7 +1070,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
 
     // Per-object motion: this scene draw's previous-frame constants, or its own when it has
     // none (and then the flag says to use the camera's motion).
-    const uint32_t* previous_constants = m_object_motion && scene_draw ? NoteObjectDraw(g, vs_constants) : nullptr;
+    const uint32_t* previous_constants = motion ? NoteObjectDraw(g, vs_constants) : nullptr;
 
     // Scissor (logical coordinates; the window offset is not applied, see the file comment).
     const uint32_t tl = R(PA_SC_WINDOW_SCISSOR_TL), br = R(PA_SC_WINDOW_SCISSOR_BR);
@@ -1096,7 +1096,6 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         const float params[4] = {previous_constants != nullptr ? 1.0f : 0.0f, RW, RH, 0.0f};
         memcpy(&previous[1024], params, sizeof(params));
         m_device->SetConstants(Rhi::ConstantBlock::Previous, previous, sizeof(previous));
-        m_motion_draws++;
     }
     else
         m_device->SetRenderTarget(*m_rt, m_depth.get());
@@ -1562,15 +1561,16 @@ const uint32_t* CommandProcessor::NoteObjectDraw(const Geometry& g, const uint32
     const uint32_t occurrence = m_draw_occurrences[key]++;
     key = Mix(key, occurrence);
 
-    auto& current = m_draw_constants[m_draw_current][key];
-    current.assign(vs_constants, vs_constants + kKeptConstants);
+    auto& data = m_draw_constant_data[m_draw_current];
+    m_draw_constants[m_draw_current][key] = uint32_t(data.size());
+    data.insert(data.end(), vs_constants, vs_constants + kKeptConstants);
     m_object_draws++;
-    auto& previous = m_draw_constants[m_draw_current ^ 1];
+    const auto& previous = m_draw_constants[m_draw_current ^ 1];
     const auto it = previous.find(key);
     if (it == previous.end())
         return nullptr;
     m_object_matched++;
-    return it->second.data();
+    return m_draw_constant_data[m_draw_current ^ 1].data() + it->second;
 }
 
 const CommandProcessor::CompiledShader* CommandProcessor::GetMotionShader(bool pixel, const CompiledShader& original, uint64_t hash)
@@ -1607,16 +1607,20 @@ void CommandProcessor::EndObjectFrame()
     if (!m_object_motion)
         return;
     if (m_object_draws != 0 && (m_object_frames++ % 600) == 0)
-        LOG_GPU(INFO, "Object motion: frame %llu, %u scene draws, %u (%.0f%%) matched to the previous frame, %u drawn with motion",
+        LOG_GPU(INFO, "Object motion: frame %llu, %u scene draws with motion, %u (%.0f%%) matched to the previous frame",
                 static_cast<unsigned long long>(m_last_swap + 1), m_object_draws, m_object_matched,
-                100.0 * double(m_object_matched) / double(m_object_draws), m_motion_draws);
+                100.0 * double(m_object_matched) / double(m_object_draws));
     // A frame without scene draws (menus, loading) breaks the chain: nothing to match next.
     m_draw_current ^= 1;
     m_draw_constants[m_draw_current].clear();
+    m_draw_constant_data[m_draw_current].clear();
     if (m_object_draws == 0)
+    {
         m_draw_constants[m_draw_current ^ 1].clear();
+        m_draw_constant_data[m_draw_current ^ 1].clear();
+    }
     m_draw_occurrences.clear();
-    m_object_draws = m_object_matched = m_motion_draws = 0;
+    m_object_draws = m_object_matched = 0;
 }
 
 bool CommandProcessor::ScaledDraw()

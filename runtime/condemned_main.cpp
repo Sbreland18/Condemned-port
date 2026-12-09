@@ -12,9 +12,9 @@
 //   --no-streamline    do not load NVIDIA Streamline (DLSS) on an NVIDIA GPU
 //   --jitter           jitter the 3D scene as for a temporal upscaler, without one (to check the
 //                      jitter's cancellation with --scene-view reprojection)
-//   --object-motion    per-object motion vectors (docs/phase4-modern.md, in testing): scene
-//                      draws also write their own motion, from their previous-frame constants
-//                      (with --jitter or an upscaler, which mark the scene draws)
+//   --no-object-motion camera motion vectors only (for comparison): without it, scene draws
+//                      also write their own motion, from their previous-frame constants, when
+//                      an upscaler runs or with --jitter (docs/phase4-modern.md)
 //   --check-frame N    at VdSwap N read back the presented frame and exit: 0 if it looks rendered
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 //   --capture-output PREFIX@S1,S2,...  write the back buffer as presented (HDR10: PQ / Rec.2020)
@@ -93,7 +93,7 @@ int main(int argc, char** argv)
     uint32_t show_resolve = 0, show_draw = 0;
     SceneBuffers::DebugView scene_view = SceneBuffers::DebugView::Off;
     bool jitter = false;
-    bool object_motion = false;
+    bool object_motion = true;
     uint64_t check_frame = 0;
     std::string capture_prefix;
     std::vector<double> capture_seconds;
@@ -121,8 +121,8 @@ int main(int argc, char** argv)
             streamline = false, consumed = 1;
         else if (strcmp(argv[i], "--jitter") == 0)
             jitter = true, consumed = 1;
-        else if (strcmp(argv[i], "--object-motion") == 0)
-            object_motion = true, consumed = 1;
+        else if (strcmp(argv[i], "--no-object-motion") == 0)
+            object_motion = false, consumed = 1;
         else if (strcmp(argv[i], "--scene-view") == 0 && i + 1 < argc)
         {
             if (!SceneBuffers::ParseDebugView(argv[i + 1], scene_view))

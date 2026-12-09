@@ -563,8 +563,8 @@ the eye, so world coordinates in the thousands keep their precision in float. Po
 
 Limits:
 
-- The motion vectors are the camera's. Characters and physics props get only the camera
-  motion part. Per-object motion needs each draw's previous transform and is future work.
+- ~~The motion vectors are the camera's.~~ Done: moving objects carry their own motion, see
+  Per-object motion vectors.
 - Jitter is cancelled (see Camera jitter below): the vectors and the linear depth describe
   the unjittered picture.
 - Menus and loading screens have no camera, and nothing is exported for them.
@@ -767,9 +767,7 @@ below).
 Limits, to come:
 
 - ~~Native resolution only.~~ Done: see Upscaler modes.
-- Motion vectors are the camera's (see Scene buffers). Characters and props moving on their
-  own can smear under FSR until per-object motion vectors exist. Upscaler quality is not
-  called done before that.
+- ~~Motion vectors are the camera's.~~ Done: see Per-object motion vectors.
 - The depth copies the game's own post-processing samples stay jittered (sub-pixel), while
   the colour it samples is not. No visible effect was found.
 - Some colour resolves are stored with red and blue swapped (`swap_rb`). FSR then weights
@@ -1114,13 +1112,12 @@ Before adding it, I measured what the game's loads spend on reading files.
   licence acceptance (`requireLicenseAcceptance` is false in its metadata). Nothing was
   downloaded.
 
-## Per-object motion vectors: plan
+## Per-object motion vectors
 
-Today's motion vectors are the camera's (Scene buffers): every pixel is reprojected as if it
-were static. Characters, the player's arms and weapon, and physics props get the camera's
-motion only. They can smear or ghost under FSR, XeSS and DLSS, more so in the modes below
-Native. Upscaler quality is not called done until this is fixed. This is the plan; nothing
-here is built yet.
+Characters, the player's arms and weapon, and props that move by themselves now carry
+their own motion vectors, not just the camera's. This is on whenever an upscaler runs (and
+with `--jitter`); `--no-object-motion` turns it off for comparison. It was built in three
+commits: draw matching, then the shaders and target, then on by default.
 
 ### What the game gives us (checked in the translated shaders, `--shader-dump`)
 
@@ -1135,65 +1132,68 @@ here is built yet.
   in shader constants before every draw (`mObjectToClip`, see the camera section). So the
   previous frame's constants of the same draw describe where each vertex was.
 
-### Approach: run each scene vertex shader twice
+### How it works
 
-1. **Previous constants per draw.** When a scene draw is recorded, its vertex constants are
-   kept under a draw key. The same key in the next frame gets them as its "previous"
-   constants.
-   - The key: VS hash, vertex buffer and index buffer addresses, index count, and the
-     occurrence of that combination in the frame.
-   - A draw with no match (first frame, a new object) is flagged as having no previous data.
-2. **Vertex shader variant.** This is host-side text processing of XenosRecomp's output, as
-   CLAUDE.md §8 allows; nothing in `/recomp/` is touched.
-   - The translated `main` is compiled twice into one shader: once with `C()` reading the
-     current constants, once reading the previous ones.
-   - The previous constants are a new constant block (`Rhi::ConstantBlock::Previous`, root
-     parameter b3).
-   - The new `main` outputs the current position as before, plus both clip positions before
-     the viewport/jitter epilogue, as two extra interpolants (TEXCOORD16/17; 18 of 32 used
-     today).
-3. **Pixel shader variant.** The translated `main` is wrapped so it also writes
-   `SV_Target1`: the pixel motion (previous − current, in render pixels, +y down, without
-   jitter), from the two interpolated clip positions.
-   - Alpha-tested pixels are discarded from both targets alike.
-   - Blended draws (smoke, glass, particles) do not write it: render target 1's write mask is
-     0. Their pixels keep the motion of what is behind them, as the SDKs recommend.
-4. **Motion target.** An R16G16 render-size target cleared each frame to "no data".
-   - The scene draws write it as a second render target.
-   - The scene-buffer export then takes it where it was written, and the camera
-     reprojection elsewhere (sky, no-match draws).
-5. **Pipelines.** Scene pipelines gain the second target, so their PSO keys change.
-   - The PSO pre-compilation cache records them as usual (CLAUDE.md §8).
-   - Only draws that `ScaledDraw`/`JitterDraw` pick use the variants. Post-processing, the
-     HUD and menus keep the original shaders.
+1. **Which draws.** Scene draws (`SceneDraw` / `ScaledDraw`) that write depth without
+   blending, except rectangle lists.
+   - Blended draws (glass, smoke, particles) and draws that write no depth (lighting passes,
+     shadow volumes, decals) keep the motion of what is behind them, as the SDKs recommend.
+   - In level 1 that is about 300 of the 900-1,100 scene draws a frame. They cover every
+     scene pixel.
+2. **Previous constants** (`CommandProcessor::NoteObjectDraw`). Each such draw's 256 vertex
+   constants are kept for one frame.
+   - The draw key is the VS and PS hashes, the cached vertex and index buffers, the count and
+     base vertex, and the key's occurrence in the frame.
+   - The same key next frame gets them. 97-100% of the draws match.
+   - The constants are packed in one reused buffer per frame (no allocation per draw).
+3. **Shader variants** (`runtime/gpu/object_motion_shader.cpp`). This is host-side processing
+   of XenosRecomp's HLSL (CLAUDE.md §8); nothing in `/recomp/` or the translation changes.
+   - The vertex shader's `main` is emitted twice: once as is, and once after `C(INDEX)` is
+     redefined to read the previous constants. The previous constants are a new constant block
+     (`Rhi::ConstantBlock::Previous`, b3 space4).
+   - A new `main` runs both copies and outputs both clip positions, after the viewport/jitter
+     epilogue, as TEXCOORD16/17. They carry the same jitter, so it cancels in the difference.
+   - The pixel shader's `main` runs unchanged, alpha test included. The wrapper also writes
+     `SV_Target1`: previous minus current position in render pixels (+y down), and z = 1.
+   - A draw with no match writes z = 0, which means "use the camera's motion".
+   - A shader whose text is not in the expected shape keeps its original (logged once).
+4. **Motion target.** A logical-size R16G16B16A16_FLOAT target is bound beside the colour
+   target (`Rhi::Device::SetRenderTargets`, `PipelineDesc::second_format`).
+   - It is cleared with the colour/depth resolve clears.
+   - It is copied with the scene depth at each scene resolve (`SceneBuffers::CaptureDepth`).
+5. **Export.** The scene buffers' motion pass takes the object motion where z = 1 and the
+   camera reprojection elsewhere (sky, unmatched draws).
+6. **Pipeline cache.** The root signature gained b3. Cached pipelines are named with a root
+   signature version (2) and the manifest version is 2, so old caches are rebuilt once.
 
-### Risks
+### Verification
 
-- **Mismatched keys.** A dynamic vertex buffer reused for a different object would get wrong
-  previous constants. Mitigations:
-  - the vertex count and VS must match too;
-  - blended draws (most particles) are skipped;
-  - a debug view shows where object motion was used.
-- **Cost.** About 900 scene draws a frame keep 4 KB of constants each, about 3.6 MB of copying
-  a frame. The vertex work doubles for scene draws only. This is small next to today's frame,
-  but it will be measured.
-- **Shader text processing.** The wrapper depends on the shape of XenosRecomp's output:
-  `void main(` with `in`/`out` parameters, and the `C(INDEX)` macro. It checks for that shape
-  and falls back to the original shader (logged once) if a shader differs.
+- **Debug view `--scene-view objects`.** Green where a draw gave its own motion; red by its
+  distance from the camera's motion (2 pixels = full red).
+  - Level 1 while turning: the whole picture is pure green. For static scenery the object
+    motion equals the camera's, so the constants, the matching and the pixel conversion are
+    right.
+  - First cut-scene: the man in the car shows red to yellow on his moving shoulder and head,
+    his own motion.
+- **Before and after, DLSS Performance (864x360 to 1728x720), first cut-scene.**
+  - With camera motion only, the officer at the window ghosts: his face shows twice.
+  - With object motion his face is single and sharp.
+  - The rest of the picture is unchanged.
+- **Cost.** RenderDraw CPU time per frame in level 1, under DLSS Performance (temporary
+  instrumentation, not committed):
+  - with object motion: about 11.8 ms;
+  - without, in two runs: 10.9 and 11.6 ms.
 
-### Verification (CLAUDE.md §8)
+  The difference is within run-to-run noise. The extra vertex work is not measurable on the
+  RTX 3080 Ti; as with the upscaler modes, the game thread is the limit.
+- **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.
 
-- `--scene-view motion` shows object motion over the camera's. A character walking across a
-  still camera must show motion on the character only.
-- `--scene-view reprojection` must go dark on moving characters, not just on static
-  scenery.
-- Before and after under DLSS Performance: the first cut-scene (the officer's arm and the
-  flashlight) and a melee fight in level 1. Moving limbs should show no trails.
-- Build with zero warnings, ctest, and a frame-time comparison.
+### Limits
 
-### Order of work
-
-1. Draw keys and kept constants, with a debug log of the match rate per frame.
-2. The VS/PS variants and the second render target, behind `--object-motion` (off by
-   default) with the debug views.
-3. Combining in the export, the A/B checks above, then on by default with any upscaler.
+- A dynamic vertex buffer reused for a different object in the same order would get that
+  object's previous constants. None was seen: the objects view is clean on static scenery.
+- Vertex animation that is not in the constants (CPU-written vertex buffers) moves with the
+  camera only.
+- Unmatched draws (an object's first frame, or after a menu) use the camera's motion for
+  that frame.
+- The motion target costs about 10 MB at 1728x720.

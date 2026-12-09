@@ -48,8 +48,8 @@ public:
     // Sub-pixel camera jitter for temporal upscalers (see m_jitter below); also the runner's
     // --jitter, to check its cancellation in the scene buffers without an upscaler.
     void SetJitter(bool on) { m_jitter_on = on; }
-    // Per-object motion vectors (--object-motion; docs/phase4-modern.md "Per-object motion
-    // vectors: plan"), in progress.
+    // Per-object motion vectors (on unless --no-object-motion; docs/phase4-modern.md
+    // "Per-object motion vectors"). Only scene draws use them: with an upscaler or --jitter.
     void SetObjectMotion(bool on) { m_object_motion = on; }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
@@ -281,7 +281,7 @@ private:
     uint64_t m_upscaled_frames = 0;
     std::chrono::steady_clock::time_point m_last_upscale{};
 
-    // Per-object motion, step 1: each scene draw's vertex constants are kept under a draw key
+    // Per-object motion: each motion scene draw's vertex constants are kept under a draw key
     // (VS, PS, vertex and index buffers, count, base vertex, and the key's occurrence in the
     // frame), and the same key in the next frame finds them: the constants its vertices were
     // placed with one frame earlier. NoteObjectDraw returns them, or nullptr without a match.
@@ -289,15 +289,17 @@ private:
     void EndObjectFrame();
     static constexpr uint32_t kKeptConstants = 256 * 4; // c0-c255, as uploaded
     bool m_object_motion = false;
-    // Step 2: the motion variants of the scene shaders (object_motion_shader.h), by the
+    // The motion variants of the scene shaders (object_motion_shader.h), by the
     // original's compiled shader, and the logical-size motion target the scene draws write
     // beside the colour target (RGBA16F: motion in pixels, z = 1 where written).
     const CompiledShader* GetMotionShader(bool pixel, const CompiledShader& original, uint64_t hash);
     std::unordered_map<const CompiledShader*, CompiledShader> m_motion_shaders;
     std::unique_ptr<Rhi::Texture> m_object_motion_rt;
     bool m_object_motion_failed = false;
-    uint32_t m_motion_draws = 0; // this frame: scene draws drawn with the variants
-    std::unordered_map<uint64_t, std::vector<uint32_t>> m_draw_constants[2]; // [m_draw_current]: this frame
+    // [m_draw_current]: this frame. The constants are packed in one buffer per frame (kept
+    // capacity, no allocation per draw); the map gives each key's offset in it.
+    std::unordered_map<uint64_t, uint32_t> m_draw_constants[2];
+    std::vector<uint32_t> m_draw_constant_data[2];
     uint32_t m_draw_current = 0;
     std::unordered_map<uint64_t, uint32_t> m_draw_occurrences; // this frame, per key without occurrence
     uint32_t m_object_draws = 0, m_object_matched = 0;          // this frame

@@ -21,7 +21,7 @@
 //
 // Motion vectors are those of the camera (every pixel reprojected as if it were static
 // geometry), except where the scene draws wrote the per-object motion target
-// (object_motion_shader.h, CommandProcessor --object-motion): there each pixel moves with
+// (object_motion_shader.h; CommandProcessor, unless --no-object-motion): there each pixel moves with
 // its object, from that draw's previous-frame constants (docs/phase4-modern.md).
 //
 // Camera jitter (CommandProcessor, for temporal upscalers): the scene is drawn shifted by the
