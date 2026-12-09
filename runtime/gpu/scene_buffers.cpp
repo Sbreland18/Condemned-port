@@ -34,6 +34,7 @@ cbuffer PassConstants : register(b1, space4)
 cbuffer SharedConstants : register(b2, space4)
 {
     uint g_Depth, g_Linear, g_Normals, g_Motion, g_Front, g_PreviousFront, g_HasPrevious, g_Sampler;
+    uint g_ObjectMotion, g_HasObjectMotion, g_Unused0, g_Unused1;
 };
 Texture2D<float4> g_Textures[] : register(t0, space0);
 SamplerState g_Samplers[] : register(s0, space3);
@@ -85,6 +86,13 @@ float4 main(float4 pos : SV_Position) : SV_Target
     n /= len;
     return float4(dot(n, c) > 0 ? -n : n, 1);
 #elif PASS == 3 // motion vectors: previous - current position, in pixels
+    if (g_HasObjectMotion != 0)
+    {
+        // Written by the scene draw that left this pixel (its own previous constants).
+        float4 o = g_Textures[g_ObjectMotion].Load(int3(p, 0));
+        if (o.z > 0)
+            return float4(o.xy, 0, 0);
+    }
     if (g_HasPrevious == 0)
         return 0;
     float4 clip = Clip(p, Depth(p));
@@ -110,6 +118,16 @@ float4 main(float4 pos : SV_Position) : SV_Target
     {
         float2 mv = g_Textures[g_Motion].Load(int3(p, 0)).xy;
         rgb = float3(saturate(0.5 + mv / 32), 0.5);
+    }
+    else if (view == 5)
+    {
+        // Green: the object's own motion; red: how far it is from the camera's (2 pixels =
+        // full red). Static scenery is green; moving objects (and errors) show red.
+        float4 o = g_HasObjectMotion != 0 ? g_Textures[g_ObjectMotion].Load(int3(p, 0)) : 0;
+        float4 clip = Clip(p, Depth(p));
+        float4 prev = mul(g_ClipToPrevClip, clip);
+        float2 camera = g_HasPrevious != 0 && prev.w > 0 ? (prev.xy / prev.w - clip.xy) * float2(0.5, -0.5) * g_Size.xy : 0;
+        rgb = o.z > 0 ? float3(saturate(length(o.xy - camera) / 2), 0.6, 0) : 0.05;
     }
     else if (view == 4)
     {
@@ -218,7 +236,7 @@ bool SceneBuffers::ParseDebugView(const char* text, DebugView& out)
     static const std::pair<const char*, DebugView> kNames[] = {
         {"off", DebugView::Off},       {"depth", DebugView::Depth},
         {"normals", DebugView::Normals}, {"motion", DebugView::Motion},
-        {"reprojection", DebugView::Reprojection},
+        {"reprojection", DebugView::Reprojection}, {"objects", DebugView::Objects},
     };
     for (const auto& [name, view] : kNames)
         if (_stricmp(text, name) == 0)
@@ -282,7 +300,7 @@ bool SceneBuffers::EnsureTextures(uint32_t width, uint32_t height)
 }
 
 void SceneBuffers::RunPass(Pass pass, Rhi::Texture& target, const void* constants, uint32_t constants_size,
-                           const uint32_t (&indices)[8], const Rhi::Rect* scissor)
+                           const uint32_t (&indices)[kIndexCount], const Rhi::Rect* scissor)
 {
     Rhi::Pipeline* pipeline = GetPipeline(pass);
     if (pipeline == nullptr)
@@ -301,16 +319,41 @@ void SceneBuffers::RunPass(Pass pass, Rhi::Texture& target, const void* constant
     m_device->Draw(3);
 }
 
-void SceneBuffers::CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height)
+void SceneBuffers::CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height,
+                                Rhi::Texture* object_motion)
 {
     if (!EnsureTextures(width, height))
         return;
     Rhi::ScopedMarker marker(*m_device, "Scene buffers: depth copy");
     PassConstants c = {};
     SetSize(c, *m_depth);
-    const uint32_t indices[8] = {m_device->TextureIndex(depth, Rhi::Swizzle{})};
+    const uint32_t indices[kIndexCount] = {m_device->TextureIndex(depth, Rhi::Swizzle{})};
     RunPass(kCopyDepth, *m_depth, &c, sizeof(c), indices, &rect);
     m_depth_captured = true;
+    if (object_motion != nullptr)
+    {
+        if (m_object_motion == nullptr || m_object_motion->Width() != width || m_object_motion->Height() != height)
+        {
+            Rhi::TextureDesc td;
+            td.width = width;
+            td.height = height;
+            td.format = Rhi::Format::R16G16B16A16_FLOAT;
+            td.render_target = true;
+            td.name = "scene object motion (copy)";
+            m_object_motion = m_device->CreateTexture(td);
+            if (m_object_motion == nullptr)
+                return; // logged by the device; camera motion only
+            const float none[4] = {0, 0, 0, 0};
+            m_device->ClearTexture(*m_object_motion, none);
+        }
+        const int32_t right = std::min(rect.right, int32_t(width)), bottom = std::min(rect.bottom, int32_t(height));
+        if (right > rect.left && bottom > rect.top && rect.left >= 0 && rect.top >= 0)
+        {
+            m_device->CopyTexture(*m_object_motion, uint32_t(rect.left), uint32_t(rect.top), *object_motion, uint32_t(rect.left),
+                                  uint32_t(rect.top), uint32_t(right - rect.left), uint32_t(bottom - rect.top));
+            m_object_captured = true;
+        }
+    }
 }
 
 bool SceneBuffers::Export(uint64_t frame, const float* jitter)
@@ -320,7 +363,9 @@ bool SceneBuffers::Export(uint64_t frame, const float* jitter)
     m_export_tried = true;
     m_exported_now = false;
     const bool captured = m_depth_captured;
+    const bool object_captured = m_object_captured;
     m_depth_captured = false;
+    m_object_captured = false;
     Video::SceneCamera camera;
     Matrix world_to_clip, clip_to_world;
     if (!captured || m_depth == nullptr || !Video::GetSceneCamera(frame, camera))
@@ -366,7 +411,13 @@ bool SceneBuffers::Export(uint64_t frame, const float* jitter)
     m_previous_jitter[0] = c.jitter[0];
     m_previous_jitter[1] = c.jitter[1];
 
-    const uint32_t indices[8] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}), 0, 0, 0, 0, 0, has_previous ? 1u : 0u, 0};
+    m_has_object_motion = object_captured && m_object_motion != nullptr;
+    uint32_t indices[kIndexCount] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}), 0, 0, 0, 0, 0, has_previous ? 1u : 0u, 0};
+    if (m_has_object_motion)
+    {
+        indices[8] = m_device->TextureIndex(*m_object_motion, Rhi::Swizzle{});
+        indices[9] = 1;
+    }
     {
         Rhi::ScopedMarker marker(*m_device, "Scene buffers: export");
         RunPass(kLinearDepth, *m_linear, &c, sizeof(c), indices);
@@ -424,7 +475,7 @@ Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front, const 
         return nullptr;
     PassConstants& c = *reinterpret_cast<PassConstants*>(m_constants);
     const bool has_previous = m_has_history;
-    uint32_t indices[8] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}), 0, 0, 0, 0, 0, has_previous ? 1u : 0u, 0};
+    uint32_t indices[kIndexCount] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}), 0, 0, 0, 0, 0, has_previous ? 1u : 0u, 0};
     if (m_debug_view == DebugView::Reprojection && front == nullptr)
         return nullptr;
     Rhi::ScopedMarker marker(*m_device, "Scene buffers: debug view");
@@ -446,6 +497,11 @@ Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front, const 
     indices[1] = m_device->TextureIndex(*m_linear, Rhi::Swizzle{});
     indices[2] = m_device->TextureIndex(*m_normals, Rhi::Swizzle{});
     indices[3] = m_device->TextureIndex(*m_motion, Rhi::Swizzle{});
+    if (m_has_object_motion)
+    {
+        indices[8] = m_device->TextureIndex(*m_object_motion, Rhi::Swizzle{});
+        indices[9] = 1;
+    }
     if (reprojection)
     {
         indices[4] = m_device->TextureIndex(*front, Rhi::Swizzle{});

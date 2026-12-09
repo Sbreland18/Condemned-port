@@ -166,6 +166,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/presenter.cpp
         gpu/scene_buffers.cpp
         gpu/rhi.cpp
+        gpu/object_motion_shader.cpp
         gpu/xenos_shader.cpp
     )
     target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")

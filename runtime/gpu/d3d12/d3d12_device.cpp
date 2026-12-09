@@ -61,6 +61,7 @@ namespace
         kRootTextures3D,        // t0 space1
         kRootTexturesCube,      // t0 space2
         kRootSamplers,          // s0 space3
+        kRootPreviousConstants, // b3 space4 (Rhi::ConstantBlock::Previous)
         kRootParameterCount
     };
 
@@ -910,7 +911,7 @@ float4 main(V i) : SV_Target
         // library, so the first draw that needs one finds it ready instead of stalling the frame.
         // A first run (no cache yet) still compiles each shader when it is first drawn.
         static constexpr uint32_t kManifestMagic = 0x4D4F5343; // "CSOM"
-        static constexpr uint32_t kManifestVersion = 1;
+        static constexpr uint32_t kManifestVersion = 2; // 2: root signature with b3
 
         struct ManifestState // the fixed-state fields of D3D12_GRAPHICS_PIPELINE_STATE_DESC hashed into the library name
         {
@@ -1451,6 +1452,17 @@ float4 main(V i) : SV_Target
             rt.BlendOpAlpha = ToD3D(desc.op_alpha);
             rt.LogicOp = D3D12_LOGIC_OP_NOOP;
             rt.RenderTargetWriteMask = desc.write_mask & 0xF;
+            if (desc.second_format != Rhi::Format::Unknown)
+            {
+                pd.BlendState.IndependentBlendEnable = TRUE;
+                auto& second = pd.BlendState.RenderTarget[1];
+                second.BlendEnable = FALSE;
+                second.SrcBlend = second.SrcBlendAlpha = D3D12_BLEND_ONE;
+                second.DestBlend = second.DestBlendAlpha = D3D12_BLEND_ZERO;
+                second.BlendOp = second.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                second.LogicOp = D3D12_LOGIC_OP_NOOP;
+                second.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            }
             pd.SampleMask = UINT_MAX;
             pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
             pd.RasterizerState.CullMode = desc.cull == Rhi::CullMode::None    ? D3D12_CULL_MODE_NONE
@@ -1483,6 +1495,11 @@ float4 main(V i) : SV_Target
             pd.InputLayout = {elements.data(), UINT(elements.size())};
             pd.NumRenderTargets = 1;
             pd.RTVFormats[0] = ToDxgi(desc.color_format);
+            if (desc.second_format != Rhi::Format::Unknown)
+            {
+                pd.NumRenderTargets = 2;
+                pd.RTVFormats[1] = ToDxgi(desc.second_format);
+            }
             pd.SampleDesc.Count = 1;
             switch (desc.topology)
             {
@@ -1511,6 +1528,10 @@ float4 main(V i) : SV_Target
             {
                 XXH3_state_t* state = XXH3_createState();
                 XXH3_64bits_reset(state);
+                // The root signature (cached pipelines are only valid with the one they were
+                // made with): 2 since the b3 previous-constants parameter.
+                const uint32_t root_signature_version = 2;
+                XXH3_64bits_update(state, &root_signature_version, sizeof(root_signature_version));
                 XXH3_64bits_update(state, desc.vertex_shader->data(), desc.vertex_shader->size());
                 XXH3_64bits_update(state, desc.pixel_shader->data(), desc.pixel_shader->size());
                 for (const auto& e : elements)
@@ -1622,6 +1643,14 @@ float4 main(V i) : SV_Target
                 m_current_rt = &t;
             auto* d = static_cast<D3D12Texture*>(depth);
             m_current_depth = d != nullptr && d->dsv >= 0 ? d : nullptr;
+            m_current_rt2 = nullptr;
+        }
+
+        void SetRenderTargets(Rhi::Texture& target, Rhi::Texture& second, Rhi::Texture* depth) override
+        {
+            SetRenderTarget(target, depth);
+            auto& s = static_cast<D3D12Texture&>(second);
+            m_current_rt2 = s.rtv >= 0 ? &s : nullptr;
         }
 
         void SetViewport(float x, float y, float width, float height) override { m_viewport = {x, y, width, height, 0.0f, 1.0f}; }
@@ -1641,7 +1670,7 @@ float4 main(V i) : SV_Target
             if (!EnsureOpen() || !Allocate(size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, u))
                 return;
             memcpy(u.cpu, data, size);
-            m_list->SetGraphicsRootConstantBufferView(UINT(block), u.gpu);
+            m_list->SetGraphicsRootConstantBufferView(block == Rhi::ConstantBlock::Previous ? UINT(kRootPreviousConstants) : UINT(block), u.gpu);
         }
 
         void SetVertexBuffer(uint32_t slot, const void* data, uint32_t size, uint32_t stride) override
@@ -1750,7 +1779,7 @@ float4 main(V i) : SV_Target
         void TransitionPending()
         {
             for (D3D12Texture* t : m_pending_srv)
-                if (t != m_current_rt && t != m_current_depth)
+                if (t != m_current_rt && t != m_current_rt2 && t != m_current_depth)
                     Use(*t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             m_pending_srv.clear();
         }
@@ -1761,15 +1790,21 @@ float4 main(V i) : SV_Target
                 return false;
             TransitionPending();
             Use(*m_current_rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            const D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(uint32_t(m_current_rt->rtv));
+            D3D12_CPU_DESCRIPTOR_HANDLE rtvs[2] = {Rtv(uint32_t(m_current_rt->rtv)), {}};
+            UINT rtv_count = 1;
+            if (m_current_rt2 != nullptr)
+            {
+                Use(*m_current_rt2, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                rtvs[rtv_count++] = Rtv(uint32_t(m_current_rt2->rtv));
+            }
             if (m_current_depth != nullptr)
             {
                 Use(*m_current_depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                 const D3D12_CPU_DESCRIPTOR_HANDLE dsv = Dsv(uint32_t(m_current_depth->dsv));
-                m_list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+                m_list->OMSetRenderTargets(rtv_count, rtvs, FALSE, &dsv);
             }
             else
-                m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                m_list->OMSetRenderTargets(rtv_count, rtvs, FALSE, nullptr);
             m_list->RSSetViewports(1, &m_viewport);
             m_list->RSSetScissorRects(1, &m_scissor);
             m_list->OMSetStencilRef(m_stencil_ref);
@@ -1809,6 +1844,7 @@ float4 main(V i) : SV_Target
             PIXBeginEvent(m_list.Get(), "Frame");
             BindRootState();
             m_current_rt = nullptr;
+            m_current_rt2 = nullptr;
             m_current_depth = nullptr;
             m_current_pipeline = nullptr;
             return true;
@@ -1942,6 +1978,10 @@ float4 main(V i) : SV_Target
                 params[kRootTextures2D + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             }
             D3D12_ROOT_SIGNATURE_DESC rs{};
+            params[kRootPreviousConstants].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            params[kRootPreviousConstants].Descriptor.ShaderRegister = 3;
+            params[kRootPreviousConstants].Descriptor.RegisterSpace = 4;
+            params[kRootPreviousConstants].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             rs.NumParameters = kRootParameterCount;
             rs.pParameters = params;
             rs.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
@@ -2255,6 +2295,7 @@ float4 main(V i) : SV_Target
         bool m_open = false;
         bool m_ring_full_logged = false;
         D3D12Texture* m_current_rt = nullptr;
+        D3D12Texture* m_current_rt2 = nullptr; // SetRenderTargets' second target
         D3D12Texture* m_current_depth = nullptr;
         D3D12Pipeline* m_current_pipeline = nullptr;
         std::vector<D3D12Texture*> m_pending_srv;

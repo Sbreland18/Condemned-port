@@ -289,6 +289,14 @@ private:
     void EndObjectFrame();
     static constexpr uint32_t kKeptConstants = 256 * 4; // c0-c255, as uploaded
     bool m_object_motion = false;
+    // Step 2: the motion variants of the scene shaders (object_motion_shader.h), by the
+    // original's compiled shader, and the logical-size motion target the scene draws write
+    // beside the colour target (RGBA16F: motion in pixels, z = 1 where written).
+    const CompiledShader* GetMotionShader(bool pixel, const CompiledShader& original, uint64_t hash);
+    std::unordered_map<const CompiledShader*, CompiledShader> m_motion_shaders;
+    std::unique_ptr<Rhi::Texture> m_object_motion_rt;
+    bool m_object_motion_failed = false;
+    uint32_t m_motion_draws = 0; // this frame: scene draws drawn with the variants
     std::unordered_map<uint64_t, std::vector<uint32_t>> m_draw_constants[2]; // [m_draw_current]: this frame
     uint32_t m_draw_current = 0;
     std::unordered_map<uint64_t, uint32_t> m_draw_occurrences; // this frame, per key without occurrence

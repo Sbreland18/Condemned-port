@@ -8,12 +8,13 @@
 //   --show-resolve A   present the resolve target at guest address A (hex) instead of the frame
 //   --show-draw N      present the logical render target as it is after draw N of each frame
 //   --scene-view V     present a scene buffer instead of the frame (runtime/gpu/scene_buffers.h):
-//                      depth, normals, motion or reprojection
+//                      depth, normals, motion, reprojection or objects (per-object motion)
 //   --no-streamline    do not load NVIDIA Streamline (DLSS) on an NVIDIA GPU
 //   --jitter           jitter the 3D scene as for a temporal upscaler, without one (to check the
 //                      jitter's cancellation with --scene-view reprojection)
-//   --object-motion    per-object motion vectors (docs/phase4-modern.md, in progress): keeps
-//                      each 3D draw's constants for the next frame and logs the match rate
+//   --object-motion    per-object motion vectors (docs/phase4-modern.md, in testing): scene
+//                      draws also write their own motion, from their previous-frame constants
+//                      (with --jitter or an upscaler, which mark the scene draws)
 //   --check-frame N    at VdSwap N read back the presented frame and exit: 0 if it looks rendered
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 //   --capture-output PREFIX@S1,S2,...  write the back buffer as presented (HDR10: PQ / Rec.2020)

@@ -150,6 +150,9 @@ namespace Rhi
         bool stencil_test = false;
         StencilFace front, back;
         uint8_t stencil_read_mask = 0xFF, stencil_write_mask = 0xFF;
+        // A second colour target (Unknown: none), written without blending, all channels: the
+        // per-object motion target (object_motion_shader.h). Bound with SetRenderTargets.
+        Format second_format = Format::Unknown;
     };
 
     class Pipeline
@@ -158,7 +161,9 @@ namespace Rhi
         virtual ~Pipeline() = default;
     };
 
-    enum class ConstantBlock : uint8_t { Vertex = 0, Pixel = 1, Shared = 2 };
+    // b0-b3 space4. Previous: a scene draw's previous-frame vertex constants, for the per-object
+    // motion shader variants (object_motion_shader.h).
+    enum class ConstantBlock : uint8_t { Vertex = 0, Pixel = 1, Shared = 2, Previous = 3 };
 
     // Temporal upscalers (CLAUDE.md §5.5): one interface over the vendor SDKs, implemented by
     // the backend (the SDKs record into its command lists). Which ones a build has depends on
@@ -303,6 +308,8 @@ namespace Rhi
 
         // Draw state and draws. Data passed by pointer is copied into the frame's upload memory.
         virtual void SetRenderTarget(Texture& target, Texture* depth = nullptr) = 0;
+        // Two colour targets of the same size (pipelines with a second_format).
+        virtual void SetRenderTargets(Texture& target, Texture& second, Texture* depth) = 0;
         virtual void SetViewport(float x, float y, float width, float height) = 0;
         virtual void SetScissor(int32_t left, int32_t top, int32_t right, int32_t bottom) = 0;
         virtual void SetPipeline(Pipeline& pipeline) = 0;

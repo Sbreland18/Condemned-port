@@ -8,7 +8,8 @@
 //                                      was drawn
 //   motion vectors R16G16_FLOAT        pixels from where a point is this frame to where it was
 //                                      in the previous frame (previous - current, +y down), as
-//                                      DLSS / FSR / XeSS take them; camera motion only, see below
+//                                      DLSS / FSR / XeSS take them; the objects' own motion
+//                                      where the scene draws gave it, else the camera's (below)
 // for the upscalers and denoisers that come later (Phase 4 SDKs, Phase 5).
 //
 // Inputs. The scene depth: the logical depth target, copied at each full-size depth resolve of
@@ -18,9 +19,10 @@
 // world-to-clip matrix, set by patches/scene_camera.cpp; menus and loading screens have none,
 // and then nothing is exported). The previous frame's camera gives the motion vectors.
 //
-// Motion vectors are those of the camera: every pixel is reprojected as if it were static
-// geometry. Moving objects (characters, physics props) get their camera motion only; per-object
-// motion needs each draw's previous transform and is future work (docs/phase4-modern.md).
+// Motion vectors are those of the camera (every pixel reprojected as if it were static
+// geometry), except where the scene draws wrote the per-object motion target
+// (object_motion_shader.h, CommandProcessor --object-motion): there each pixel moves with
+// its object, from that draw's previous-frame constants (docs/phase4-modern.md).
 //
 // Camera jitter (CommandProcessor, for temporal upscalers): the scene is drawn shifted by the
 // frame's jitter, so the depth at pixel p is that of the point at p + 0.5 - jitter of the
@@ -48,8 +50,11 @@ public:
         Reprojection, // |frame - previous frame fetched at the motion vector| x 4: near black
                       // where the vectors are right (static scenery under camera motion); both
                       // frames' jitter is taken into account
+        Objects,      // where the scene draws gave their own motion: green, plus red by its
+                      // distance from the camera's (2 pixels = full red); near black where the
+                      // camera's motion is used
     };
-    // Parses a --scene-view value: off, depth, normals, motion, reprojection.
+    // Parses a --scene-view value: off, depth, normals, motion, reprojection, objects.
     static bool ParseDebugView(const char* text, DebugView& out);
 
     explicit SceneBuffers(Rhi::Device* device) : m_device(device) {}
@@ -58,7 +63,10 @@ public:
     // A full-size depth resolve: copy the rectangle of the logical depth target. width x height:
     // the scene's render size (the buffers' size), the top-left of the target when the scene is
     // drawn below the logical size (upscaler modes).
-    void CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height);
+    // object_motion: the logical-size per-object motion target (R16G16B16A16_FLOAT), copied
+    // over the same rectangle; nullptr without per-object motion.
+    void CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height,
+                      Rhi::Texture* object_motion = nullptr);
 
     // Export the buffers when the frame has scene depth and a camera: once the scene is drawn
     // (for an upscaler, before post-processing), else at the swap. Once per frame; true if
@@ -87,7 +95,8 @@ private:
     enum Pass : uint8_t { kCopyDepth, kLinearDepth, kNormals, kMotion, kDebug, kPassCount };
     Rhi::Pipeline* GetPipeline(Pass pass);
     bool EnsureTextures(uint32_t width, uint32_t height);
-    void RunPass(Pass pass, Rhi::Texture& target, const void* constants, uint32_t constants_size, const uint32_t (&indices)[8],
+    static constexpr uint32_t kIndexCount = 12; // the SharedConstants of kPixel
+    void RunPass(Pass pass, Rhi::Texture& target, const void* constants, uint32_t constants_size, const uint32_t (&indices)[kIndexCount],
                  const Rhi::Rect* scissor = nullptr);
 
     Rhi::Device* m_device;
@@ -95,7 +104,10 @@ private:
     std::unique_ptr<Rhi::Pipeline> m_pipelines[kPassCount];
     bool m_pipeline_failed[kPassCount] = {};
     std::unique_ptr<Rhi::Texture> m_depth, m_linear, m_normals, m_motion, m_debug, m_previous_front;
+    std::unique_ptr<Rhi::Texture> m_object_motion; // copy of the per-object motion target
     bool m_depth_captured = false; // this frame
+    bool m_object_captured = false; // this frame
+    bool m_has_object_motion = false; // the last export
     bool m_previous_front_valid = false;
     uint64_t m_exported_frame = 0;
     Video::SceneCamera m_previous_camera;

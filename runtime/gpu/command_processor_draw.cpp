@@ -11,6 +11,7 @@
 
 #include "command_processor.h"
 #include "guest_memory.h"
+#include "object_motion_shader.h"
 #include "log.h"
 #include "port_config.h"
 
@@ -20,6 +21,8 @@
 #include <cstdio>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 
 #define XXH_INLINE_ALL
@@ -882,6 +885,25 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     desc.pixel_shader = &ps.bytecode;
     desc.color_format = Rhi::Format::R8G8B8A8_UNORM;
 
+    // Per-object motion: scene draws that write depth, unblended, take the motion variants and
+    // write the motion target too. Blended draws (glass, smoke, particles) and those that write
+    // no depth (shadow volumes, decals) leave the motion of what is behind them.
+    const bool scaled = ScaledDraw();
+    const bool scene_draw = scaled || SceneDraw();
+    bool motion = false;
+    if (m_object_motion && scene_draw && desc.depth_write && !desc.blend && desc.write_mask != 0 && prim != 0x08)
+    {
+        const CompiledShader* mvs = GetMotionShader(false, vs, m_vs);
+        const CompiledShader* mps = mvs != nullptr ? GetMotionShader(true, ps, m_ps) : nullptr;
+        if (mps != nullptr && m_object_motion_rt != nullptr)
+        {
+            desc.vertex_shader = &mvs->bytecode;
+            desc.pixel_shader = &mps->bytecode;
+            desc.second_format = Rhi::Format::R16G16B16A16_FLOAT;
+            motion = true;
+        }
+    }
+
     std::string key;
     Append(key, desc.vertex_shader);
     Append(key, desc.pixel_shader);
@@ -896,6 +918,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     Append(key, desc.op);
     Append(key, desc.op_alpha);
     Append(key, desc.write_mask);
+    Append(key, desc.second_format);
     Append(key, desc.depth_test);
     Append(key, desc.depth_write);
     Append(key, desc.depth_func);
@@ -985,7 +1008,6 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     const float W = float(RenderWidth()), H = float(RenderHeight());
     // At a lower render resolution (upscaler modes) the logical target's picture is drawn into
     // its top-left RW x RH pixels: the same clip space, a smaller viewport and scissor.
-    const bool scaled = ScaledDraw();
     const float RW = scaled ? float(m_render_size[0]) : W, RH = scaled ? float(m_render_size[1]) : H;
     shared[70] = ((vte >> 8) & 1) | (((vte >> 9) & 1) << 1) | (((vte >> 10) & 1) << 2); // c17.z
     const float ndc_scale[4] = {2.0f * scale[0] / W, -2.0f * scale[1] / H, scale[2], 0.0f};
@@ -1046,9 +1068,9 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         memcpy(&vs_constants[255 * 4], &w, 4);
     }
 
-    // Per-object motion (in progress): this scene draw's previous constants.
-    if (m_object_motion && (scaled || SceneDraw()))
-        NoteObjectDraw(g, vs_constants);
+    // Per-object motion: this scene draw's previous-frame constants, or its own when it has
+    // none (and then the flag says to use the camera's motion).
+    const uint32_t* previous_constants = m_object_motion && scene_draw ? NoteObjectDraw(g, vs_constants) : nullptr;
 
     // Scissor (logical coordinates; the window offset is not applied, see the file comment).
     const uint32_t tl = R(PA_SC_WINDOW_SCISSOR_TL), br = R(PA_SC_WINDOW_SCISSOR_BR);
@@ -1066,7 +1088,18 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
              static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
     Rhi::ScopedMarker marker(*m_device, name);
     const Rhi::Rect scissor = scaled ? ScaleRect({left, top, right, bottom}) : Rhi::Rect{left, top, right, bottom};
-    m_device->SetRenderTarget(*m_rt, m_depth.get());
+    if (motion)
+    {
+        m_device->SetRenderTargets(*m_rt, *m_object_motion_rt, m_depth.get());
+        uint32_t previous[ObjectMotionShader::kPreviousBlockFloat4s * 4];
+        memcpy(previous, previous_constants != nullptr ? previous_constants : vs_constants, sizeof(vs_constants));
+        const float params[4] = {previous_constants != nullptr ? 1.0f : 0.0f, RW, RH, 0.0f};
+        memcpy(&previous[1024], params, sizeof(params));
+        m_device->SetConstants(Rhi::ConstantBlock::Previous, previous, sizeof(previous));
+        m_motion_draws++;
+    }
+    else
+        m_device->SetRenderTarget(*m_rt, m_depth.get());
     m_device->SetViewport(0.0f, 0.0f, RW, RH);
     m_device->SetScissor(scissor.left, scissor.top, scissor.right, scissor.bottom);
     m_device->SetPipeline(*pipeline_it->second);
@@ -1421,7 +1454,8 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
         // The scene's depth (full-size resolves; the shadow map and other small targets are not)
         // for the scene buffers export at the swap, at the scene's render resolution.
         if (pitch == RenderWidth() && height == RenderHeight())
-            m_scene.CaptureDepth(*m_depth, read_rect, scaled ? m_render_size[0] : RenderWidth(), scaled ? m_render_size[1] : RenderHeight());
+            m_scene.CaptureDepth(*m_depth, read_rect, scaled ? m_render_size[0] : RenderWidth(), scaled ? m_render_size[1] : RenderHeight(),
+                                 m_object_motion ? m_object_motion_rt.get() : nullptr);
     }
     else if (scaled)
     {
@@ -1539,21 +1573,50 @@ const uint32_t* CommandProcessor::NoteObjectDraw(const Geometry& g, const uint32
     return it->second.data();
 }
 
+const CommandProcessor::CompiledShader* CommandProcessor::GetMotionShader(bool pixel, const CompiledShader& original, uint64_t hash)
+{
+    auto [it, created] = m_motion_shaders.try_emplace(&original);
+    CompiledShader& c = it->second;
+    if (created)
+    {
+        std::string hlsl, error;
+        if (!ObjectMotionShader::MakeVariant(original.translation.hlsl, pixel, hlsl, error))
+            LOG_GPU(WARN, "Object motion: %s shader %016llX has no motion variant (%s); its draws get camera motion",
+                    pixel ? "pixel" : "vertex", static_cast<unsigned long long>(hash), error.c_str());
+        else if (!m_device->CompileShader(hlsl, pixel, c.bytecode, error))
+            LOG_GPU(ERROR, "Object motion: %s shader %016llX's motion variant did not compile; its draws get camera motion:\n%s",
+                    pixel ? "pixel" : "vertex", static_cast<unsigned long long>(hash), error.c_str());
+        else
+        {
+            c.ok = true;
+            c.translation = original.translation;
+            c.translation.hlsl = std::move(hlsl);
+        }
+        if (!m_shader_dump_dir.empty() && c.ok)
+        {
+            char name[64];
+            snprintf(name, sizeof(name), "%016llX_%s_motion.hlsl", static_cast<unsigned long long>(hash), pixel ? "ps" : "vs");
+            std::ofstream(std::filesystem::path(m_shader_dump_dir) / name, std::ios::binary) << c.translation.hlsl;
+        }
+    }
+    return c.ok ? &c : nullptr;
+}
+
 void CommandProcessor::EndObjectFrame()
 {
     if (!m_object_motion)
         return;
     if (m_object_draws != 0 && (m_object_frames++ % 600) == 0)
-        LOG_GPU(INFO, "Object motion: frame %llu, %u scene draws, %u (%.0f%%) matched to the previous frame",
+        LOG_GPU(INFO, "Object motion: frame %llu, %u scene draws, %u (%.0f%%) matched to the previous frame, %u drawn with motion",
                 static_cast<unsigned long long>(m_last_swap + 1), m_object_draws, m_object_matched,
-                100.0 * double(m_object_matched) / double(m_object_draws));
+                100.0 * double(m_object_matched) / double(m_object_draws), m_motion_draws);
     // A frame without scene draws (menus, loading) breaks the chain: nothing to match next.
     m_draw_current ^= 1;
     m_draw_constants[m_draw_current].clear();
     if (m_object_draws == 0)
         m_draw_constants[m_draw_current ^ 1].clear();
     m_draw_occurrences.clear();
-    m_object_draws = m_object_matched = 0;
+    m_object_draws = m_object_matched = m_motion_draws = 0;
 }
 
 bool CommandProcessor::ScaledDraw()
@@ -1841,6 +1904,11 @@ void CommandProcessor::ClearAfterResolve(uint32_t copy_control, const Rhi::Rect&
                                float(v >> 24) / 255.0f};
         m_device->ClearTexture(*m_rt, rgba, &rect);
     }
+    if ((copy_control & 0x300) != 0 && m_object_motion_rt != nullptr)
+    {
+        const float none[4] = {0, 0, 0, 0};
+        m_device->ClearTexture(*m_object_motion_rt, none, &rect);
+    }
     if ((copy_control & 0x200) != 0)
     {
         const uint32_t v = R(RB_DEPTH_CLEAR), d24 = v >> 8;
@@ -1878,6 +1946,24 @@ bool CommandProcessor::EnsureTargets()
     m_rt = std::move(rt);
     const float black[4] = {0, 0, 0, 1};
     m_device->ClearTexture(*m_rt, black);
+    if (m_object_motion && !m_object_motion_failed)
+    {
+        td.format = Rhi::Format::R16G16B16A16_FLOAT;
+        td.render_target = true;
+        td.depth_stencil = false;
+        td.name = "object motion (logical)";
+        m_object_motion_rt = m_device->CreateTexture(td);
+        if (m_object_motion_rt == nullptr)
+        {
+            m_object_motion_failed = true;
+            LOG_GPU(ERROR, "Object motion: the %ux%u motion target could not be created; camera motion only", td.width, td.height);
+        }
+        else
+        {
+            const float none[4] = {0, 0, 0, 0};
+            m_device->ClearTexture(*m_object_motion_rt, none);
+        }
+    }
     m_device->ClearDepth(*m_depth, 1.0f, 0);
     return true;
 }
