@@ -1052,6 +1052,11 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     }
     memcpy(&shared[72], ndc_scale, 16);  // c18
     memcpy(&shared[76], ndc_offset, 16); // c19
+    // Ray-traced reflections (xenos_shader_common.h): scene draws whose pixel shader samples a
+    // cube map trace the reflection ray instead and take the colour of the surface it hits.
+    if (m_rt_reflections && m_observer != nullptr && ps.translation.samples_cube && (scene_draw || SceneCameraDraw()) &&
+        RtReflectionsBound(RW, RH))
+        shared[69] |= 4; // SPEC_CONSTANT_RT_REFLECTIONS
 
     uint32_t vs_constants[1024], ps_constants[1024];
     Video::ReadRegisters(ALU_CONSTANTS_VS, 1024, vs_constants);
@@ -1673,10 +1678,11 @@ void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, 
         m_capture_skipped = 0;
         m_capture_camera = Video::GetSceneCamera(m_last_swap + 1, m_captured.camera) &&
                            SceneBuffers::ClipToEyeRelativeWorld(m_captured.camera, m_captured.clip_to_world);
-        if (m_capture_camera && m_capture_buffer == nullptr)
+        if (m_capture_camera && m_capture_buffers[0] == nullptr)
         {
-            m_capture_buffer = m_device->CreateStreamOutputBuffer(kCaptureBytes, "ray tracing geometry capture");
-            if (m_capture_buffer == nullptr)
+            m_capture_buffers[0] = m_device->CreateStreamOutputBuffer(kCaptureBytes, "ray tracing geometry capture 0");
+            m_capture_buffers[1] = m_device->CreateStreamOutputBuffer(kCaptureBytes, "ray tracing geometry capture 1");
+            if (m_capture_buffers[0] == nullptr || m_capture_buffers[1] == nullptr)
             {
                 LOG_GPU(WARN, "Scene capture: no stream-output buffer (no ray tracing on this device): nothing is captured");
                 m_capture_failed = true;
@@ -1700,7 +1706,7 @@ void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, 
     key = Mix(key, XXH3_64bits(vs_constants, kKeptConstants * 4));
     if (!m_capture_keys.try_emplace(key, uint32_t(m_captured.draws.size())).second)
         return;
-    if (uint64_t(m_captured.vertex_count + vertices) * 16 > kCaptureBytes)
+    if (uint64_t(m_captured.vertex_count + vertices) * Rhi::kCapturedVertexBytes > kCaptureBytes)
     {
         m_capture_skipped++;
         return;
@@ -1751,7 +1757,7 @@ void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, 
         memcpy(&constants[i], &zero, 4);
     memcpy(&constants[66], &zero, 4);
     memcpy(&constants[67], &zero, 4);
-    m_device->SetStreamOutput(m_capture_buffer.get(), m_captured.draws.empty());
+    m_device->SetStreamOutput(m_capture_buffers[m_capture_index].get(), m_captured.draws.empty());
     m_device->SetPipeline(*pipeline_it->second);
     m_device->SetConstants(Rhi::ConstantBlock::Vertex, vs_constants, kKeptConstants * 4);
     m_device->SetConstants(Rhi::ConstantBlock::Shared, constants, sizeof(constants));
@@ -1771,6 +1777,12 @@ void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, 
     d.vs = m_vs;
     d.ps = m_ps;
     d.alpha_test = alpha_test;
+    // shared: bindless indices for s0-s15 by kind (c0-c3 2D, c4-c7 3D, c8-c11 cube), then the
+    // samplers (c12-c15). A 2D texture at fetch constant 0 has a 2D index other than 0 (the
+    // default black texture).
+    d.texture = shared[0];
+    d.sampler = shared[48];
+    d.has_texture = d.texture != 0;
     m_captured.draws.push_back(d);
     m_captured.vertex_count += vertices;
 }
@@ -1782,7 +1794,8 @@ void CommandProcessor::EndCaptureFrame(uint64_t swap_index)
     if (m_observer == nullptr || !had)
         return;
     m_captured.frame = swap_index;
-    m_captured.positions = m_capture_buffer.get();
+    m_captured.positions = m_capture_buffers[m_capture_index].get();
+    m_capture_index ^= 1; // the next frame captures into the other buffer
     m_captured.width = RenderWidth();
     m_captured.height = RenderHeight();
     m_captured.frame_texture = m_front;
@@ -2372,6 +2385,26 @@ float4 main(float4 pos : SV_Position) : SV_Target
     m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
     m_device->Draw(3);
     return true;
+}
+
+bool CommandProcessor::RtReflectionsBound(float width, float height)
+{
+    const uint64_t frame = m_last_swap + 1;
+    if (m_reflection_frame != frame)
+    {
+        m_reflection_frame = frame;
+        m_reflection_ok = false;
+        ReflectionQuery query;
+        query.width = width;
+        query.height = height;
+        if (m_device->RasterRayQueries() && Video::GetSceneCamera(frame, query.camera) &&
+            SceneBuffers::ClipToEyeRelativeWorld(query.camera, query.clip_to_world))
+            m_reflection_ok = m_observer->ReflectionBindings(query, m_reflection_bindings);
+    }
+    // Every such draw binds them again: the device starts each of its frames with none.
+    if (m_reflection_ok)
+        m_device->SetRasterRayBindings(&m_reflection_bindings);
+    return m_reflection_ok;
 }
 
 bool CommandProcessor::MakeTraceQuery(const Rhi::Rect& rect, float width, float height, TraceQuery& query)

@@ -10,10 +10,12 @@
 // (ObjectMotionShader::MakeCaptureVariant) and stream output. The variant turns the guest's clip
 // position into the world position relative to the eye with the inverse of the frame's scene
 // camera (Video::GetSceneCamera), so every scene draw made with that camera lands in one world
-// space. Stream output writes each triangle's three vertices (float4, w = 1) one after another,
-// strips included, into the frame's capture buffer. A draw seen before in the frame (the same
-// shader, vertex and index buffers, count and vertex constants: the scene is drawn in three
-// tiles, and objects again for other passes) is not captured again.
+// space. Stream output writes each triangle's three vertices (float4 position, w = 1, then
+// TEXCOORD0 as the vertex shader wrote it: Rhi::kCapturedVertexBytes) one after another, strips
+// included, into the frame's capture buffer. There are two, a frame each in turn, so the last
+// frame's vertices can be read while this frame's are captured. A draw seen before in the frame
+// (the same shader, vertex and index buffers, count and vertex constants: the scene is drawn in
+// three tiles, and objects again for other passes) is not captured again.
 
 #include "kernel_video.h"
 #include "rhi.h"
@@ -23,15 +25,20 @@
 
 struct CapturedDraw
 {
-    uint32_t first_vertex = 0, vertex_count = 0; // in CapturedScene::positions (16 bytes each)
+    uint32_t first_vertex = 0, vertex_count = 0; // in CapturedScene::positions (Rhi::kCapturedVertexBytes each)
     uint64_t vs = 0, ps = 0;                     // microcode hashes
     bool alpha_test = false;
+    // Its first texture (fetch constant 0) if that is a 2D texture: bindless texture and
+    // sampler indices (Rhi::Device::TextureIndex, SamplerIndex). The game's materials take
+    // their colour from it (texture coordinates TEXCOORD0).
+    bool has_texture = false;
+    uint32_t texture = 0, sampler = 0;
 };
 
 struct CapturedScene
 {
     uint64_t frame = 0;              // its VdSwap number
-    Rhi::Buffer* positions = nullptr; // float4 per vertex (xyz: world position minus the eye, w = 1)
+    Rhi::Buffer* positions = nullptr; // per vertex: float4 (xyz: world position minus the eye, w = 1), float4 TEXCOORD0
     uint32_t vertex_count = 0;
     std::vector<CapturedDraw> draws;
     Video::SceneCamera camera;
@@ -56,6 +63,15 @@ struct TraceQuery
     float clip_to_world[16] = {};   // this frame's clip to eye-relative world
 };
 
+// Ray-traced reflections: what the scene's pixel shaders that sample a cube map need to trace
+// their reflection rays for the rest of the frame (xenos_shader_common.h).
+struct ReflectionQuery
+{
+    Video::SceneCamera camera;     // this frame's
+    float clip_to_world[16] = {};  // this frame's clip to eye-relative world
+    float width = 0, height = 0;   // the scene's pixels (render size)
+};
+
 class SceneObserver
 {
 public:
@@ -68,6 +84,14 @@ public:
     // each pixel's hemisphere is (1: nothing near, 0: closed); query.light is not used. nullptr
     // if it cannot tell.
     virtual Rhi::Texture* TraceAmbientOcclusion(const TraceQuery& query) { (void)query; return nullptr; }
+    // Ray-traced reflections: once a frame, before its first draw that samples a cube map. Fills
+    // bindings (Rhi::RasterRayBindings; what they point to stays valid until the frame's swap)
+    // and returns true, or false if there is nothing to trace (the cube maps are sampled).
+    virtual bool ReflectionBindings(const ReflectionQuery& query, Rhi::RasterRayBindings& bindings)
+    {
+        (void)query, (void)bindings;
+        return false;
+    }
     // GPU thread, at the frame's swap, while its commands are still being recorded. Returns a
     // texture to present instead of the frame (a debug view), or nullptr.
     virtual Rhi::Texture* OnSceneCaptured(const CapturedScene& scene) = 0;

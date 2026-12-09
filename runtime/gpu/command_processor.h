@@ -60,6 +60,7 @@ public:
     // Ray-traced shadows in place of the game's stencil shadow volumes (needs an observer;
     // Config::rt_shadows, docs/phase5-rt.md "Milestone 3").
     void SetRtShadows(bool on) { m_rt_shadows = on; }
+    void SetRtReflections(bool on) { m_rt_reflections = on; }
     // Ray-traced ambient occlusion on the game's base pass (Config::rt_ao).
     void SetRtAo(bool on) { m_rt_ao = on; }
 
@@ -378,9 +379,10 @@ private:
     void CaptureDraw(const Geometry& g, const CompiledShader& vs, uint32_t prim, const uint32_t* vs_constants,
                      const uint32_t* shared, bool alpha_test);
     void EndCaptureFrame(uint64_t swap_index);
-    static constexpr uint32_t kCaptureBytes = 64u << 20; // 4M vertices
+    static constexpr uint32_t kCaptureBytes = 32u << 20; // each: 1M vertices (Rhi::kCapturedVertexBytes)
     SceneObserver* m_observer = nullptr;
-    std::unique_ptr<Rhi::Buffer> m_capture_buffer;
+    std::unique_ptr<Rhi::Buffer> m_capture_buffers[2]; // a frame each in turn
+    uint32_t m_capture_index = 0;                      // this frame's
     bool m_capture_failed = false;
     std::unordered_map<const CompiledShader*, CompiledShader> m_capture_shaders;
     std::unordered_map<std::string, std::unique_ptr<Rhi::Pipeline>> m_capture_pipelines;
@@ -407,6 +409,14 @@ private:
     // occlusion.
     void RtAoDraw(bool base_pass, bool blended, const Rhi::Rect& scissor, float width, float height);
     bool m_rt_ao = false;
+    // Ray-traced reflections: draws whose pixel shader samples a cube map trace their
+    // reflection rays (SPEC_CONSTANT_RT_REFLECTIONS) with the observer's bindings, asked for
+    // once a frame.
+    bool RtReflectionsBound(float width, float height);
+    bool m_rt_reflections = false;
+    uint64_t m_reflection_frame = 0; // the frame (m_last_swap + 1) m_reflection_bindings are for
+    bool m_reflection_ok = false;
+    Rhi::RasterRayBindings m_reflection_bindings;
     bool m_ao_pending = false; // base-pass draws since the last occlusion pass
     Rhi::Rect m_ao_rect;
     std::unique_ptr<Rhi::Pipeline> m_ao_apply;

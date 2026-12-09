@@ -54,9 +54,9 @@ namespace
     }
 }
 
-bool Rhi::CompileD3D12Shader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error)
+bool Rhi::CompileD3D12Shader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error, bool sm65)
 {
-    return CompileD3D12ShaderProfile(hlsl, pixel ? L"ps_6_0" : L"vs_6_0", bytecode, error);
+    return CompileD3D12ShaderProfile(hlsl, pixel ? (sm65 ? L"ps_6_5" : L"ps_6_0") : (sm65 ? L"vs_6_5" : L"vs_6_0"), bytecode, error);
 }
 
 bool Rhi::CompileD3D12ShaderProfile(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& bytecode,

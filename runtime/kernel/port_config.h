@@ -53,6 +53,11 @@ namespace Port
         // base pass gives each surface (its ambient term) is darkened where nearby geometry
         // closes it in. Needs DirectX Raytracing 1.1; ignored without it.
         bool rt_ao = false;
+        // Ray-traced reflections (docs/phase5-rt.md "Milestone 3"): the game's reflective
+        // materials (cars, wet ground) trace their reflection ray instead of sampling a cube map,
+        // and show the texture of the surface it hits. Needs DirectX Raytracing 1.1 and shader
+        // model 6.5; ignored without them.
+        bool rt_reflections = false;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

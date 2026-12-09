@@ -380,3 +380,108 @@ Level 1 alley, AO on against off, on the same build:
   surfaces. Temporal accumulation comes with the denoiser milestone.
 - **Shared limits.** It shares the shadows' limits: one-frame-old BVH, only on-screen geometry.
   The alpha-tested fence and litter no longer occlude, either for AO or for shadows.
+
+## Milestone 3: ray-traced reflections (`RtReflections`)
+
+### How the game reflects
+
+With every cube-map fetch tinted magenta (a temporary change to `tfetchCube`), the alley
+shows its reflective surfaces: the police car's body, the wet gutters along both kerbs, the wet
+patch under the lamp, a drainpipe and a roof edge.
+
+The translated pixel shaders show how they use the sample (E294 base pass, F0E9 / 0938 / 88EB
+lit passes, 4793, D752):
+- The reflection vector is built as `d = 2 (n.v) (-n) + v`, from the normal-mapped normal and
+  the eye vector.
+- The cube sample is blended into the material's colour by a mask texture:
+  `lerp(diffuse, cube * mask.rgb, mask.a)`.
+- The pass's lights then shade that colour. The glass shader (4555) multiplies the sample by
+  vertex colour and texture instead.
+
+So the game treats the reflection as a texture that its lights shade, not as light added on top.
+
+Two checks fix the vector's space:
+- A temporary view of the vector as a colour.
+- `--rt-view normals`, which shows +Y up and the camera looking along +Z.
+
+On the floor the vector is mostly +Z with a little +Y, which is a grazing reflection in that
+frame. So the vector is in the world rotation of the BVH.
+
+### What `RtReflections = on` does
+
+- **Where the trace happens.** It runs inside the game's own pixel shaders. The pixel shader
+  has the exact per-pixel, normal-mapped reflection vector, and the base pass that uses it runs
+  before that pixel's depth exists, so a separate pass after the fact could not do it.
+- **Capture.** The capture streams out TEXCOORD0 after each position (32 bytes a vertex,
+  `Rhi::kCapturedVertexBytes`). It also records each draw's first texture: fetch constant 0 if
+  it is a 2D texture, with its sampler. There are two capture buffers, one per frame in turn, so
+  this frame's pixel shaders can read the vertices that the last frame's BVH was built from.
+- **Hit table.** At the swap the RT module uploads a hit table: each geometry's first triangle,
+  then per draw its first triangle, texture and sampler.
+- **Shader side.**
+  - Translated pixel shaders that sample a cube map record their position and the draw's
+    constants at the top (`xenosRayBegin`, inserted by `xenos_shader.cpp`).
+  - On devices that trace from pixel shaders (`RasterRayQueries`: DXR 1.1 and shader model 6.5),
+    they are compiled for shader model 6.5. Their cached DXIL is named `_ps65`.
+  - `xenos_shader_common.h` declares the bindings (t0-t2 space5, b5 space4) for those shaders
+    only.
+- **Per draw.** For a scene-camera draw whose pixel shader samples a cube map, the renderer sets
+  `SPEC_CONSTANT_RT_REFLECTIONS` and binds `Rhi::RasterRayBindings`. Those are the TLAS, the
+  vertices, the hit table and the constants: clip to the BVH's world, ray start 2, length 4096,
+  the pixel footprint. The renderer asks the observer for them once a frame.
+- **`tfetchCube`.**
+  - It traces the vector from the pixel's world position (from its depth) against opaque
+    geometry (instance mask 1).
+  - On a hit, it finds the draw (binary search on the first triangles) and interpolates the
+    triangle's texture coordinates.
+  - It samples the draw's texture at a mip level from the ray's footprint: the eye to surface to
+    hit distance, against the triangle's texels per unit of area.
+  - On a miss it samples the cube map.
+- **Brightness.** The hit is not lit (the traced-lighting milestones come next). So the texture
+  is scaled, per channel, so that its average (its last mip level) has the colour of the cube
+  map in that direction. That keeps the game's brightness and tint. Its night cube maps are dark
+  blue-grey: a red light shading a blue reflection gives almost nothing, as the game intended.
+- **Cache.** The root signature has the new parameters, so the pipeline cache's root-signature
+  version is now 4. Older caches are rebuilt; before the bump the debug layer reported cached
+  pipelines that no longer matched (IDs 970 / 972).
+
+### Verification
+
+Level 1 alley, the same build with reflections off and on:
+
+- **The flashing light.** The police car's light flashes red and blue on the far walls. That
+  light's pass is one of the reflective shaders (0938), so the frames have to be compared at the
+  same phase of the flash. Ten frames of each run, one second apart, over the far wall:
+
+  | | raster | traced |
+  |---|---|---|
+  | red frames, mean R | 57-68 | 59-66 |
+  | blue frames, mean B | 54-88 | 58-88 |
+  | dark frames, mean RGB | 20 / 19.7 / 19 | 20 / 19.7 / 19 |
+
+  Single frames had first looked like the traced version lit the walls red. They were frames
+  where the light happened to be off in the raster run.
+- **Surfaces.** A temporary view of the raw traced colour shows:
+  - the left gutter taking the light grey of the kerb beside it;
+  - the wet patch under the lamp taking the door and wall textures.
+
+  In the final image the wet patch has the structure of what it reflects instead of the cube
+  map's smooth blur.
+- **Debug layer and tests.** GPU-based validation with shadows, AO and reflections on, twice
+  (rebuilding the pipeline cache, then loading it): no messages apart from the known ID 820
+  warnings. ctest 8/8.
+- **Cost.** Within run-to-run noise: 78 against 91 fps, 1% lows 68 against 69, with the camera
+  in different places at the measured second. VRAM +160 MB (the BVH and the two capture
+  buffers).
+- **Menu.** PC Settings > Ray tracing > Reflections toggles and saves.
+
+### Limits
+
+- **No lighting at the hit.** The reflection shows what is there, at the cube map's brightness.
+  A lit doorway reflected in a dark puddle is no brighter than an unlit wall. Traced lighting at
+  hits comes with global illumination.
+- **Texture slot 0.** The hit's colour is the draw's texture at fetch constant 0. That is the
+  diffuse texture for the alley's materials, but other materials may use another slot.
+- **Alpha-tested geometry.** It is not reflected (opaque instances only): fences and litter.
+- **Shared limits.** As with shadows and AO, the BVH is one frame old, and geometry off screen
+  is missing. Reflections of things behind the camera fall back to the cube map.

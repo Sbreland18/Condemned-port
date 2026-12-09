@@ -241,7 +241,8 @@ int main(int argc, char** argv)
     // Ray tracing: only when asked for, and only on a device that has it.
     RtScene rt_scene(presenter.GetDevice());
     const bool rt_shadows = Port::Config::Get().rt_shadows, rt_ao = Port::Config::Get().rt_ao;
-    if (rt_view != RtScene::DebugView::Off || rt_shadows || rt_ao)
+    const bool rt_reflections = Port::Config::Get().rt_reflections;
+    if (rt_view != RtScene::DebugView::Off || rt_shadows || rt_ao || rt_reflections)
     {
         if (rt_scene.Available())
         {
@@ -249,13 +250,17 @@ int main(int argc, char** argv)
             command_processor.SetSceneObserver(&rt_scene);
             command_processor.SetRtShadows(rt_shadows);
             command_processor.SetRtAo(rt_ao);
+            command_processor.SetRtReflections(rt_reflections);
             if (rt_shadows)
                 LOG_RT(INFO, "Ray-traced shadows on (graphics.ini RtShadows)");
             if (rt_ao)
                 LOG_RT(INFO, "Ray-traced ambient occlusion on (graphics.ini RtAo)");
+            if (rt_reflections)
+                LOG_RT(INFO, "Ray-traced reflections on (graphics.ini RtReflections)%s",
+                       presenter.GetDevice().RasterRayQueries() ? "" : ", but this device has no shader model 6.5: ignored");
         }
         else
-            LOG_RT(WARN, "RtShadows / RtAo / --rt-view: this device has no ray tracing (DXR 1.1); ignored");
+            LOG_RT(WARN, "RtShadows / RtAo / RtReflections / --rt-view: this device has no ray tracing (DXR 1.1); ignored");
     }
     command_processor.SetJitter(jitter);
     command_processor.SetObjectMotion(object_motion);

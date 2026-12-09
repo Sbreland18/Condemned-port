@@ -138,9 +138,9 @@ void main(uint3 id : SV_DispatchThreadID)
         // by the instance's ID plus the geometry's index) plus its index in the geometry.
         const uint prim = g_DrawStarts.Load(g_GeometryTable + (q.CommittedInstanceID() + q.CommittedGeometryIndex()) * 4u) +
                           q.CommittedPrimitiveIndex();
-        const float3 a = asfloat(g_Positions.Load3(prim * 48u));
-        const float3 b = asfloat(g_Positions.Load3(prim * 48u + 16u));
-        const float3 c = asfloat(g_Positions.Load3(prim * 48u + 32u));
+        const float3 a = asfloat(g_Positions.Load3(prim * 96u)); // 32 bytes per vertex (Rhi::kCapturedVertexBytes)
+        const float3 b = asfloat(g_Positions.Load3(prim * 96u + 32u));
+        const float3 c = asfloat(g_Positions.Load3(prim * 96u + 64u));
         float3 n = normalize(cross(b - a, c - a));
         n = dot(n, dir) > 0.0 ? -n : n;
         if (g_View == 1)
@@ -385,13 +385,13 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
     for (const CapturedDraw& d : scene.draws)
     {
         auto& list = d.alpha_test ? alpha : opaque;
-        if (!list.empty() && list.back().offset / 16 + list.back().vertex_count == d.first_vertex)
+        if (!list.empty() && list.back().offset / Rhi::kCapturedVertexBytes + list.back().vertex_count == d.first_vertex)
             list.back().vertex_count += d.vertex_count;
         else
         {
             Rhi::RayGeometry g;
             g.vertices = scene.positions;
-            g.offset = d.first_vertex * 16;
+            g.offset = d.first_vertex * Rhi::kCapturedVertexBytes;
             g.vertex_count = d.vertex_count;
             list.push_back(g);
         }
@@ -408,7 +408,7 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
         instance.mask = mask;
         instance.id = uint32_t(m_geometry_starts.size());
         for (const Rhi::RayGeometry& g : list)
-            m_geometry_starts.push_back(g.offset / 48);
+            m_geometry_starts.push_back(g.offset / (3 * Rhi::kCapturedVertexBytes));
         instances.push_back(instance);
     };
     add(*m_blas, opaque, 1);
@@ -421,6 +421,7 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
     m_built = true;
     for (int i = 0; i < 3; i++)
         m_built_eye[i] = scene.camera.eye[i];
+    BuildHitTable(scene);
     if ((m_frames++ % 600) == 0)
     {
         LOG_RT(INFO, "Ray tracing: frame %llu, BLAS of %u triangles from %zu draws, TLAS of 1 instance, %zu lights",
@@ -438,6 +439,66 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
                        l.type == Video::SceneLight::Type::Point ? "" : Matrix(l.transform).c_str());
     }
     return m_view != DebugView::Off ? DrawDebugView(scene) : nullptr;
+}
+
+// The hit table (xenos_shader_common.h, g_RayTable): each geometry's first triangle, then per
+// draw its first triangle and texture. The next frame's reflective pixel shaders read it with
+// this frame's vertices (the renderer captures the next frame into its other buffer).
+void RtScene::BuildHitTable(const CapturedScene& scene)
+{
+    std::vector<uint32_t> data(m_geometry_starts);
+    m_hit_draws_at = uint32_t(data.size());
+    for (const CapturedDraw& d : scene.draws)
+    {
+        data.push_back(d.first_vertex / 3);
+        data.push_back(d.texture);
+        data.push_back(d.sampler);
+        data.push_back(d.has_texture ? 1u : 0u);
+    }
+    m_hit_draws = uint32_t(scene.draws.size());
+    m_hit_vertices = scene.positions;
+    const uint32_t bytes = uint32_t(data.size() * 4);
+    if (m_hit_table == nullptr || m_hit_table->Size() < bytes)
+        m_hit_table = m_device.CreateBuffer(std::max<uint32_t>(bytes * 2, 4096), "ray tracing hit table");
+    if (m_hit_table == nullptr || data.empty())
+        m_hit_draws = 0;
+    else
+        m_device.UploadBuffer(*m_hit_table, 0, data.data(), bytes);
+}
+
+bool RtScene::ReflectionBindings(const ReflectionQuery& query, Rhi::RasterRayBindings& bindings)
+{
+    if (!m_built || m_hit_draws == 0 || m_hit_vertices == nullptr || query.width <= 0.0f || query.height <= 0.0f)
+        return false;
+    // This frame's clip -> world relative to this frame's eye, moved to the structures' eye
+    // (rows 0-2 += shift * row 3: the shift is added after the divide by w).
+    float shift[3];
+    for (int i = 0; i < 3; i++)
+        shift[i] = float(double(query.camera.eye[i]) - m_built_eye[i]);
+    std::memcpy(m_reflection_constants.clip_to_world, query.clip_to_world, sizeof(query.clip_to_world));
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 4; c++)
+            m_reflection_constants.clip_to_world[r * 4 + c] += shift[r] * query.clip_to_world[12 + c];
+    m_reflection_constants.screen[0] = 2.0f / query.width;
+    m_reflection_constants.screen[1] = -2.0f / query.height;
+    m_reflection_constants.screen[2] = kReflectionStart;
+    m_reflection_constants.screen[3] = kReflectionLength;
+    // A pixel's height at distance 1: 2 / (height * view_to_clip[1][1]).
+    const float yy = query.camera.view_to_clip[5];
+    m_reflection_constants.footprint[0] = yy > 0.0f ? 2.0f / (query.height * yy) : 0.0f;
+    for (int i = 0; i < 3; i++)
+        m_reflection_constants.footprint[1 + i] = shift[i];
+    m_reflection_constants.info[0] = m_hit_draws;
+    m_reflection_constants.info[1] = m_hit_draws_at;
+    bindings = {};
+    bindings.scene = m_tlas.get();
+    bindings.buffers[0] = m_hit_vertices;
+    bindings.buffers[1] = m_hit_table.get();
+    bindings.constants = &m_reflection_constants;
+    bindings.constants_size = sizeof(m_reflection_constants);
+    if ((m_reflection_frames++ % 600) == 0)
+        LOG_RT(INFO, "Ray-traced reflections: %u draws in the hit table", m_hit_draws);
+    return true;
 }
 
 Rhi::Texture* RtScene::DrawDebugView(const CapturedScene& scene)

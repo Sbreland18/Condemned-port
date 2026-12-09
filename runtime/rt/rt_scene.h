@@ -41,9 +41,28 @@ public:
     Rhi::Texture* TraceShadows(const TraceQuery& query) override;
     // Ray-traced ambient occlusion: per pixel of the rectangle, how open its hemisphere is.
     Rhi::Texture* TraceAmbientOcclusion(const TraceQuery& query) override;
+    // Ray-traced reflections from the scene's pixel shaders (xenos_shader_common.h): the last
+    // frame's structures, vertices and hit table.
+    bool ReflectionBindings(const ReflectionQuery& query, Rhi::RasterRayBindings& bindings) override;
 
 private:
     Rhi::Texture* DrawDebugView(const CapturedScene& scene);
+    void BuildHitTable(const CapturedScene& scene);
+
+    // Reflection rays start this far from the surface (units: the structures are a frame old
+    // and the surface's position comes from its depth) and end this far away (then the cube map).
+    static constexpr float kReflectionStart = 2.0f, kReflectionLength = 4096.0f;
+    std::unique_ptr<Rhi::Buffer> m_hit_table;
+    Rhi::Buffer* m_hit_vertices = nullptr; // the renderer's capture buffer the structures were built from
+    uint32_t m_hit_draws = 0, m_hit_draws_at = 0;
+    struct ReflectionConstants // xenos_shader_common.h, RayConstants
+    {
+        float clip_to_world[16];
+        float screen[4];
+        float footprint[4];
+        uint32_t info[4];
+    } m_reflection_constants{};
+    uint64_t m_reflection_frames = 0;
 
     Rhi::Device& m_device;
     DebugView m_view = DebugView::Off;

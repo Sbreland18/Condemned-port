@@ -54,6 +54,10 @@ namespace
     constexpr uint32_t kSamplerCount = 256;
     constexpr uint32_t kRenderTargetViewCount = 256;    // back buffers + render target textures
 
+    // Buffers read by shaders: compute dispatches and the scene's pixel shaders both.
+    constexpr D3D12_RESOURCE_STATES kShaderResourceState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
     // Root parameters (xenos_shader_common.h).
     enum RootParameter : UINT
     {
@@ -65,6 +69,10 @@ namespace
         kRootTexturesCube,      // t0 space2
         kRootSamplers,          // s0 space3
         kRootPreviousConstants, // b3 space4 (Rhi::ConstantBlock::Previous)
+        kRootRayScene,          // t0 space5 (Rhi::RasterRayBindings, ray-traced reflections)
+        kRootRayBuffer0,        // t1 space5
+        kRootRayBuffer1,        // t2 space5
+        kRootRayConstants,      // b5 space4
         kRootParameterCount
     };
 
@@ -1020,10 +1028,12 @@ float4 main(V i) : SV_Target
         // A first run (no cache yet) still compiles each shader when it is first drawn.
         static constexpr uint32_t kManifestMagic = 0x4D4F5343; // "CSOM"
         // Cached pipelines are only valid with the root signature they were made with: 2 since
-        // the b3 previous-constants parameter, 3 since stream output is allowed. It is part of
-        // each pipeline's library name and of the manifest's version, and a manifest of another
-        // version discards the pipeline library with it (its pipelines could not be loaded).
-        static constexpr uint32_t kRootSignatureVersion = 3;
+        // the b3 previous-constants parameter, 3 since stream output is allowed, 4 since the
+        // ray-traced reflections' parameters (t0-t2 space5, b5 space4; the capture pipelines'
+        // stream output has two entries). It is part of each pipeline's library name and of the
+        // manifest's version, and a manifest of another version discards the pipeline library
+        // with it (its pipelines could not be loaded).
+        static constexpr uint32_t kRootSignatureVersion = 4;
         static constexpr uint32_t kManifestVersion = kRootSignatureVersion;
 
         struct ManifestState // the fixed-state fields of D3D12_GRAPHICS_PIPELINE_STATE_DESC hashed into the library name
@@ -1302,11 +1312,11 @@ float4 main(V i) : SV_Target
                     m_library_hits, m_prebuilt_hits, m_library_misses);
         }
 
-        static std::string CacheName(const std::string& hlsl, bool pixel)
+        static std::string CacheName(const std::string& hlsl, bool pixel, bool sm65)
         {
             char name[48];
-            snprintf(name, sizeof(name), "%016llx_%s.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())),
-                     pixel ? "ps" : "vs");
+            snprintf(name, sizeof(name), "%016llx_%s%s.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())),
+                     pixel ? "ps" : "vs", sm65 ? "65" : "");
             return name;
         }
 
@@ -1378,9 +1388,62 @@ float4 main(V i) : SV_Target
                 return;
             }
             LOG_GPU(INFO, "D3D12: DXR ray tracing tier %d.%d available", int(o5.RaytracingTier) / 10, int(o5.RaytracingTier) % 10);
+            D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_5};
+            m_ray_query_shaders = SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+                                  sm.HighestShaderModel >= D3D_SHADER_MODEL_6_5;
+            if (!m_ray_query_shaders)
+                LOG_GPU(INFO, "D3D12: no shader model 6.5: the scene's shaders cannot trace rays (no ray-traced reflections)");
         }
 
         bool RayTracingSupported() const override { return m_device5 != nullptr; }
+        bool RasterRayQueries() const override { return m_ray_query_shaders; }
+
+        // Pixel shaders that sample a cube map are compiled for shader model 6.5 where the
+        // device traces rays from them (xenos_shader_common.h: their ray-traced reflections
+        // need RayQuery); everything else for 6.0.
+        bool RayQueryShader(const std::string& hlsl, bool pixel) const
+        {
+            return pixel && m_ray_query_shaders && hlsl.find("tfetchCube(s") != std::string::npos;
+        }
+
+        void SetRasterRayBindings(const Rhi::RasterRayBindings* bindings) override
+        {
+            if (!m_ray_query_shaders || !EnsureOpen())
+                return;
+            m_raster_ray = {};
+            if (bindings != nullptr)
+            {
+                auto* scene = static_cast<D3D12AccelerationStructure*>(bindings->scene);
+                if (scene != nullptr && scene->buffer != nullptr)
+                    m_raster_ray.scene = scene->buffer->GetGPUVirtualAddress();
+                for (int i = 0; i < 2; i++)
+                    if (auto* b = static_cast<D3D12Buffer*>(bindings->buffers[i]); b != nullptr)
+                    {
+                        Use(*b, kShaderResourceState);
+                        m_raster_ray.buffers[i] = b->resource->GetGPUVirtualAddress();
+                    }
+                Upload u;
+                if (bindings->constants_size != 0 &&
+                    Allocate(bindings->constants_size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, u))
+                {
+                    memcpy(u.cpu, bindings->constants, bindings->constants_size);
+                    m_raster_ray.constants = u.gpu;
+                }
+            }
+            ApplyRasterRayBindings();
+        }
+
+        // A root SRV or CBV needs an address: an absent one points at the upload ring, which the
+        // shaders never read (they trace only when the draw's constants say so).
+        void ApplyRasterRayBindings()
+        {
+            const D3D12_GPU_VIRTUAL_ADDRESS fallback = m_frames[m_frame_slot].upload_gpu;
+            auto or_fallback = [&](D3D12_GPU_VIRTUAL_ADDRESS a) { return a != 0 ? a : fallback; };
+            m_list->SetGraphicsRootShaderResourceView(kRootRayScene, or_fallback(m_raster_ray.scene));
+            m_list->SetGraphicsRootShaderResourceView(kRootRayBuffer0, or_fallback(m_raster_ray.buffers[0]));
+            m_list->SetGraphicsRootShaderResourceView(kRootRayBuffer1, or_fallback(m_raster_ray.buffers[1]));
+            m_list->SetGraphicsRootConstantBufferView(kRootRayConstants, or_fallback(m_raster_ray.constants));
+        }
 
         std::unique_ptr<Rhi::Pipeline> CreateStreamOutputPipeline(const Rhi::PipelineDesc& desc)
         {
@@ -1390,13 +1453,15 @@ float4 main(V i) : SV_Target
             for (const auto& e : desc.elements)
                 elements.push_back({"TEXCOORD", e.semantic_index, ToDxgi(e.format), e.slot, e.offset,
                                     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
-            const D3D12_SO_DECLARATION_ENTRY entry{0, "SV_Position", 0, 0, 4, 0};
-            const UINT stride = 16;
+            // Per vertex: the capture variant's position, then TEXCOORD0 as the vertex shader
+            // wrote it (Rhi::kCapturedVertexBytes).
+            const D3D12_SO_DECLARATION_ENTRY entries[] = {{0, "SV_Position", 0, 0, 4, 0}, {0, "TEXCOORD", 0, 0, 4, 0}};
+            const UINT stride = Rhi::kCapturedVertexBytes;
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
             pd.pRootSignature = m_root_signature.Get();
             pd.VS = {desc.vertex_shader->data(), desc.vertex_shader->size()};
-            pd.StreamOutput.pSODeclaration = &entry;
-            pd.StreamOutput.NumEntries = 1;
+            pd.StreamOutput.pSODeclaration = entries;
+            pd.StreamOutput.NumEntries = UINT(std::size(entries));
             pd.StreamOutput.pBufferStrides = &stride;
             pd.StreamOutput.NumStrides = 1;
             pd.StreamOutput.RasterizedStream = D3D12_SO_NO_RASTERIZED_STREAM;
@@ -1642,7 +1707,7 @@ float4 main(V i) : SV_Target
             {
                 auto* b = static_cast<D3D12Buffer*>(bindings.buffers[i]);
                 if (b != nullptr)
-                    Use(*b, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    Use(*b, kShaderResourceState); // also readable by the raster ray bindings' pixel shaders
                 m_list->SetComputeRootShaderResourceView(kComputeBuffer0 + i, b != nullptr ? b->resource->GetGPUVirtualAddress() : fallback);
             }
             const D3D12_GPU_DESCRIPTOR_HANDLE heap = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
@@ -1686,7 +1751,8 @@ float4 main(V i) : SV_Target
             error.clear();
             if (m_cache_dir.empty())
                 return false;
-            const std::string name = CacheName(hlsl, pixel);
+            const bool sm65 = RayQueryShader(hlsl, pixel);
+            const std::string name = CacheName(hlsl, pixel, sm65);
             {
                 std::lock_guard lock(m_prebuilt_mutex);
                 if (m_dxil.count(name) != 0)
@@ -1696,7 +1762,7 @@ float4 main(V i) : SV_Target
             if (std::filesystem::exists(m_cache_dir / "shaders" / name, ec))
                 return false;
             std::vector<uint8_t> bytecode;
-            if (!Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error))
+            if (!Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error, sm65))
                 return false;
             WriteCachedShader(name, bytecode);
             return true;
@@ -1704,9 +1770,10 @@ float4 main(V i) : SV_Target
 
         bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error) override
         {
+            const bool sm65 = RayQueryShader(hlsl, pixel);
             if (m_cache_dir.empty())
-                return Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error);
-            const std::string name = CacheName(hlsl, pixel);
+                return Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error, sm65);
+            const std::string name = CacheName(hlsl, pixel, sm65);
             const auto path = m_cache_dir / "shaders" / name;
             {
                 std::lock_guard lock(m_prebuilt_mutex);
@@ -1723,7 +1790,7 @@ float4 main(V i) : SV_Target
                 if (!bytecode.empty())
                     return true;
             }
-            if (!Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error))
+            if (!Rhi::CompileD3D12Shader(hlsl, pixel, bytecode, error, sm65))
                 return false;
             WriteCachedShader(name, bytecode);
             return true;
@@ -2509,6 +2576,7 @@ float4 main(V i) : SV_Target
             m_list->SetGraphicsRootDescriptorTable(kRootTextures3D, srv);
             m_list->SetGraphicsRootDescriptorTable(kRootTexturesCube, srv);
             m_list->SetGraphicsRootDescriptorTable(kRootSamplers, m_sampler_heap->GetGPUDescriptorHandleForHeapStart());
+            ApplyRasterRayBindings();
         }
 
         bool EnsureOpen()
@@ -2528,6 +2596,7 @@ float4 main(V i) : SV_Target
             f.overflow.clear();
             m_open = true;
             PIXBeginEvent(m_list.Get(), "Frame");
+            m_raster_ray = {}; // set again by the frame that uses them (SetRasterRayBindings)
             BindRootState();
             m_current_rt = nullptr;
             m_current_rt2 = nullptr;
@@ -2668,6 +2737,17 @@ float4 main(V i) : SV_Target
             params[kRootPreviousConstants].Descriptor.ShaderRegister = 3;
             params[kRootPreviousConstants].Descriptor.RegisterSpace = 4;
             params[kRootPreviousConstants].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            for (UINT i = 0; i < 3; i++)
+            {
+                params[kRootRayScene + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                params[kRootRayScene + i].Descriptor.ShaderRegister = i;
+                params[kRootRayScene + i].Descriptor.RegisterSpace = 5;
+                params[kRootRayScene + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            }
+            params[kRootRayConstants].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            params[kRootRayConstants].Descriptor.ShaderRegister = 5;
+            params[kRootRayConstants].Descriptor.RegisterSpace = 4;
+            params[kRootRayConstants].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
             rs.NumParameters = kRootParameterCount;
             rs.pParameters = params;
             // Stream output: the ray-tracing geometry capture (PipelineDesc::stream_output).
@@ -3006,6 +3086,13 @@ float4 main(V i) : SV_Target
         uint32_t m_frame_slot = 0;
         uint64_t m_fence_counter = 0;
         bool m_open = false;
+        // Ray-traced reflections from the scene's pixel shaders (RasterRayQueries,
+        // SetRasterRayBindings): the frame's bindings, 0 where unset.
+        bool m_ray_query_shaders = false;
+        struct
+        {
+            D3D12_GPU_VIRTUAL_ADDRESS scene = 0, buffers[2] = {}, constants = 0;
+        } m_raster_ray;
         bool m_ring_full_logged = false;
         D3D12Texture* m_current_rt = nullptr;
         D3D12Texture* m_current_rt2 = nullptr; // SetRenderTargets' second target

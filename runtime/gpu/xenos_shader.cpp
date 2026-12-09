@@ -31,6 +31,20 @@ namespace XenosShader
         recompiler.pixelShaderConstantCount = 256;
         recompiler.recompile(container.data(), kXenosShaderCommon);
         out.hlsl = std::move(recompiler.out);
+        // Pixel shaders that sample a cube map record their position and the draw's
+        // SPEC_CONSTANT_* bits for tfetchCube's ray-traced reflections (xenos_shader_common.h).
+        if (pixel && out.hlsl.find("tfetchCube(s") != std::string::npos)
+        {
+            static const char kCubeData[] = "\tCubeMapData cubeMapData = (CubeMapData)0;\n";
+            const size_t at = out.hlsl.find(kCubeData);
+            if (at == std::string::npos)
+            {
+                error = "a cube map is sampled but there is no CubeMapData";
+                return false;
+            }
+            out.hlsl.insert(at + sizeof(kCubeData) - 1, "\txenosRayBegin(iPos, g_SpecConstants());\n");
+            out.samples_cube = true;
+        }
         return true;
     }
 }

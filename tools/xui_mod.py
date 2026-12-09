@@ -626,6 +626,7 @@ FX_ROWS = [
 RT_ROWS = [
     ('RT_Shadows', 'check', 'Shadows'),
     ('RT_Ao', 'check', 'Ambient occlusion'),
+    ('RT_Reflections', 'check', 'Reflections'),
 ]
 RT_NOTE = 'Applied at the next start.'
 

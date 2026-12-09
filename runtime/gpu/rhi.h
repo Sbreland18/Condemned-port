@@ -267,12 +267,16 @@ namespace Rhi
     public:
         virtual ~AccelerationStructure() = default;
     };
+    // A vertex in a stream-output buffer (CreateStreamOutputBuffer): float4 position, then the
+    // vertex shader's TEXCOORD0 (float4).
+    constexpr uint32_t kCapturedVertexBytes = 32;
+
     // Non-indexed triangles: vertex_count float3 positions, each at the start of `stride` bytes
     // from `offset` in `vertices`.
     struct RayGeometry
     {
         Buffer* vertices = nullptr;
-        uint32_t offset = 0, vertex_count = 0, stride = 16;
+        uint32_t offset = 0, vertex_count = 0, stride = kCapturedVertexBytes;
         bool opaque = true;
     };
     struct RayInstance
@@ -303,6 +307,17 @@ namespace Rhi
         AccelerationStructure* scene = nullptr;
         Buffer* buffers[2] = {};
         Texture* output = nullptr;
+    };
+
+    // What the scene's pixel shaders trace when a draw sets SPEC_CONSTANT_RT_REFLECTIONS
+    // (xenos_shader_common.h, which declares them): RaytracingAccelerationStructure t0 space5,
+    // ByteAddressBuffer t1 and t2 space5 (buffers[0], buffers[1]), cbuffer b5 space4 (constants).
+    struct RasterRayBindings
+    {
+        AccelerationStructure* scene = nullptr;
+        Buffer* buffers[2] = {};
+        const void* constants = nullptr;
+        uint32_t constants_size = 0;
     };
 
     class Device
@@ -431,6 +446,10 @@ namespace Rhi
             return nullptr;
         }
         virtual void SetStreamOutput(Buffer* buffer, bool reset) { (void)buffer, (void)reset; } // VERIFIED_NOOP: no ray tracing
+        // Whether the scene's pixel shaders can trace rays (shader model 6.5), and their bindings
+        // for the rest of the frame (nullptr: none; every frame starts with none).
+        virtual bool RasterRayQueries() const { return false; }
+        virtual void SetRasterRayBindings(const RasterRayBindings* bindings) { (void)bindings; } // VERIFIED_NOOP: no ray tracing
         virtual std::unique_ptr<AccelerationStructure> CreateAccelerationStructure(const char* name)
         {
             (void)name;

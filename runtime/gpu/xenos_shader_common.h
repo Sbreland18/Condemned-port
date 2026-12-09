@@ -8,10 +8,13 @@
 //   b2 space4  SharedConstants        texture/sampler descriptor indices for s0-s15 (c0-c15),
 //                                     then the values below (c16-c19)
 //   t0 space0-2, s0 space3            bindless 2D / 3D / cube textures and samplers
+//   t0-t2 space5, b5 space4            ray-traced reflections (Rhi::RasterRayBindings), in pixel
+//                                     shaders compiled for shader model 6.5 only
 
 constexpr char kXenosShaderCommon[] = R"HLSL(
 #define SPEC_CONSTANT_R11G11B10_NORMAL (1 << 0)
 #define SPEC_CONSTANT_ALPHA_TEST       (1 << 1)
+#define SPEC_CONSTANT_RT_REFLECTIONS   (1 << 2)
 
 #define FLT_MIN asfloat(0xff7fffff)
 #define FLT_MAX asfloat(0x7f7fffff)
@@ -93,9 +96,113 @@ struct CubeMapData
     uint cubeMapIndex;
 };
 
+// Set at the top of each pixel shader that samples a cube map (xenos_shader.cpp inserts the
+// call): the pixel's position and the draw's SPEC_CONSTANT_* bits, for tfetchCube.
+static float4 g_XenosPixel;
+static uint g_XenosSpecConstants;
+
+void xenosRayBegin(float4 position, uint specConstants)
+{
+    g_XenosPixel = position;
+    g_XenosSpecConstants = specConstants;
+}
+
+#if defined(__SHADER_TARGET_MAJOR) && (__SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
+#define XENOS_RAY_QUERY 1
+
+// Ray-traced reflections (docs/phase5-rt.md "Milestone 3: ray-traced reflections"). The game's
+// reflective materials sample a cube map in the direction of the reflected view ray (a world
+// direction) and use the colour as a texture that their lights then shade. With
+// SPEC_CONSTANT_RT_REFLECTIONS the ray is traced instead, through the last frame's scene, and
+// the colour is the texture of the surface it hits, at its texture coordinates; a miss (the
+// sky, or beyond the ray's length) keeps the cube map. The hit is not lit (until the traced
+// lighting milestones): its texture is scaled, per channel, so that its average has the colour
+// of the cube map in that direction, which is how bright and what colour the game meant the
+// reflection to be. Its night cube maps are dark and blue-grey: the lights then shade the
+// reflection, and a red light on a blue reflection gives almost nothing. Unscaled textures, or
+// textures scaled only to the cube map's brightness, lit the walls red where the police car's
+// light falls.
+//   g_RayScene     the scene's opaque geometry (instance mask 1)
+//   g_RayVertices  its captured vertices: float4 position, float4 TEXCOORD0 (32 bytes each)
+//   g_RayTable     uint per geometry (InstanceID + GeometryIndex): its first triangle; then from
+//                  g_RayInfo.y, per draw: uint4 (first triangle, texture index, sampler index,
+//                  1 if it has a texture)
+RaytracingAccelerationStructure g_RayScene : register(t0, space5);
+ByteAddressBuffer g_RayVertices : register(t1, space5);
+ByteAddressBuffer g_RayTable : register(t2, space5);
+cbuffer RayConstants : register(b5, space4)
+{
+    float4 g_RayClipToWorld[4]; // this frame's clip -> the structures' world (relative to their eye)
+    float4 g_RayScreen;         // xy: 2 / width, -2 / height (pixels -> NDC); z: ray start, w: ray length (units)
+    float4 g_RayFootprint;      // x: a pixel's size per unit of distance; yzw: this frame's eye in that world
+    uint4 g_RayInfo;            // x: draws, y: where they start in g_RayTable (uints)
+};
+
+// colour: the hit's texture; average: that texture's average (its last mip level).
+bool xenosTraceReflection(float3 direction, out float3 colour, out float3 average)
+{
+    colour = 0.0;
+    average = 0.0;
+    const float4 clip = float4(g_XenosPixel.xy * g_RayScreen.xy + float2(-1.0, 1.0), g_XenosPixel.z, 1.0);
+    const float4 p = float4(dot(g_RayClipToWorld[0], clip), dot(g_RayClipToWorld[1], clip), dot(g_RayClipToWorld[2], clip),
+                            dot(g_RayClipToWorld[3], clip));
+    RayDesc ray;
+    ray.Origin = p.xyz / p.w;
+    ray.Direction = normalize(direction);
+    ray.TMin = g_RayScreen.z;
+    ray.TMax = g_RayScreen.w;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(g_RayScene, RAY_FLAG_NONE, 1, ray);
+    q.Proceed();
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        return false;
+    const uint prim = g_RayTable.Load((q.CommittedInstanceID() + q.CommittedGeometryIndex()) * 4u) + q.CommittedPrimitiveIndex();
+    uint lo = 0, hi = g_RayInfo.x; // the last draw whose first triangle is <= prim
+    while (hi - lo > 1u)
+    {
+        const uint mid = (lo + hi) / 2u;
+        if (g_RayTable.Load((g_RayInfo.y + mid * 4u) * 4u) <= prim)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    const uint4 draw = g_RayTable.Load4((g_RayInfo.y + lo * 4u) * 4u);
+    if (draw.w == 0u)
+        return false;
+    const uint v = prim * 96u;
+    const float3 pa = asfloat(g_RayVertices.Load3(v)), pb = asfloat(g_RayVertices.Load3(v + 32u)),
+                 pc = asfloat(g_RayVertices.Load3(v + 64u));
+    const float2 ta = asfloat(g_RayVertices.Load2(v + 16u)), tb = asfloat(g_RayVertices.Load2(v + 48u)),
+                 tc = asfloat(g_RayVertices.Load2(v + 80u));
+    const float2 bary = q.CommittedTriangleBarycentrics();
+    const float2 uv = ta + bary.x * (tb - ta) + bary.y * (tc - ta);
+    // Mip level: the ray's footprint (the pixel's size at the eye-to-surface-to-hit distance)
+    // in texels, from the hit triangle's texels per unit of area.
+    Texture2D<float4> texture = g_Texture2DDescriptorHeap[draw.y];
+    const float2 size = float2(getTexture2DDimensions(texture));
+    const float2 e1 = (tb - ta) * size, e2 = (tc - ta) * size;
+    const float texels = abs(e1.x * e2.y - e1.y * e2.x) / max(length(cross(pb - pa, pc - pa)), 1e-6);
+    const float distance = length(ray.Origin - g_RayFootprint.yzw) + q.CommittedRayT();
+    const float level = 0.5 * log2(max(texels * distance * distance * g_RayFootprint.x * g_RayFootprint.x, 1.0));
+    colour = texture.SampleLevel(g_SamplerDescriptorHeap[draw.z], uv, level).rgb;
+    average = texture.SampleLevel(g_SamplerDescriptorHeap[draw.z], uv, 16.0).rgb;
+    return true;
+}
+#endif
+
 float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData)
 {
-    return g_TextureCubeDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], cubeMapData.cubeMapDirections[texCoord.z]);
+    const float3 direction = cubeMapData.cubeMapDirections[texCoord.z];
+    const float4 cube = g_TextureCubeDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], direction);
+#ifdef XENOS_RAY_QUERY
+    float3 traced, average;
+    if ((g_XenosSpecConstants & SPEC_CONSTANT_RT_REFLECTIONS) != 0 && xenosTraceReflection(direction, traced, average))
+    {
+        const float3 scale = cube.rgb / max(average, 1.0 / 64.0);
+        return float4(traced * min(scale, 4.0), cube.a);
+    }
+#endif
+    return cube;
 }
 
 // Only used for NORMAL/TANGENT/BINORMAL inputs, which microcode containers never declare
