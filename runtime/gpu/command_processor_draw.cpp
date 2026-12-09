@@ -985,7 +985,14 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     const float W = float(RenderWidth()), H = float(RenderHeight());
     shared[70] = ((vte >> 8) & 1) | (((vte >> 9) & 1) << 1) | (((vte >> 10) & 1) << 2); // c17.z
     const float ndc_scale[4] = {2.0f * scale[0] / W, -2.0f * scale[1] / H, scale[2], 0.0f};
-    const float ndc_offset[4] = {2.0f * (offset[0] + half) / W - 1.0f, 1.0f - 2.0f * (offset[1] + half) / H, offset[2], 0.0f};
+    float ndc_offset[4] = {2.0f * (offset[0] + half) / W - 1.0f, 1.0f - 2.0f * (offset[1] + half) / H, offset[2], 0.0f};
+    if (JitterDraw(prim))
+    {
+        // Moves the picture by m_jitter pixels (+x right, +y down): clip xy += offset * w.
+        ndc_offset[0] += 2.0f * m_jitter[0] / W;
+        ndc_offset[1] -= 2.0f * m_jitter[1] / H;
+        m_jittered = true;
+    }
     memcpy(&shared[72], ndc_scale, 16);  // c18
     memcpy(&shared[76], ndc_offset, 16); // c19
 
@@ -1399,12 +1406,47 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
             m_scene.CaptureDepth(*m_depth, rect);
     }
     else
+    {
         m_device->CopyTexture(*rt.texture, uint32_t(lx0), uint32_t(ly0), *m_rt, uint32_t(lx0), uint32_t(ly0), uint32_t(lx1 - lx0),
                               uint32_t(ly1 - ly0));
+        if (pitch == RenderWidth() && height == RenderHeight())
+            NoteSceneColourResolve(base, lx0, lx1);
+    }
     if (m_show_draw == 0 && (m_show_resolve == 0 || base == m_show_resolve))
         m_front = rt.texture.get();
     m_frame.resolves++;
     ClearAfterResolve(copy_control, rect);
+}
+
+// The frame's first full-size colour resolve is the scene's (gameplay: three 640-pixel tiles,
+// (0-640), (576-1216), (1152-1728), each resolved to the same texture); the scene is complete
+// once those resolves cover the width from x = 0.
+void CommandProcessor::NoteSceneColourResolve(uint32_t base, int32_t left, int32_t right)
+{
+    if (m_scene_resolved)
+        return;
+    if (m_scene_colour_base == 0)
+        m_scene_colour_base = base;
+    if (base != m_scene_colour_base || left > m_scene_colour_right)
+        return;
+    m_scene_colour_right = std::max(m_scene_colour_right, right);
+    m_scene_resolved = m_scene_colour_right >= int32_t(RenderWidth());
+}
+
+bool CommandProcessor::JitterDraw(uint32_t prim) const
+{
+    // PA_SC_WINDOW_SCISSOR_TL/BR y (bits 16-29), logical coordinates as in RenderDraw.
+    const uint32_t top = (R(Reg::PA_SC_WINDOW_SCISSOR_TL) >> 16) & 0x3FFF, bottom = (R(Reg::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x3FFF;
+    if (!m_jitter_on || m_scene_resolved || prim == 0x08 || top != 0 || bottom < RenderHeight())
+        return false;
+    if (m_scene_camera < 0)
+    {
+        // The frame being drawn is the one the next swap ends; its camera is set on the game
+        // thread before its objects are drawn, so it is known by the time they reach us.
+        Video::SceneCamera camera;
+        m_scene_camera = Video::GetSceneCamera(m_last_swap + 1, camera) ? 1 : 0;
+    }
+    return m_scene_camera == 1;
 }
 
 // Depth resolve: the eDRAM depth-stencil word (24-bit unorm depth in bits 8-31, stencil in

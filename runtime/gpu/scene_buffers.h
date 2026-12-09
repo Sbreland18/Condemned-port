@@ -20,8 +20,13 @@
 //
 // Motion vectors are those of the camera: every pixel is reprojected as if it were static
 // geometry. Moving objects (characters, physics props) get their camera motion only; per-object
-// motion needs each draw's previous transform and is future work (docs/phase4-modern.md). The
-// title renders without jitter, so there is no jitter to cancel.
+// motion needs each draw's previous transform and is future work (docs/phase4-modern.md).
+//
+// Camera jitter (CommandProcessor, for temporal upscalers): the scene is drawn shifted by the
+// frame's jitter, so the depth at pixel p is that of the point at p + 0.5 - jitter of the
+// unjittered picture. The export reconstructs positions there, so linear depth, normals and
+// motion vectors are all of unjittered positions: the motion vectors carry no jitter, as
+// DLSS / FSR / XeSS expect, and the upscaler takes the jitter separately.
 //
 // Debug views (runner flag --scene-view, CLAUDE.md §8): present one buffer instead of the frame.
 
@@ -41,7 +46,8 @@ public:
         Normals,      // world normal * 0.5 + 0.5
         Motion,       // 0.5 + motion / 32 pixels in red (x) and green (y); grey = still
         Reprojection, // |frame - previous frame fetched at the motion vector| x 4: near black
-                      // where the vectors are right (static scenery under camera motion)
+                      // where the vectors are right (static scenery under camera motion); both
+                      // frames' jitter is taken into account
     };
     // Parses a --scene-view value: off, depth, normals, motion, reprojection.
     static bool ParseDebugView(const char* text, DebugView& out);
@@ -53,8 +59,9 @@ public:
     void CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect);
 
     // At the frame's swap (GPU thread): export the buffers when the frame has scene depth and
-    // a camera. Returns the texture to present instead of `front` (a debug view), or nullptr.
-    Rhi::Texture* EndFrame(uint64_t frame, Rhi::Texture* front);
+    // a camera. jitter: the scene's jitter this frame (x, y pixels), nullptr if unjittered.
+    // Returns the texture to present instead of `front` (a debug view), or nullptr.
+    Rhi::Texture* EndFrame(uint64_t frame, Rhi::Texture* front, const float* jitter);
 
     // The last exported buffers (nullptr before the first); Exported() is the frame they are of.
     Rhi::Texture* LinearDepth() const { return m_linear.get(); }
@@ -79,5 +86,6 @@ private:
     uint64_t m_exported_frame = 0;
     Video::SceneCamera m_previous_camera;
     uint64_t m_previous_camera_frame = 0;
+    float m_previous_jitter[2] = {};
     uint32_t m_exports = 0;
 };

@@ -29,6 +29,7 @@ cbuffer PassConstants : register(b1, space4)
     row_major float4x4 g_ClipToPrevClip; // clip -> the previous frame's clip
     float4 g_Size;                       // width, height, 1 / width, 1 / height
     float4 g_Params;                     // x: debug view, y: near plane
+    float4 g_Jitter;                     // xy: this frame's camera jitter (pixels), zw: the previous frame's
 };
 cbuffer SharedConstants : register(b2, space4)
 {
@@ -45,7 +46,8 @@ float Depth(int2 p)
 }
 float4 Clip(int2 p, float d)
 {
-    float2 ndc = (float2(p) + 0.5) * g_Size.zw * float2(2, -2) + float2(-1, 1);
+    // The jittered picture shows at pixel p what is at p + 0.5 - jitter without jitter.
+    float2 ndc = (float2(p) + 0.5 - g_Jitter.xy) * g_Size.zw * float2(2, -2) + float2(-1, 1);
     return float4(ndc, d, 1);
 }
 // Position relative to the eye; valid: something was drawn there (depth < 1, in front).
@@ -118,7 +120,10 @@ float4 main(float4 pos : SV_Position) : SV_Target
         if (g_HasPrevious != 0)
         {
             // Bilinear: a nearest fetch would itself be up to half a pixel off on every edge.
-            float2 q = (float2(p) + 0.5 + g_Textures[g_Motion].Load(int3(p, 0)).xy) / float2(size);
+            // Unjittered position + motion = where it was; the previous picture shows that at
+            // + its own jitter.
+            float2 mv = g_Textures[g_Motion].Load(int3(p, 0)).xy;
+            float2 q = (float2(p) + 0.5 - g_Jitter.xy + mv + g_Jitter.zw) / float2(size);
             float3 previous = g_Textures[g_PreviousFront].SampleLevel(g_Samplers[g_Sampler], q, 0).rgb;
             rgb = saturate(abs(current - previous) * 4);
         }
@@ -189,8 +194,9 @@ float4 main(float4 pos : SV_Position) : SV_Target
         float clip_to_previous_clip[16];
         float size[4];
         float params[4];
+        float jitter[4];
     };
-    static_assert(sizeof(PassConstants) == 160);
+    static_assert(sizeof(PassConstants) == 176);
 
     void Store(const Matrix in, float (&out)[16])
     {
@@ -307,7 +313,7 @@ void SceneBuffers::CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect)
     m_depth_captured = true;
 }
 
-Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front)
+Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front, const float* jitter)
 {
     const bool captured = m_depth_captured;
     m_depth_captured = false;
@@ -347,6 +353,12 @@ Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front)
     Store(reproject, c.clip_to_previous_clip);
     c.params[0] = float(m_debug_view);
     c.params[1] = -camera.view_to_clip[11]; // near plane of the title's projection (clip z = view z - near)
+    c.jitter[0] = jitter != nullptr ? jitter[0] : 0.0f;
+    c.jitter[1] = jitter != nullptr ? jitter[1] : 0.0f;
+    c.jitter[2] = has_previous ? m_previous_jitter[0] : 0.0f;
+    c.jitter[3] = has_previous ? m_previous_jitter[1] : 0.0f;
+    m_previous_jitter[0] = c.jitter[0];
+    m_previous_jitter[1] = c.jitter[1];
 
     uint32_t indices[8] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}),
                            0,

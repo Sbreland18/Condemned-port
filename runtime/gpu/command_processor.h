@@ -44,6 +44,9 @@ public:
     void SetShaderDumpDir(std::string dir) { m_shader_dump_dir = std::move(dir); }
     // Debugging (--scene-view): present a scene buffer (scene_buffers.h) instead of the frame.
     void SetSceneDebugView(SceneBuffers::DebugView view) { m_scene.SetDebugView(view); }
+    // Sub-pixel camera jitter for temporal upscalers (see m_jitter below); also the runner's
+    // --jitter, to check its cancellation in the scene buffers without an upscaler.
+    void SetJitter(bool on) { m_jitter_on = on; }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
     void IndexImageShaders();
@@ -210,5 +213,25 @@ private:
     std::set<std::string> m_logged_once;
     Rhi::Texture* m_front = nullptr;
     Rhi::Texture* m_present = nullptr; // debug view shown instead of m_front (this frame)
+    // Camera jitter. While on, the 3D scene's draws of each frame are shifted by m_jitter
+    // pixels (a Halton(2, 3) sequence of kJitterPhases offsets in [-0.5, 0.5)), folded into the
+    // viewport offset (g_NdcOffset). The scene is drawn in tiles (predicated tiling: 640-pixel
+    // eDRAM surfaces at 1728x720, each ending in a colour resolve to the full-size scene
+    // texture), then post-processing and the HUD. Jittered: draws with a full-height scissor
+    // (not the shadow map or the 320x240 reflection) that are not rectangle lists (screen-space
+    // passes), while the frame has a scene camera and the scene colour has not been resolved
+    // across the whole width yet, i.e. before post-processing and the HUD.
+    bool JitterDraw(uint32_t prim) const;
+    void NoteSceneColourResolve(uint32_t base, int32_t left, int32_t right);
+    bool m_jitter_on = false;
+    uint32_t m_jitter_index = 0;
+    float m_jitter[2] = {};
+    bool m_jittered = false;           // a draw was jittered this frame
+    bool m_logged_jitter = false;
+    uint32_t m_scene_colour_base = 0;  // the frame's first full-size colour resolve destination
+    int32_t m_scene_colour_right = 0;  // resolved from x = 0 up to here
+    bool m_scene_resolved = false;     // the scene colour is resolved across the whole width
+    mutable int m_scene_camera = -1; // this frame: -1 not known yet, 0 none, 1 has one
+    uint64_t m_last_swap = 0;        // index of the last swap (the frame drawn now is the next)
     SceneBuffers m_scene;
 };

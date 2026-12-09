@@ -564,14 +564,49 @@ Limits:
 
 - The motion vectors are the camera's. Characters and physics props get only the camera
   motion part. Per-object motion needs each draw's previous transform and is future work.
-- The game renders without jitter, so there is nothing to cancel yet. An upscaler that adds
-  jitter will have to add it to the projection and remove it here.
+- Jitter is cancelled (see Camera jitter below): the vectors and the linear depth describe
+  the unjittered picture.
 - Menus and loading screens have no camera, and nothing is exported for them.
 - The buffers are available through `CommandProcessor::GetSceneBuffers()`. No consumer
   exists until the upscaler SDKs.
 
 All five pipelines (copy, three exports, debug view) are created through the RHI. The
 pipeline manifest therefore records them, and the next start pre-builds them.
+
+### Camera jitter (`--jitter`, `CommandProcessor::JitterDraw`)
+
+Temporal upscalers (DLSS, FSR, XeSS) need the scene drawn with a different sub-pixel offset
+every frame. The port adds this to the projection itself:
+
+- **Sequence.** Halton(2, 3), indices 1-8, minus 0.5, so offsets lie in [-0.5, 0.5) pixels.
+  The next frame's offset is chosen at each swap.
+- **How.** The offset is added to the viewport offset (`g_NdcOffset`, c19) that folds the
+  Xenos viewport into clip space. That is the same as adding it to the projection: every
+  vertex moves by exactly the offset in pixels, whatever its depth.
+- **Which draws.** The scene is drawn in tiles (predicated tiling): three 640-pixel eDRAM
+  surfaces at (0-640), (576-1216) and (1152-1728). Each ends with a colour resolve to the
+  full-size scene texture, and post-processing and the HUD follow. A draw is jittered when
+  all of these hold:
+  - the frame has a scene camera (menus and loading screens are never jittered);
+  - its scissor covers the full render height (this leaves out the 128x128 shadow map and
+    the 320x240 reflection target, drawn with other cameras);
+  - it is not a rectangle list (screen-space passes and clears, which must stay on the pixel
+    grid);
+  - the frame's first full-size colour resolve (the scene texture) has not yet covered the
+    whole width from x = 0.
+  So post-processing and the HUD stay unjittered.
+- **Cancellation.** The scene buffers get the frame's offset and the previous frame's
+  offset. Clip positions are rebuilt from the pixel centre minus the offset, so linear
+  depth, normals and motion vectors describe the unjittered picture: the motion vectors
+  carry no jitter, as DLSS, FSR and XeSS expect. The reprojection view samples the previous
+  picture at the pixel plus the vector plus the jitter difference (previous minus current).
+- **Off by default.** Jitter without an upscaler only makes the picture shimmer, so for now
+  only `--jitter` turns it on. The upscalers will turn it on with themselves. The log has
+  `Camera jitter: first jittered frame (VdSwap #N), offset (x, y) pixels`.
+
+The first attempt keyed on surface pitch equal to the render width and stopped at the first
+full-size depth resolve. It never jittered anything: gameplay surfaces have a 640 pitch, and
+each tile resolves depth three times, the first before the scene is drawn.
 
 ### Debug views (`--scene-view`, CLAUDE.md §8)
 
@@ -609,6 +644,14 @@ afterwards.
   camera pair one frame earlier, i.e. (frame - 1, frame - 2). That half showed every edge
   doubled, as with no motion vectors, while the left half (frame, frame - 1) stayed black.
   So the camera of frame N is paired with that frame's depth and picture.
+- **Jitter cancellation (`--scene-view reprojection --jitter`).** A temporary build
+  cancelled the jitter difference only in the left half of the screen. Screenshots were
+  taken 172, 175 and 178 s after the load screen, standing still. The right half shows
+  every edge, as a picture moved by the uncompensated sub-pixel offset should. The left half
+  is near black. Mean brightness, left and right: 10.1 and 17.1, 3.0 and 14.1, 8.1 and 14.9.
+  The HUD health bar shows up in the compensated half. That is correct: the HUD is drawn
+  unjittered, so shifting it by the jitter difference shows its edges. The same jitter
+  build, without the debug view, rendered the frame normally.
 - **`depth` and `normals`.** Both match the picture:
   - depth shades from the car in front to the buildings behind;
   - the sky is black;
