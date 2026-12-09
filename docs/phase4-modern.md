@@ -1082,3 +1082,30 @@ the same calls (`Rhi::Device::SetLowLatency` and `LatencySleep`), implemented by
 - **Not tested on AMD hardware.** The machine has only the NVIDIA GPU. The calls follow the
   SDK's header and sample exactly. Checking that `Anti-Lag 2: available` and `Anti-Lag 2:
   on` appear needs a run on a Radeon with a current driver.
+
+## DirectStorage: measured, deferred
+
+CLAUDE.md §5.2 plans DirectStorage (async I/O and GPU decompression) for faster level loads.
+Before adding it, I measured what the game's loads spend on reading files.
+
+- **Method.** I timed every `NtReadFile` (count, bytes, time inside the host `ReadFile`) in a
+  temporary build that was not committed. The run went from boot through the main menu into
+  the first level.
+- **Result (warm file cache, NVMe SSD):**
+
+  | Stretch | Reads | Data | Time in `ReadFile` |
+  | --- | --- | --- | --- |
+  | Boot and front end | 8,600 | 58.7 MB | 23 ms |
+  | Level 1 load, from the load screen to its first frame (1.6 s) | 700 | 48 MB | about 10 ms |
+
+  Even from a cold cache, 48 MB is about 25 ms at 2 GB/s. The 1.6 s load is the game's own
+  work (decoding, building its world), not waiting for the disk.
+- **Decision.** DirectStorage cannot shorten these loads noticeably.
+  - The game asks for its data synchronously, in small reads, into its own memory.
+  - Its data is not GPU-compressed, so GPU decompression has nothing to do.
+  - It is left out for now. It becomes worth doing for large replacement texture packs
+    loaded from `/mods/` (Phase 5 PBR materials), where the port, not the game, decides how
+    to read and decompress.
+- **Package.** `Microsoft.Direct3D.DirectStorage` on NuGet (1.4.0, November 2026) needs no
+  licence acceptance (`requireLicenseAcceptance` is false in its metadata). Nothing was
+  downloaded.
