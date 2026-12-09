@@ -19,6 +19,8 @@
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 //   --capture-output PREFIX@S1,S2,...  write the back buffer as presented (HDR10: PQ / Rec.2020)
 //                      to PREFIX-S.bbuf at S seconds after the window opens (tools/bbuf.py reads it)
+//   --config-dir DIR   read and write graphics.ini, bindings.ini and audio.ini in DIR instead of
+//                      next to the executable (scripted test runs keep the player's own files)
 //   --dump-xui-schema NAMES@OUT  write the XUI classes named in NAMES (one per line) and their
 //                      property definitions to OUT (patches/xui_schema_dump.cpp, tools/xui_mod.py)
 // Closing the window ends the process with exit code 0.
@@ -98,11 +100,19 @@ int main(int argc, char** argv)
     std::string capture_prefix;
     std::vector<double> capture_seconds;
     bool mute = false;
+    std::string config_dir; // empty: next to the executable
     for (int i = 1; i < argc;)
     {
         int consumed = 0;
         if (strcmp(argv[i], "--gpu-validation") == 0)
             gpu_validation = true, consumed = 1;
+        else if (strcmp(argv[i], "--config-dir") == 0 && i + 1 < argc)
+        {
+            config_dir = argv[i + 1];
+            if (!config_dir.empty() && config_dir.back() != '\\' && config_dir.back() != '/')
+                config_dir += '\\';
+            consumed = 2;
+        }
         else if (strcmp(argv[i], "--trace-draws") == 0 && i + 1 < argc)
         {
             char* end = nullptr;
@@ -175,10 +185,11 @@ int main(int argc, char** argv)
         return code;
 
     SDL_SetMainReady();
-    {
-        const char* base = SDL_GetBasePath(); // graphics.ini next to the executable (port_config.h)
-        Port::LoadConfig(std::string(base != nullptr ? base : "") + "graphics.ini"); // problems logged
-    }
+    // The settings files: next to the executable, or in --config-dir.
+    if (config_dir.empty())
+        if (const char* base = SDL_GetBasePath(); base != nullptr)
+            config_dir = base;
+    Port::LoadConfig(config_dir + "graphics.ini"); // problems logged (port_config.h)
     {
         // Back-buffer size from AspectRatio (graphics.ini) or the desktop display's shape.
         int display_w = 0, display_h = 0;
@@ -193,19 +204,14 @@ int main(int argc, char** argv)
     if (!capture_seconds.empty())
         presenter.SetCaptures(capture_prefix, capture_seconds);
     HostInput input;
-    {
-        const char* base = SDL_GetBasePath(); // next to the executable, like the shader cache
-        input.Init(presenter.Window(), std::string(base != nullptr ? base : "") + "bindings.ini"); // failures logged
-    }
+    input.Init(presenter.Window(), config_dir + "bindings.ini"); // failures logged
     Kernel::SetInputProvider(&input);
     // Audio output for the XAudio render driver (audio.ini next to the executable: backend,
     // dynamic-range preset, mute on focus loss, volume); --mute keeps it (and so the title's
     // audio clock) running at volume 0, as the ctest runs do.
     Audio::HostAudio audio;
     {
-        const char* base = SDL_GetBasePath();
-        const Audio::Settings audio_settings =
-            Audio::LoadSettings(std::string(base != nullptr ? base : "") + "audio.ini"); // problems logged
+        const Audio::Settings audio_settings = Audio::LoadSettings(config_dir + "audio.ini"); // problems logged
         if (audio.Init(audio_settings, mute)) // failures logged; the render driver then paces itself
             Kernel::SetAudioSink(&audio);
     }
