@@ -485,3 +485,75 @@ Level 1 alley, the same build with reflections off and on:
 - **Alpha-tested geometry.** It is not reflected (opaque instances only): fences and litter.
 - **Shared limits.** As with shadows and AO, the BVH is one frame old, and geometry off screen
   is missing. Reflections of things behind the camera fall back to the cube map.
+
+## Milestone 3: ray-traced global illumination (`RtGi`)
+
+### Where it goes
+
+The base pass gives each surface its texture times the level's ambient colour (pixel shader
+ADA0: `oC0.rgb = tex0.rgb * C0.rgb + tex1.rgb`). The light groups then add each light's direct
+light. Light bounced off other surfaces is not drawn at all; the flat ambient term stands in for
+it. RtGi traces one bounce of the engine's own lights and adds it to the base pass, at the point
+where AO is applied (`RtAoDraw`). The light groups add on top of that, so the order changes
+nothing.
+
+### What `RtGi = on` does
+
+The code is in `runtime/rt/rt_scene.cpp` (`TraceIndirect`, `kGiShader`) and
+`runtime/gpu/command_processor_draw.cpp` (`RtAoDraw`).
+
+- **The pixel's own texture.** A short ray from the eye to the position the pixel's depth gives
+  finds the surface there. Its draw's texture (the hit table of the reflections milestone) is
+  sampled at the interpolated coordinates, at the pixel's mip level.
+  - Alpha-tested draws are tested in the ray query (alpha >= 0.5), so the litter layer counts
+    only where it is drawn. The hit table's per-draw word is now flags: 1 textured,
+    2 alpha-tested.
+  - A pixel whose surface is not found gets no bounce light.
+- **Gather.** These are the AO shader's 12 cosine-weighted rays (the same fixed per-pixel
+  spiral), now up to 400 units long and taking the nearest hit. At each hit:
+  - The light there is evaluated as the game lights a surface, using the lights debug view's
+    model: NdotL, (1 - d / radius)^2, and spot cones.
+  - One light is picked in proportion to its unshadowed light at that point, and gets one
+    shadow ray. That is one shadow ray per gather ray, however many lights the frame has.
+  - The result is shaded by the hit's own texture at a coarse mip level (the ray's cone).
+- **Units.** rgb = pixel texture × the average light coming back. The game draws a lit surface
+  as its texture times its light, so with cosine-weighted rays this sum needs no extra factor.
+  The light list is the last frame's (in the hit table), matching the one-frame-old BVH.
+- **Occlusion.** When AO is on too, the same rays give it. The output (RGBA16F) is rgb bounce
+  and a = openness.
+- **Apply.** The apply pass is now colour × a + rgb (blend One / SrcAlpha) for both AO and GI.
+  The AO shader writes its openness to alpha with rgb 0. Openness is averaged over 3x3
+  neighbours of similar depth, and the bounce light, which changes slowly, over 5x5.
+- **PIX markers.** "Ray-traced global illumination" and "Ray-traced global illumination:
+  apply".
+
+### Verification
+
+- **Difference image.** Level 1 alley, GI against raster (how much brighter, ×4). The added
+  light is around the doorway lamp: the doorway's inside and frame, the floor beside the lit
+  patch, the bin and the brick wall facing it. Surfaces far from any light are unchanged (the
+  left wall, the far end). No noise or tile seams are visible at 1:1.
+- **Debug layer and tests.** GPU-based validation with shadows, AO, reflections and GI on shows
+  no messages apart from the known ID 820 warnings. ctest 8/8.
+- **Cost.** RTX 3080 Ti, VSync off, the same spot, 1728x720:
+  - all off: 82 fps / 12.12 ms, 255 MB VRAM;
+  - GI on: 77 fps / 13.03 ms (about 0.9 ms), 407 MB VRAM;
+  - all four features: 78 fps / 12.86 ms (within run-to-run noise of GI alone), 412 MB VRAM.
+- **Menu.** PC Settings > Ray tracing > Global illumination toggles and saves.
+
+### Limits
+
+- **One bounce.** Light bounces once, from the engine's lights only. Emissive surfaces (the
+  lamp's glass), the directional light and the spot projectors' textures do not light the
+  bounce yet: the lights view's model, a round cone.
+- **The ambient term stays.** The game's flat ambient term is kept, darkened by AO when that is
+  on. GI adds to it instead of replacing it; replacing it needs light from the sky, which the
+  engine does not give as a light.
+- **Texture slot 0.** As with the reflections, the hit's and the pixel's colour is the draw's
+  texture at fetch constant 0. Alpha-tested surfaces are tested at alpha 0.5, not at the draw's
+  own threshold.
+- **Fixed pattern.** 12 rays, one picked light per ray, and a 5x5 average leave a faint still
+  pattern on surfaces lit only by bounce. Temporal accumulation and ReSTIR come with the next
+  milestones.
+- **Shared limits.** The light list and the BVH are one frame old, and geometry off screen is
+  missing.

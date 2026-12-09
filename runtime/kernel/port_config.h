@@ -58,6 +58,10 @@ namespace Port
         // and show the texture of the surface it hits. Needs DirectX Raytracing 1.1 and shader
         // model 6.5; ignored without them.
         bool rt_reflections = false;
+        // Ray-traced global illumination (docs/phase5-rt.md "Milestone 3"): one bounce of the
+        // engine's lights, traced from each surface of the base pass and added to it. Needs
+        // DirectX Raytracing 1.1; ignored without it.
+        bool rt_gi = false;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

@@ -93,7 +93,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 30> g_rows = {{
+    std::array<Row, 31> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -124,6 +124,7 @@ namespace
         {kRtPage, "RT_Shadows", "RtShadows", false, {}}, // applied at the next start (condemned_main.cpp)
         {kRtPage, "RT_Ao", "RtAo", false, {}},
         {kRtPage, "RT_Reflections", "RtReflections", false, {}},
+        {kRtPage, "RT_Gi", "RtGi", false, {}},
     }};
     // Each page's scene while it is (or was last) open: the Effects page opens on top of the
     // PC Settings page, which stays and is used again after Back.
@@ -275,6 +276,8 @@ namespace
             return c.rt_ao;
         if (strcmp(row.setting, "RtReflections") == 0)
             return c.rt_reflections;
+        if (strcmp(row.setting, "RtGi") == 0)
+            return c.rt_gi;
         return c.hdr;
     }
 

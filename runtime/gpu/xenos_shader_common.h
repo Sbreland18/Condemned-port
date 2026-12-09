@@ -126,7 +126,7 @@ void xenosRayBegin(float4 position, uint specConstants)
 //   g_RayVertices  its captured vertices: float4 position, float4 TEXCOORD0 (32 bytes each)
 //   g_RayTable     uint per geometry (InstanceID + GeometryIndex): its first triangle; then from
 //                  g_RayInfo.y, per draw: uint4 (first triangle, texture index, sampler index,
-//                  1 if it has a texture)
+//                  flags: 1 it has a texture, 2 it is alpha-tested)
 RaytracingAccelerationStructure g_RayScene : register(t0, space5);
 ByteAddressBuffer g_RayVertices : register(t1, space5);
 ByteAddressBuffer g_RayTable : register(t2, space5);
@@ -167,7 +167,7 @@ bool xenosTraceReflection(float3 direction, out float3 colour, out float3 averag
             hi = mid;
     }
     const uint4 draw = g_RayTable.Load4((g_RayInfo.y + lo * 4u) * 4u);
-    if (draw.w == 0u)
+    if ((draw.w & 1u) == 0u)
         return false;
     const uint v = prim * 96u;
     const float3 pa = asfloat(g_RayVertices.Load3(v)), pb = asfloat(g_RayVertices.Load3(v + 32u)),

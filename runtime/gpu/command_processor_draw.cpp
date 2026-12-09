@@ -1121,8 +1121,9 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
              static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
     Rhi::ScopedMarker marker(*m_device, name);
     const Rhi::Rect scissor = scaled ? ScaleRect({left, top, right, bottom}) : Rhi::Rect{left, top, right, bottom};
-    // Ray-traced ambient occlusion, applied once the tile's base pass is drawn.
-    if (m_rt_ao && m_observer != nullptr)
+    // Ray-traced ambient occlusion and global illumination, applied once the tile's base pass
+    // is drawn.
+    if ((m_rt_ao || m_rt_gi) && m_observer != nullptr)
         RtAoDraw(desc.depth_write && !desc.blend && desc.write_mask != 0 && (scene_draw || SceneCameraDraw()),
                  desc.blend && desc.write_mask != 0, scissor, RW, RH);
     // Ray-traced shadows: shadow volumes whose stencil the traced pass has written are not drawn.
@@ -2432,8 +2433,10 @@ void CommandProcessor::RtAoDraw(bool base_pass, bool blended, const Rhi::Rect& s
         return;
     if (m_ao_apply == nullptr)
     {
-        // Full-screen triangle; the colour target is multiplied by the occlusion, averaged over
-        // the pixel's 3x3 neighbours of a similar depth (the rays are few per pixel).
+        // Full-screen triangle; the colour target becomes colour * occlusion + indirect light
+        // (SceneObserver::TraceAmbientOcclusion / TraceIndirect), each averaged over the pixel's
+        // neighbours of a similar depth (the rays are few per pixel): the occlusion over 3x3,
+        // the indirect light, which changes slowly over a surface, over 5x5.
         static const char kVertex[] = R"HLSL(
 float4 main(uint id : SV_VertexID) : SV_Position
 {
@@ -2451,18 +2454,25 @@ float4 main(float4 pos : SV_Position) : SV_Target
 {
     const int2 p = int2(pos.xy), size = int2(g_Width, g_Height) - 1;
     const float d = g_Textures[g_Depth].Load(int3(p, 0)).r;
-    float sum = 0.0, weight = 0.0;
-    for (int y = -1; y <= 1; y++)
-        for (int x = -1; x <= 1; x++)
+    float3 light = 0.0;
+    float open = 0.0, near = 0.0, all = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++)
         {
             const int2 q = clamp(p + int2(x, y), int2(0, 0), size);
             const float dq = g_Textures[g_Depth].Load(int3(q, 0)).r;
-            const float w = abs(dq - d) < 0.0005 ? 1.0 : 0.0;
-            sum += w * g_Textures[g_Ao].Load(int3(q, 0)).r;
-            weight += w;
+            if (abs(dq - d) >= 0.0005)
+                continue;
+            const float4 s = g_Textures[g_Ao].Load(int3(q, 0));
+            light += s.rgb;
+            all += 1.0;
+            if (abs(x) <= 1 && abs(y) <= 1)
+            {
+                open += s.a;
+                near += 1.0;
+            }
         }
-    const float ao = weight > 0.0 ? sum / weight : 1.0;
-    return float4(ao, ao, ao, 1.0);
+    return float4(all > 0.0 ? light / all : 0.0, near > 0.0 ? open / near : 1.0);
 }
 )HLSL";
         static std::vector<uint8_t> s_vs, s_ps; // the pipeline's bytecode (one pipeline per process)
@@ -2478,9 +2488,9 @@ float4 main(float4 pos : SV_Position) : SV_Target
         desc.pixel_shader = &s_ps;
         desc.color_format = Rhi::Format::R8G8B8A8_UNORM;
         desc.write_mask = 0x7; // RGB
-        desc.blend = true;     // colour * occlusion
-        desc.src = Rhi::BlendFactor::Zero;
-        desc.dst = Rhi::BlendFactor::SrcColor;
+        desc.blend = true;     // colour * occlusion + indirect light
+        desc.src = Rhi::BlendFactor::One;
+        desc.dst = Rhi::BlendFactor::SrcAlpha;
         desc.src_alpha = Rhi::BlendFactor::Zero;
         desc.dst_alpha = Rhi::BlendFactor::One;
         desc.depth_format = Rhi::Format::D32_FLOAT_S8;
@@ -2494,10 +2504,10 @@ float4 main(float4 pos : SV_Position) : SV_Target
     TraceQuery query;
     if (!MakeTraceQuery(m_ao_rect, width, height, query))
         return;
-    Rhi::Texture* ao = m_observer->TraceAmbientOcclusion(query);
+    Rhi::Texture* ao = m_rt_gi ? m_observer->TraceIndirect(query, m_rt_ao) : m_observer->TraceAmbientOcclusion(query);
     if (ao == nullptr)
         return;
-    Rhi::ScopedMarker marker(*m_device, "Ray-traced ambient occlusion: apply");
+    Rhi::ScopedMarker marker(*m_device, m_rt_gi ? "Ray-traced global illumination: apply" : "Ray-traced ambient occlusion: apply");
     const uint32_t shared[4] = {m_device->TextureIndex(*ao, Rhi::Swizzle{}), m_device->TextureIndex(*query.depth, Rhi::Swizzle{}),
                                 uint32_t(width), uint32_t(height)};
     m_device->SetRenderTarget(*m_rt, m_depth.get());

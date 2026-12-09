@@ -315,7 +315,277 @@ void main(uint3 id : SV_DispatchThreadID)
             open = 1.0 - blocked / float(rays);
         }
     }
-    g_Output[p] = float4(open, 0.0, 0.0, 1.0);
+    g_Output[p] = float4(0.0, 0.0, 0.0, open);
+}
+)HLSL";
+
+    // Ray-traced global illumination (TraceIndirect): one bounce of the engine's lights onto
+    // each pixel of the base pass, with the occlusion as the AO shader's (when asked for) from
+    // the same rays.
+    //  - The pixel's texture: a ray from the eye to the position its depth gives finds the
+    //    surface there, and its draw's texture (the hit table: fetch constant 0) is sampled at
+    //    the interpolated coordinates, alpha-tested surfaces (the litter) where alpha >= 0.5.
+    //  - Gather: cosine-weighted rays over the hemisphere (the AO spiral). Each hit is lit as
+    //    the game lights it (as the lights debug view: NdotL, (1 - d / radius)^2, spot cones),
+    //    by one light picked in proportion to its unshadowed light there, with a shadow ray, and
+    //    shaded by its texture (coarse mip level: the ray's cone).
+    //  - rgb = the pixel's texture * the average light coming back: the light a surface of the
+    //    game's (colour = texture * light) receives, cosine-weighted, needs no further factor.
+    constexpr float kGiLength = 400.0f; // world units: the lamps' reach in the alley
+    constexpr char kGiShader[] = R"HLSL(
+static const uint kOpaqueMask = 1; // as the shadow shader's
+cbuffer TraceConstants : register(b0)
+{
+    float4 g_ClipToWorld[4];
+    float4 g_EyeShift;
+    float4 g_Params;    // x: occlusion radius, y: rays, z: gather ray length, w: 1 with occlusion
+    uint4 g_Rect;
+    uint4 g_Info;       // x: depth texture index, y: width, z: height, w: frame
+    uint4 g_TableInfo;  // x: draws, y: where they start in g_Table (uints), z: lights, w: where they start
+    float4 g_Footprint; // x: a pixel's size per unit of distance
+};
+RaytracingAccelerationStructure g_Scene : register(t0);
+ByteAddressBuffer g_Vertices : register(t1); // float4 position, float4 TEXCOORD0; three per triangle
+ByteAddressBuffer g_Table : register(t2);    // RtScene::BuildHitTable
+Texture2D<float4> g_Textures[] : register(t0, space10);
+SamplerState g_Samplers[] : register(s0, space11);
+RWTexture2D<float4> g_Output : register(u0);
+
+float4 ViewPos(int2 p)
+{
+    p = clamp(p, int2(0, 0), int2(g_Info.yz) - 1);
+    const float d = g_Textures[g_Info.x].Load(int3(p, 0)).r;
+    const float2 ndc = (float2(p) + 0.5) / float2(g_Info.yz) * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    const float4 c = float4(ndc, d, 1.0);
+    const float4 h = float4(dot(g_ClipToWorld[0], c), dot(g_ClipToWorld[1], c), dot(g_ClipToWorld[2], c), dot(g_ClipToWorld[3], c));
+    return d < 1.0 && h.w > 0.0 ? float4(h.xyz / h.w, 1.0) : float4(0, 0, 0, 0);
+}
+uint Hash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+    return x;
+}
+
+// The draw a triangle came from: uint4 (first triangle, texture, sampler, flags).
+uint4 FindDraw(uint prim)
+{
+    uint lo = 0, hi = g_TableInfo.x; // the last draw whose first triangle is <= prim
+    while (hi - lo > 1u)
+    {
+        const uint mid = (lo + hi) / 2u;
+        if (g_Table.Load((g_TableInfo.y + mid * 4u) * 4u) <= prim)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return g_Table.Load4((g_TableInfo.y + lo * 4u) * 4u);
+}
+uint Prim(uint instance, uint geometry, uint primitive)
+{
+    return g_Table.Load((instance + geometry) * 4u) + primitive;
+}
+float3 Corner(uint prim, uint i) { return asfloat(g_Vertices.Load3(prim * 96u + i * 32u)); }
+// The draw's texture at barycentrics bary of triangle prim, for a footprint of spread units.
+float4 SampleDraw(uint prim, uint4 draw, float2 bary, float spread)
+{
+    const float2 ta = asfloat(g_Vertices.Load2(prim * 96u + 16u)), tb = asfloat(g_Vertices.Load2(prim * 96u + 48u)),
+                 tc = asfloat(g_Vertices.Load2(prim * 96u + 80u));
+    const float3 pa = Corner(prim, 0), pb = Corner(prim, 1), pc = Corner(prim, 2);
+    Texture2D<float4> texture = g_Textures[draw.y];
+    uint w, h;
+    texture.GetDimensions(w, h);
+    const float2 e1 = (tb - ta) * float2(w, h), e2 = (tc - ta) * float2(w, h);
+    const float texels = abs(e1.x * e2.y - e1.y * e2.x) / max(length(cross(pb - pa, pc - pa)), 1e-6);
+    const float level = 0.5 * log2(max(texels * spread * spread, 1.0));
+    return texture.SampleLevel(g_Samplers[draw.z], ta + bary.x * (tb - ta) + bary.y * (tc - ta), level);
+}
+
+struct Light
+{
+    float3 position; // relative to the structures' eye
+    float inv_radius;
+    float3 colour;
+    uint type;       // Video::SceneLight::Type
+};
+Light LoadLight(uint i)
+{
+    const uint at = (g_TableInfo.w + i * 20u) * 4u;
+    Light l;
+    l.position = asfloat(g_Table.Load3(at));
+    l.inv_radius = asfloat(g_Table.Load(at + 12u));
+    l.colour = asfloat(g_Table.Load3(at + 16u));
+    l.type = g_Table.Load(at + 28u);
+    return l;
+}
+// As the lights debug view's: spot projectors light a round cone, soft at its edge.
+float SpotMask(uint i, float3 p)
+{
+    const uint at = (g_TableInfo.w + i * 20u) * 4u;
+    const float4 r0 = asfloat(g_Table.Load4(at + 32u)), r1 = asfloat(g_Table.Load4(at + 48u)), r3 = asfloat(g_Table.Load4(at + 64u));
+    const float w = dot(r3.xyz, p) + r3.w;
+    if (w <= 0.0)
+        return 0.0;
+    const float2 uv = float2(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w) / w;
+    return 1.0 - smoothstep(0.35, 0.5, length(uv - 0.5));
+}
+// Light i at p (normal n), unshadowed; its luminance in weight.
+float3 LightAt(uint i, float3 p, float3 n, out float weight, out float3 to)
+{
+    weight = 0.0;
+    to = 0.0;
+    const Light l = LoadLight(i);
+    if (l.type == 4 || l.inv_radius <= 0.0)
+        return 0.0; // directional: as the lights view, not yet
+    to = l.position - p;
+    const float d = length(to);
+    const float falloff = saturate(1.0 - d * l.inv_radius);
+    const float ndotl = dot(n, to / max(d, 1e-4));
+    if (falloff <= 0.0 || ndotl <= 0.0)
+        return 0.0;
+    const float mask = (l.type == 1 || l.type == 3) ? SpotMask(i, p) : 1.0;
+    const float3 light = max(l.colour, 0.0) * (ndotl * falloff * falloff * mask);
+    weight = dot(light, float3(0.299, 0.587, 0.114));
+    return light;
+}
+// The light at p from one light, picked by u in proportion to its unshadowed light there.
+float3 DirectLight(float3 p, float3 n, float u)
+{
+    float total = 0.0, weight;
+    float3 to;
+    for (uint i = 0; i < g_TableInfo.z; i++)
+    {
+        LightAt(i, p, n, weight, to);
+        total += weight;
+    }
+    if (total <= 0.0)
+        return 0.0;
+    float pick = u * total;
+    for (uint j = 0; j < g_TableInfo.z; j++)
+    {
+        const float3 light = LightAt(j, p, n, weight, to);
+        if (weight <= 0.0)
+            continue;
+        pick -= weight;
+        if (pick > 0.0 && j + 1 < g_TableInfo.z)
+            continue;
+        // Stop short of the light (its own fixture surrounds it), as the shadow shader.
+        const float d = length(to);
+        RayDesc ray;
+        ray.Origin = p + n * 0.5;
+        ray.Direction = to / d;
+        ray.TMin = 0.0;
+        ray.TMax = max(d - 12.0, 0.0);
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
+        q.Proceed();
+        return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : light * (total / weight);
+    }
+    return 0.0;
+}
+
+// The texture of the surface the eye sees at view (relative to this frame's eye); false if the
+// structures have no textured surface there.
+bool PixelTexture(float3 view, out float3 colour)
+{
+    colour = 0.0;
+    const float dist = length(view);
+    const float tolerance = 1.0 + 0.01 * dist;
+    RayDesc ray;
+    ray.Origin = g_EyeShift.xyz;
+    ray.Direction = view / dist;
+    ray.TMin = max(dist - tolerance, 0.0);
+    ray.TMax = dist + tolerance;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
+    q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 0xFF, ray);
+    while (q.Proceed())
+    {
+        const uint prim = Prim(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex());
+        const uint4 draw = FindDraw(prim);
+        if ((draw.w & 2u) == 0u ||
+            ((draw.w & 1u) != 0u && SampleDraw(prim, draw, q.CandidateTriangleBarycentrics(), dist * g_Footprint.x).a >= 0.5))
+            q.CommitNonOpaqueTriangleHit();
+    }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+        return false;
+    const uint prim = Prim(q.CommittedInstanceID(), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex());
+    const uint4 draw = FindDraw(prim);
+    if ((draw.w & 1u) == 0u)
+        return false;
+    colour = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), dist * g_Footprint.x).rgb;
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(g_Rect.xy + id.xy);
+    if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
+        return;
+    float open = 1.0;
+    float3 bounce = 0.0;
+    const float4 c = ViewPos(p);
+    if (c.w > 0.0)
+    {
+        const float4 l = ViewPos(p + int2(-1, 0)), r = ViewPos(p + int2(1, 0));
+        const float4 u = ViewPos(p + int2(0, -1)), d = ViewPos(p + int2(0, 1));
+        const float3 dx = l.w > 0.0 && (r.w == 0.0 || length(c.xyz - l.xyz) < length(r.xyz - c.xyz)) ? c.xyz - l.xyz : r.xyz - c.xyz;
+        const float3 dy = u.w > 0.0 && (d.w == 0.0 || length(c.xyz - u.xyz) < length(d.xyz - c.xyz)) ? c.xyz - u.xyz : d.xyz - c.xyz;
+        float3 n = cross(dy, dx);
+        float3 texture;
+        const bool textured = PixelTexture(c.xyz, texture);
+        if (dot(n, n) > 0.0 && (textured || g_Params.w > 0.0))
+        {
+            n = normalize(n);
+            if (dot(n, c.xyz) > 0.0)
+                n = -n;
+            const float3 t = normalize(abs(n.z) < 0.9 ? cross(n, float3(0, 0, 1)) : cross(n, float3(1, 0, 0)));
+            const float3 b = cross(n, t);
+            const float3 origin = c.xyz + g_EyeShift.xyz + n * (0.5 + 0.001 * length(c.xyz));
+            const uint rays = uint(g_Params.y);
+            const uint seed = Hash(uint(p.x) * 1973u + uint(p.y) * 9277u); // fixed per pixel, as AO
+            const float rotate = float(seed & 0xFFFF) / 65536.0;
+            const float cone = 2.0 / sqrt(float(rays)); // a gather ray's share of the hemisphere, as a width per unit
+            float blocked = 0.0;
+            float3 gathered = 0.0;
+            for (uint i = 0; i < rays; i++)
+            {
+                const float v = (float(i) + 0.5) / float(rays);
+                const float phi = 6.2831853 * frac(float(i) * 0.618034 + rotate);
+                const float s = sqrt(v);
+                const float3 dir = t * (cos(phi) * s) + b * (sin(phi) * s) + n * sqrt(1.0 - v);
+                RayDesc ray;
+                ray.Origin = origin;
+                ray.Direction = dir;
+                ray.TMin = 0.0;
+                ray.TMax = textured ? max(g_Params.x, g_Params.z) : g_Params.x;
+                RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+                q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
+                q.Proceed();
+                if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+                    continue;
+                const float hit_t = q.CommittedRayT();
+                if (hit_t < g_Params.x)
+                    blocked += 1.0 - hit_t / g_Params.x;
+                if (!textured)
+                    continue;
+                const uint prim = Prim(q.CommittedInstanceID(), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex());
+                const uint4 draw = FindDraw(prim);
+                if ((draw.w & 1u) == 0u)
+                    continue;
+                const float3 pa = Corner(prim, 0);
+                float3 hn = normalize(cross(Corner(prim, 1) - pa, Corner(prim, 2) - pa));
+                if (dot(hn, dir) > 0.0)
+                    hn = -hn;
+                const float3 albedo = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), hit_t * cone).rgb;
+                const float pick = float(Hash(seed + i * 0x9E3779B9u) & 0xFFFF) / 65536.0;
+                gathered += albedo * DirectLight(origin + dir * hit_t, hn, pick);
+            }
+            if (g_Params.w > 0.0)
+                open = 1.0 - blocked / float(rays);
+            bounce = texture * gathered / float(rays);
+        }
+    }
+    g_Output[p] = float4(bounce, open);
 }
 )HLSL";
 
@@ -326,7 +596,41 @@ void main(uint3 id : SV_DispatchThreadID)
         float params[4];
         uint32_t rect[4];
         uint32_t info[4];
+        uint32_t table[4];   // the hit table (kGiShader): draws, where they start, lights, where they start
+        float footprint[4];  // x: a pixel's size per unit of distance
     };
+
+    // The frame's lights for the shaders (the lights debug view's LoadLight / SpotMask, the GI
+    // shader's): 20 words each, position and projector rows relative to the eye (in double:
+    // world coordinates are in the thousands).
+    void PackLights(const CapturedScene& scene, std::vector<uint32_t>& data)
+    {
+        for (const Video::SceneLight& l : scene.lights)
+        {
+            float words[20] = {};
+            for (int i = 0; i < 3; i++)
+                words[i] = float(double(l.position[i]) - double(scene.camera.eye[i]));
+            words[3] = l.inv_radius;
+            for (int i = 0; i < 3; i++)
+                words[4 + i] = l.colour[i];
+            const int rows[3] = {0, 1, 3};
+            for (int r = 0; r < 3; r++)
+            {
+                const float* m = &l.transform[rows[r] * 4];
+                double t = m[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    words[8 + r * 4 + i] = m[i];
+                    t += double(m[i]) * double(scene.camera.eye[i]);
+                }
+                words[8 + r * 4 + 3] = float(t);
+            }
+            const size_t at = data.size();
+            data.resize(at + 20);
+            std::memcpy(&data[at], words, sizeof(words));
+            data[at + 7] = uint32_t(l.type);
+        }
+    }
 
     struct ViewConstants
     {
@@ -453,9 +757,12 @@ void RtScene::BuildHitTable(const CapturedScene& scene)
         data.push_back(d.first_vertex / 3);
         data.push_back(d.texture);
         data.push_back(d.sampler);
-        data.push_back(d.has_texture ? 1u : 0u);
+        data.push_back((d.has_texture ? 1u : 0u) | (d.alpha_test ? 2u : 0u));
     }
     m_hit_draws = uint32_t(scene.draws.size());
+    m_hit_lights_at = uint32_t(data.size());
+    PackLights(scene, data);
+    m_hit_lights = uint32_t(scene.lights.size());
     m_hit_vertices = scene.positions;
     const uint32_t bytes = uint32_t(data.size() * 4);
     if (m_hit_table == nullptr || m_hit_table->Size() < bytes)
@@ -536,33 +843,7 @@ Rhi::Texture* RtScene::DrawDebugView(const CapturedScene& scene)
     uint32_t count = 0;
     if (m_view == DebugView::Lights)
     {
-        for (const Video::SceneLight& l : scene.lights)
-        {
-            // Position and projector rows relative to the eye (in double: world coordinates are
-            // in the thousands).
-            float words[20] = {};
-            for (int i = 0; i < 3; i++)
-                words[i] = float(double(l.position[i]) - double(scene.camera.eye[i]));
-            words[3] = l.inv_radius;
-            for (int i = 0; i < 3; i++)
-                words[4 + i] = l.colour[i];
-            const int rows[3] = {0, 1, 3};
-            for (int r = 0; r < 3; r++)
-            {
-                const float* m = &l.transform[rows[r] * 4];
-                double t = m[3];
-                for (int i = 0; i < 3; i++)
-                {
-                    words[8 + r * 4 + i] = m[i];
-                    t += double(m[i]) * double(scene.camera.eye[i]);
-                }
-                words[8 + r * 4 + 3] = float(t);
-            }
-            const size_t at = data.size();
-            data.resize(at + 20);
-            std::memcpy(&data[at], words, sizeof(words));
-            data[at + 7] = uint32_t(l.type);
-        }
+        PackLights(scene, data);
         count = uint32_t(scene.lights.size());
     }
     else
@@ -606,9 +887,11 @@ Rhi::Texture* RtScene::DrawDebugView(const CapturedScene& scene)
 }
 
 Rhi::Texture* RtScene::RunTrace(TracePass& pass, const char* name, const char* shader, const TraceQuery& query,
-                               const float (&params)[4])
+                               const float (&params)[4], Rhi::Format format, bool hit_table)
 {
     if (!m_built || pass.failed || query.depth == nullptr)
+        return nullptr;
+    if (hit_table && (m_hit_draws == 0 || m_hit_vertices == nullptr))
         return nullptr;
     if (pass.pipeline == nullptr)
     {
@@ -627,7 +910,7 @@ Rhi::Texture* RtScene::RunTrace(TracePass& pass, const char* name, const char* s
         Rhi::TextureDesc td;
         td.width = width;
         td.height = height;
-        td.format = Rhi::Format::R8G8B8A8_UNORM;
+        td.format = format;
         td.unordered_access = true;
         td.name = name;
         pass.output = m_device.CreateTexture(td);
@@ -655,6 +938,18 @@ Rhi::Texture* RtScene::RunTrace(TracePass& pass, const char* name, const char* s
     Rhi::ComputeBindings bind;
     bind.constants = &c;
     bind.constants_size = sizeof(c);
+    if (hit_table)
+    {
+        c.table[0] = m_hit_draws;
+        c.table[1] = m_hit_draws_at;
+        c.table[2] = m_hit_lights;
+        c.table[3] = m_hit_lights_at;
+        // A pixel's height at distance 1: 2 / (height * view_to_clip[1][1]).
+        const float yy = query.camera.view_to_clip[5];
+        c.footprint[0] = yy > 0.0f ? 2.0f / (float(height) * yy) : 0.0f;
+        bind.buffers[0] = m_hit_vertices;
+        bind.buffers[1] = m_hit_table.get();
+    }
     bind.scene = m_tlas.get();
     bind.output = pass.output.get();
     {
@@ -682,4 +977,11 @@ Rhi::Texture* RtScene::TraceAmbientOcclusion(const TraceQuery& query)
 {
     const float params[4] = {kAoRadius, float(kAoRays), 0.0f, 0.0f};
     return RunTrace(m_ao_pass, "Ray-traced ambient occlusion", kAoShader, query, params);
+}
+
+Rhi::Texture* RtScene::TraceIndirect(const TraceQuery& query, bool occlusion)
+{
+    const float params[4] = {kAoRadius, float(kAoRays), kGiLength, occlusion ? 1.0f : 0.0f};
+    return RunTrace(m_gi_pass, "Ray-traced global illumination", kGiShader, query, params, Rhi::Format::R16G16B16A16_FLOAT,
+                    true);
 }

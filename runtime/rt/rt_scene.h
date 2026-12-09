@@ -41,6 +41,9 @@ public:
     Rhi::Texture* TraceShadows(const TraceQuery& query) override;
     // Ray-traced ambient occlusion: per pixel of the rectangle, how open its hemisphere is.
     Rhi::Texture* TraceAmbientOcclusion(const TraceQuery& query) override;
+    // Ray-traced global illumination: one bounce of the last frame's lights (the hit table's),
+    // with the occlusion from the same rays if asked for.
+    Rhi::Texture* TraceIndirect(const TraceQuery& query, bool occlusion) override;
     // Ray-traced reflections from the scene's pixel shaders (xenos_shader_common.h): the last
     // frame's structures, vertices and hit table.
     bool ReflectionBindings(const ReflectionQuery& query, Rhi::RasterRayBindings& bindings) override;
@@ -54,7 +57,7 @@ private:
     static constexpr float kReflectionStart = 2.0f, kReflectionLength = 4096.0f;
     std::unique_ptr<Rhi::Buffer> m_hit_table;
     Rhi::Buffer* m_hit_vertices = nullptr; // the renderer's capture buffer the structures were built from
-    uint32_t m_hit_draws = 0, m_hit_draws_at = 0;
+    uint32_t m_hit_draws = 0, m_hit_draws_at = 0, m_hit_lights = 0, m_hit_lights_at = 0;
     struct ReflectionConstants // xenos_shader_common.h, RayConstants
     {
         float clip_to_world[16];
@@ -77,14 +80,16 @@ private:
     // relative to.
     bool m_built = false;
     double m_built_eye[3] = {};
-    // A compute pass over a rectangle of the scene's depth (TraceShadows, TraceAmbientOcclusion).
+    // A compute pass over a rectangle of the scene's depth (TraceShadows, TraceAmbientOcclusion,
+    // TraceIndirect; the last also reads the hit table).
     struct TracePass
     {
         std::unique_ptr<Rhi::ComputePipeline> pipeline;
         bool failed = false;
         std::unique_ptr<Rhi::Texture> output;
         uint64_t queries = 0;
-    } m_shadow_pass, m_ao_pass;
+    } m_shadow_pass, m_ao_pass, m_gi_pass;
     Rhi::Texture* RunTrace(TracePass& pass, const char* name, const char* shader, const TraceQuery& query,
-                           const float (&params)[4]);
+                           const float (&params)[4], Rhi::Format format = Rhi::Format::R8G8B8A8_UNORM,
+                           bool hit_table = false);
 };

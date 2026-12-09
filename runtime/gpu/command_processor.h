@@ -63,6 +63,8 @@ public:
     void SetRtReflections(bool on) { m_rt_reflections = on; }
     // Ray-traced ambient occlusion on the game's base pass (Config::rt_ao).
     void SetRtAo(bool on) { m_rt_ao = on; }
+    // Ray-traced global illumination, added to the game's base pass (Config::rt_gi).
+    void SetRtGi(bool on) { m_rt_gi = on; }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
     void IndexImageShaders();
@@ -408,7 +410,7 @@ private:
     // first blended draw after base-pass draws, the tile's colour is multiplied by the traced
     // occlusion.
     void RtAoDraw(bool base_pass, bool blended, const Rhi::Rect& scissor, float width, float height);
-    bool m_rt_ao = false;
+    bool m_rt_ao = false, m_rt_gi = false;
     // Ray-traced reflections: draws whose pixel shader samples a cube map trace their
     // reflection rays (SPEC_CONSTANT_RT_REFLECTIONS) with the observer's bindings, asked for
     // once a frame.

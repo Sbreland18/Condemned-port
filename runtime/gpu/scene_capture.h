@@ -80,10 +80,20 @@ public:
     // is 1 where the light is blocked, in query.rect; nullptr if it cannot tell (the renderer
     // then draws the game's shadow volumes).
     virtual Rhi::Texture* TraceShadows(const TraceQuery& query) { (void)query; return nullptr; }
-    // Ray-traced ambient occlusion: a texture like TraceShadows' whose red channel is how open
-    // each pixel's hemisphere is (1: nothing near, 0: closed); query.light is not used. nullptr
-    // if it cannot tell.
+    // Ray-traced ambient light, for the game's base pass (query.light is not used): a texture
+    // like TraceShadows' to apply to the colour target as colour * alpha + rgb. nullptr if it
+    // cannot tell.
+    //   TraceAmbientOcclusion  alpha: how open each pixel's hemisphere is (1: nothing near,
+    //                          0: closed); rgb 0
+    //   TraceIndirect          rgb: the light the engine's lights bounce onto each pixel off
+    //                          the surfaces around it (one bounce, the pixel's own texture
+    //                          applied); alpha: as TraceAmbientOcclusion's if occlusion, else 1
     virtual Rhi::Texture* TraceAmbientOcclusion(const TraceQuery& query) { (void)query; return nullptr; }
+    virtual Rhi::Texture* TraceIndirect(const TraceQuery& query, bool occlusion)
+    {
+        (void)query, (void)occlusion;
+        return nullptr;
+    }
     // Ray-traced reflections: once a frame, before its first draw that samples a cube map. Fills
     // bindings (Rhi::RasterRayBindings; what they point to stays valid until the frame's swap)
     // and returns true, or false if there is nothing to trace (the cube maps are sampled).
