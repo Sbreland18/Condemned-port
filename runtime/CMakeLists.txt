@@ -106,6 +106,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/display_info.cpp
         gpu/d3d12/d3d12_shader_compiler.cpp
         gpu/d3d12/d3d12_upscaler_fsr.cpp
+        gpu/d3d12/d3d12_upscaler_xess.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     # Upscaler SDKs (tools/fetch_sdks.py fetches the pinned files into git-ignored folders;
@@ -119,6 +120,16 @@ if(CONDEMNED_RHI_D3D12)
     else()
         set(CONDEMNED_HAS_FSR OFF)
         message(STATUS "AMD FSR SDK: not found, FSR is left out (run tools/fetch_sdks.py)")
+    endif()
+    set(XESS_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/xess")
+    if(EXISTS "${XESS_SDK_DIR}/inc/xess/xess_d3d12.h" AND EXISTS "${XESS_SDK_DIR}/bin/libxess.dll")
+        set(CONDEMNED_HAS_XESS ON)
+        target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_XESS=1)
+        target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XESS_SDK_DIR}/inc")
+        message(STATUS "Intel XeSS SDK: found (${XESS_SDK_DIR})")
+    else()
+        set(CONDEMNED_HAS_XESS OFF)
+        message(STATUS "Intel XeSS SDK: not found, XeSS is left out (run tools/fetch_sdks.py)")
     endif()
     target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
@@ -181,6 +192,11 @@ if(CONDEMNED_RHI_D3D12)
                 "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll"
                 "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll"
                 "$<TARGET_FILE_DIR:Condemned>")
+    endif()
+    if(CONDEMNED_HAS_XESS)
+        # Intel-signed XeSS DLL, loaded at run time from the executable's folder.
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${XESS_SDK_DIR}/bin/libxess.dll" "$<TARGET_FILE_DIR:Condemned>")
     endif()
 
     # Present-pass shaders (SDR and HDR10) compile; uses the dxcompiler.dll copied above.

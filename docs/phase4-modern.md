@@ -797,3 +797,46 @@ Limits, to come:
   - `PC Settings: FX_Upscaler -> AMD FSR`
   - `FSR: AMD FSR 3.1.6 ...`
 - **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.
+
+## Intel XeSS (XeSS SDK v3.0.2)
+
+The second upscaler, behind the same `Rhi::Upscaler` interface and at the same point in the
+frame as FSR. It runs at native resolution (`XESS_QUALITY_SETTING_AA`).
+
+- **SDK.** Intel XeSS SDK v3.0.2, commit 8fe81bdb, from its GitHub repository.
+  `tools/fetch_sdks.py` fetches the following into the git-ignored `runtime/thirdparty/xess/`,
+  checked against pinned SHA-256s:
+  - the headers (`inc/xess/`);
+  - `bin/libxess.dll`, signed by Intel Corporation;
+  - `LICENSE.txt` and `third-party-programs.txt`.
+
+  The licence is the Intel Simplified Software License: binary redistribution without
+  modification, notice kept (`docs/third-party-licenses.md`). Nothing needed a sign-in or a
+  click-through.
+- **Build and run time.** `d3d12_upscaler_xess.cpp` is compiled when the files are there
+  (`Intel XeSS SDK: found`), and `libxess.dll` is copied next to the executable.
+  - The DLL is loaded from there only, with its functions looked up by name.
+  - The SDK reports XeSS Super Resolution `2.0.2`; it runs on any Shader Model 6.4 GPU (XMX
+    on Intel Arc, DP4a elsewhere).
+  - Its pipelines are built when the upscaler is created (`xessD3D12BuildPipelines`, then
+    `xessD3D12Init`).
+- **Inputs.** The same as FSR:
+  - colour: `XESS_INIT_FLAG_LDR_INPUT_COLOR`;
+  - depth: not inverted (the default);
+  - motion vectors: at render resolution, in pixels, previous minus current, without jitter
+    (the defaults);
+  - jitter: as drawn. XeSS's guide shears the projection by (+2 Jx / w, -2 Jy / h), so its
+    (Jx, Jy) is the picture's offset in pixels.
+- **Setting.** `graphics.ini` `Upscaler = xess`, or "Intel XeSS" in the Upscaler list on PC
+  Settings > Graphics.
+
+### Verification
+
+- **Startup with `Upscaler = xess`.** The log has `XeSS: Intel XeSS 2.0.2, render 1728x720,
+  output 1728x720` and `Upscaler: first upscaled frame`. XeSS logged no warnings or errors.
+- **Standing still, 175 s after the load screen.** The same 4x crop as for FSR: the
+  stair-stepped edges and pixel noise of the original are gone. The picture is a little
+  softer than FSR's.
+- **Walking forward (W held for 4 s).** The chain-link fence, the gate and the bin bags are
+  stable, with no trails. The HUD is sharp.
+- **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.

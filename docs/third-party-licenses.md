@@ -50,6 +50,23 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   the script and its pinned hashes.
 - Used by `runtime/gpu/d3d12/d3d12_upscaler_fsr.cpp` (see `docs/phase4-modern.md`, AMD FSR).
 
+## Intel XeSS SDK: XeSS Super Resolution
+
+- Source: <https://github.com/intel/xess>, release `v3.0.2` (commit
+  8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0), files fetched from that commit by
+  `tools/fetch_sdks.py` into the git-ignored `runtime/thirdparty/xess/`, each checked against
+  a pinned SHA-256. No sign-in or licence click-through is involved.
+- Files: `inc/xess/xess.h`, `xess_d3d12.h`, `xess_debug.h` and `xess_d3d12_debug.h`, and the
+  Intel-signed `bin/libxess.dll`, which the build copies next to the executable. Also
+  `LICENSE.txt` and `third-party-programs.txt`.
+- License: Intel Simplified Software License (Version October 2022), `LICENSE.txt`. Use and
+  redistribution in binary form are allowed, without modification. Redistributions must
+  reproduce the copyright notice and these terms. No reverse engineering is allowed, and
+  Intel's name may not be used for endorsement. Third-party components inside it are listed
+  in `third-party-programs.txt`.
+- Used by `runtime/gpu/d3d12/d3d12_upscaler_xess.cpp` (see `docs/phase4-modern.md`, Intel
+  XeSS).
+
 ## Other submodules
 
 SDL3 (`runtime/thirdparty/SDL`, zlib license), XenonRecomp and XenosRecomp (`tools/`, MIT,

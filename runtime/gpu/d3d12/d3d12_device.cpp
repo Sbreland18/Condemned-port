@@ -530,6 +530,9 @@ float4 main(V i) : SV_Target
             case Rhi::UpscalerKind::Fsr:
                 backend = Rhi::D3D12::CreateFsrUpscaler(m_device.Get(), desc);
                 break;
+            case Rhi::UpscalerKind::Xess:
+                backend = Rhi::D3D12::CreateXessUpscaler(m_device.Get(), desc);
+                break;
             }
             if (backend == nullptr)
                 return nullptr;

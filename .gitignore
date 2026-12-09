@@ -49,3 +49,4 @@ __pycache__/
 
 # Pinned SDK files fetched by tools/fetch_sdks.py (headers and signed binaries)
 /runtime/thirdparty/fidelityfx/
+/runtime/thirdparty/xess/

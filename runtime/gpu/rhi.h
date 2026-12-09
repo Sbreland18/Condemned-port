@@ -165,7 +165,8 @@ namespace Rhi
     // the SDK files fetched by tools/fetch_sdks.py.
     enum class UpscalerKind : uint8_t
     {
-        Fsr, // AMD FSR (FSR SDK / FidelityFX API): FSR 4 on the GPUs that run it, FSR 3.1 elsewhere
+        Fsr,  // AMD FSR (FSR SDK / FidelityFX API): FSR 4 on the GPUs that run it, FSR 3.1 elsewhere
+        Xess, // Intel XeSS Super Resolution: XMX on Intel Arc, DP4a elsewhere
     };
     struct UpscalerDesc
     {

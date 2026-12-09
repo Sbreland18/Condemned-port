@@ -38,4 +38,8 @@ namespace Rhi::D3D12
     // executable, d3d12_upscaler_fsr.cpp). nullptr if this build has no FSR SDK, or the DLLs
     // are missing or refuse the device (logged).
     std::unique_ptr<UpscalerBackend> CreateFsrUpscaler(ID3D12Device* device, const UpscalerDesc& desc);
+
+    // Intel XeSS through libxess.dll next to the executable (d3d12_upscaler_xess.cpp); nullptr
+    // as above.
+    std::unique_ptr<UpscalerBackend> CreateXessUpscaler(ID3D12Device* device, const UpscalerDesc& desc);
 }

@@ -43,6 +43,22 @@ SDKS = [
             ('docs/license.md', '32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb'),
         ],
     },
+    {
+        # Intel XeSS SDK v3.0.2: XeSS Super Resolution (D3D12). Intel Simplified Software
+        # License (binary redistribution, LICENSE.txt).
+        'name': 'Intel XeSS SDK v3.0.2',
+        'base': 'https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/',
+        'dest': 'runtime/thirdparty/xess',
+        'files': [
+            ('inc/xess/xess.h', '98dc435f5aed252d83a161fc1f86223f20c67eb863214fe3b5cb215a3f6e3319'),
+            ('inc/xess/xess_d3d12.h', 'a582a60c3e39ee6fd6aa4871e23082cfb5ec510f98a19fc04acf7a7edb2f6b6c'),
+            ('inc/xess/xess_debug.h', '067d2ba4cc8380d83b36d4648412cd1f911f7990085b0a063ae5b4adb0cce358'),
+            ('inc/xess/xess_d3d12_debug.h', 'a1c1c2a2f10fa3602fbefbbb89d567c3ce92eaacc13448587b8d9eff1f151f53'),
+            ('bin/libxess.dll', '251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7'),
+            ('LICENSE.txt', '784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df'),
+            ('third-party-programs.txt', 'e8d8899dbfc4de0e8ca25560be9358e03c1405d7c956d20a1838c3c709b9b51c'),
+        ],
+    },
 ]
 
 

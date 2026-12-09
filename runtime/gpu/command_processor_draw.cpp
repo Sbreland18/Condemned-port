@@ -1472,7 +1472,7 @@ void CommandProcessor::UpdateUpscaler()
         return;
     }
     Rhi::UpscalerDesc desc;
-    desc.kind = Rhi::UpscalerKind::Fsr;
+    desc.kind = setting == Port::Config::Upscaler::Xess ? Rhi::UpscalerKind::Xess : Rhi::UpscalerKind::Fsr;
     desc.render_width = desc.display_width = w;
     desc.render_height = desc.display_height = h;
     m_upscaler = m_device->CreateUpscaler(desc);

@@ -49,7 +49,7 @@ namespace Port
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD, at the render resolution (native AA). Only the
         // upscalers this build has (tools/fetch_sdks.py) are offered.
-        enum class Upscaler : unsigned char { Off, Fsr };
+        enum class Upscaler : unsigned char { Off, Fsr, Xess };
         Upscaler upscaler = Upscaler::Off;
 
         static const Config& Get();
