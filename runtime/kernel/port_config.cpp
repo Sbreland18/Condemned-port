@@ -85,6 +85,9 @@ RtGi = off
 # For the ray-traced effects above: keep still geometry the camera has seen, so walls and
 # objects off screen still cast shadows.
 RtStaticCache = on
+# For RtGi: ReSTIR sampling, which reuses bounce-light samples across frames and between
+# neighbouring pixels (smoother bounce light).
+RtRestir = on
 
 # Temporal upscaler: off, fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12 GPU, or dlss
 # (NVIDIA DLSS, GeForce RTX only). It replaces the jagged edges of the original picture.
@@ -253,6 +256,8 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.rt_gi);
                 else if (Is(name, "RtStaticCache"))
                     ok = ParseBool(value, c.rt_static_cache);
+                else if (Is(name, "RtRestir"))
+                    ok = ParseBool(value, c.rt_restir);
                 else if (Is(name, "Upscaler"))
                 {
                     ok = true;

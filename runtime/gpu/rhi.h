@@ -306,7 +306,8 @@ namespace Rhi
         uint32_t constants_size = 0;
         AccelerationStructure* scene = nullptr;
         Buffer* buffers[2] = {};
-        Texture* output = nullptr;
+        Texture* output = nullptr;            // u0
+        Texture* more_outputs[3] = {};        // u1-u3 (RWTexture2D, written; not read back as UAVs)
     };
 
     // What the scene's pixel shaders trace when a draw sets SPEC_CONSTANT_RT_REFLECTIONS

@@ -66,6 +66,11 @@ namespace Port
         // cache"): still geometry the camera saw is kept, so walls and objects off screen still
         // block light. Used only when one of them is on.
         bool rt_static_cache = true;
+        // ReSTIR GI (docs/phase5-rt.md "ReSTIR GI"): the global illumination's bounce light
+        // from one sample a pixel each frame, reused over time and from neighbouring pixels,
+        // in place of twelve fixed rays a pixel (less noise, no fixed pattern). Used only with
+        // RtGi.
+        bool rt_restir = true;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

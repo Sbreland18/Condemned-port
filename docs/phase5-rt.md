@@ -557,8 +557,8 @@ The code is in `runtime/rt/rt_scene.cpp` (`TraceIndirect`, `kGiShader`) and
   texture at fetch constant 0. Alpha-tested surfaces are tested at alpha 0.5, not at the draw's
   own threshold.
 - **Fixed pattern.** 12 rays, one picked light per ray, and a 5x5 average leave a faint still
-  pattern on surfaces lit only by bounce. Temporal accumulation and ReSTIR come with the next
-  milestones.
+  pattern on surfaces lit only by bounce. ReSTIR GI (below, `RtRestir`, on by default) replaces
+  these rays.
 - **Shared limits.** The light list and the BVH are one frame old. Off-screen geometry from the
   static geometry cache (below) blocks GI's shadow rays, but the gather rays do not see it,
   because they need a texture.
@@ -684,3 +684,82 @@ once the GPU has passed the frame being recorded, as textures already did.
   reflections and GI's gather do not see it.
 - **Late drops.** A kept object that moves while off screen keeps its old shadow until it is
   drawn (moved) or its old place is in view (missing).
+
+## ReSTIR GI (`RtRestir`)
+
+RtGi's bounce light came from 12 rays a pixel in a fixed spiral: a still pattern, and every
+pixel paid for all 12. ReSTIR GI (Ouyang et al. 2021, after Bitterli et al.'s ReSTIR) traces
+one bounce ray a pixel each frame. Each pixel keeps the best sample it has found in a
+*reservoir* and shares it with the next frame and with its neighbours. It is on by default
+with RtGi (`RtRestir = on`, PC Settings > Ray tracing > ReSTIR bounce light); with it off, RtGi
+uses the 12 rays as before.
+
+### The passes
+
+Both are compute passes built from the GI shader's helpers (`RtScene::TraceRestir`). They run
+once per GI query: once a frame, or once a tile under predicated tiling. A reservoir is three
+float4 a pixel (two sets, swapped at each frame's first query):
+
+- A: the sample's position (relative to its frame's camera eye) and its weight W
+- B: the light it sends towards the pixel (albedo there times its direct light) and its count M
+- C: the pixel's own position and its normal, packed (octahedral, 10 bits a component, as one
+  exact float)
+
+1. **"ReSTIR GI: samples and temporal reuse".** For each pixel with a textured surface:
+   - **New sample.** One cosine-distributed ray, up to 400 units. Its textured hit is lit by
+     one of the engine's lights, picked in proportion to its unshadowed light and checked with
+     a shadow ray (the GI pass's `DirectLight`). It goes into an empty reservoir with weight
+     target / pdf, where the target is the light's luminance times the cosine at the pixel
+     and the pdf is cos / pi.
+   - **Temporal reuse.** The pixel is reprojected into the last frame with its camera. The
+     matrix takes this frame's eye-relative positions: the eye is folded into the
+     translation in double precision. Where that frame's reservoir was on the same surface
+     (positions within 1 unit + 2% of the distance, normals within about 25 degrees), it is
+     streamed in with weight target(here) * W * M, its M capped at 20.
+   - **Writes.** This frame's reservoirs (u1–u3), the pixel's texture and the AO term (u0).
+     With RtAo on, the AO comes from the GI pass's 12 short rays.
+2. **"ReSTIR GI: spatial reuse and resolve".** Each pixel's reservoir is merged with 5
+   neighbours' picked at random within 24 pixels. A neighbour is skipped if it is outside the
+   query's rectangle, off the pixel's plane, or turned away. The chosen sample gets one
+   visibility ray from the pixel, since a neighbour's sample may be behind something. The
+   light is texture * L * cos / pi * W, with W = sum of weights / (M * target).
+
+The apply step is the GI's: a 5x5 depth-weighted average, added to the base pass. Next
+frame's temporal reuse reads pass 1's reservoirs, not the spatially merged ones, so a sample
+does not echo through its neighbours. Merges skip the Jacobian for the change of pixel, which
+biases slightly towards bright samples; the geometric checks keep it small.
+
+The RHI's compute bindings now have four outputs (u0–u3). The passes read the last frame's
+reservoirs and pass 1's output through the bindless table, so nothing reads a UAV.
+
+### Verification
+
+Level 1 alley, the lamp at the taped doorway:
+
+- **Images.** GI with ReSTIR against the 12 rays at 165 and 176 s: the same bounce light
+  around the doorway, the same brightness, no fireflies.
+- **GI term alone.** A temporary build had the apply step output only the GI term, ×4 (since
+  reverted). The fixed rays' blotchy pattern on the brick wall right of the doorway is
+  smoother with ReSTIR, and the shaded side of the left pillar gets more bounce light. Two
+  ReSTIR frames a second apart (each with new random samples) show the same bounce light: no
+  frame-to-frame noise at this scale. The only change is the police light's colour.
+- **Log.** "history used" from the second frame of each run on, with 4–5 lights.
+- **Debug layer and tests.** GPU-based validation with shadows, AO, GI and ReSTIR on shows no
+  messages. ctest 8/8.
+- **Cost.** Reflex GPU frame time at frames 9000 / 12000 / 15000 / 18000: 13.4 / 14.8 / 14.3 /
+  14.7 ms with ReSTIR, against 13.5 / 14.4 / 14.8 / 14.8 ms with the 12 rays, which is within
+  noise. One bounce ray, its light's shadow ray and one visibility ray cost about the same as
+  the 12 gather rays did. VRAM: six RGBA32F reservoir textures (about 120 MB at 1728x720)
+  and two RGBA16F ones (about 20 MB). Packing the reservoirs smaller is a later saving.
+
+### Limits
+
+- **Only directly lit hits.** One bounce of the engine's lights, as RtGi: no multi-bounce and
+  no emissive surfaces.
+- **No denoiser.** Little noise is left at this sample count, but a moving camera's newly seen
+  pixels start with one sample. NRD / Ray Reconstruction come with the denoiser milestone
+  (its downloads need approval).
+- **ReSTIR DI.** Direct light still comes from the engine (or the traced shadows); with a
+  handful of lights a scene, there is nothing for ReSTIR DI to resample yet.
+- **Cached geometry.** The bounce rays need the hit's texture, so they see the frame's own
+  geometry only, not the static geometry cache. The visibility rays see both.

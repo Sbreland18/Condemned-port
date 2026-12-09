@@ -40,6 +40,8 @@ public:
     void SetDebugView(DebugView view) { m_view = view; }
     // The static geometry cache (below; graphics.ini RtStaticCache). On by default.
     void SetStaticCache(bool on) { m_static_cache = on; }
+    // ReSTIR GI for TraceIndirect (below; graphics.ini RtRestir).
+    void SetRestir(bool on) { m_restir = on; }
 
     Rhi::Texture* OnSceneCaptured(const CapturedScene& scene) override;
     // Ray-traced shadows: rays from each pixel of the rectangle to the light, through the last
@@ -96,6 +98,20 @@ private:
         std::unique_ptr<Rhi::Texture> output;
         uint64_t queries = 0;
     } m_shadow_pass, m_ao_pass, m_gi_pass;
+    // ReSTIR GI (docs/phase5-rt.md "ReSTIR GI"): TraceIndirect's light from one new bounce
+    // sample a pixel each frame, reused from the pixel's reservoir of the last frame (temporal)
+    // and from its neighbours' (spatial). Two passes; the reservoirs (three float4 a pixel)
+    // are kept a frame, so the pair of sets swaps at each frame's first query (a frame's tiles
+    // each query their rectangle).
+    static constexpr uint32_t kRestirNeighbours = 5, kRestirRadius = 24, kRestirHistory = 20;
+    Rhi::Texture* TraceRestir(const TraceQuery& query, bool occlusion);
+    bool m_restir = true;
+    TracePass m_restir_sample, m_restir_resolve;
+    std::unique_ptr<Rhi::Texture> m_reservoirs[2][3], m_restir_info;
+    uint32_t m_restir_set = 0;          // the set this frame writes
+    uint64_t m_restir_frame = UINT64_MAX; // m_frames at the last query
+    bool m_restir_history = false;      // the other set holds the last frame's reservoirs
+    Video::SceneCamera m_restir_camera, m_restir_camera_prev; // of m_restir_frame, and of the frame before
     // Static geometry cache (docs/phase5-rt.md "Static geometry cache"). The frame's BVH holds
     // only what the camera drew, so geometry off screen casts no shadow. Every frame a compute
     // pass finds each captured draw's world bounds, read back a few frames later. A draw whose

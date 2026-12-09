@@ -391,6 +391,9 @@ float4 main(V i) : SV_Target
         kComputeOutput,    // u0 (table, one UAV)
         kComputeTextures,  // t0 space10 (table, bindless)
         kComputeSamplers,  // s0 space11 (table, bindless)
+        kComputeOutput1,   // u1-u3 (tables, one UAV each)
+        kComputeOutput2,
+        kComputeOutput3,
         kComputeRootParameterCount
     };
 
@@ -1355,9 +1358,15 @@ float4 main(V i) : SV_Target
                 m_list4.Reset();
                 return;
             }
-            D3D12_DESCRIPTOR_RANGE ranges[3]{};
+            D3D12_DESCRIPTOR_RANGE ranges[6]{};
             ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
             ranges[0].NumDescriptors = 1;
+            for (UINT i = 0; i < 3; i++)
+            {
+                ranges[3 + i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                ranges[3 + i].NumDescriptors = 1;
+                ranges[3 + i].BaseShaderRegister = 1 + i;
+            }
             ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
             ranges[1].NumDescriptors = UINT_MAX;
             ranges[1].RegisterSpace = 10;
@@ -1376,6 +1385,9 @@ float4 main(V i) : SV_Target
                 params[kComputeOutput + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
                 params[kComputeOutput + i].DescriptorTable.NumDescriptorRanges = 1;
                 params[kComputeOutput + i].DescriptorTable.pDescriptorRanges = &ranges[i];
+                params[kComputeOutput1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[kComputeOutput1 + i].DescriptorTable.NumDescriptorRanges = 1;
+                params[kComputeOutput1 + i].DescriptorTable.pDescriptorRanges = &ranges[3 + i];
             }
             D3D12_ROOT_SIGNATURE_DESC rs{};
             rs.NumParameters = kComputeRootParameterCount;
@@ -1717,8 +1729,18 @@ float4 main(V i) : SV_Target
                 m_list->SetComputeRootShaderResourceView(kComputeBuffer0 + i, b != nullptr ? b->resource->GetGPUVirtualAddress() : fallback);
             }
             const D3D12_GPU_DESCRIPTOR_HANDLE heap = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
-            if (auto* out = static_cast<D3D12Texture*>(bindings.output); out != nullptr)
+            // An absent output binds the heap's first slot (never written by a shader that is
+            // not given one).
+            const UINT slots[4] = {kComputeOutput, kComputeOutput1, kComputeOutput2, kComputeOutput3};
+            Rhi::Texture* outputs[4] = {bindings.output, bindings.more_outputs[0], bindings.more_outputs[1], bindings.more_outputs[2]};
+            for (UINT i = 0; i < 4; i++)
             {
+                auto* out = static_cast<D3D12Texture*>(outputs[i]);
+                if (out == nullptr)
+                {
+                    m_list->SetComputeRootDescriptorTable(slots[i], heap);
+                    continue;
+                }
                 if (out->uav < 0)
                 {
                     if (m_srv_next >= kShaderViewCount - kOverlayViewCount && m_free_srv.empty())
@@ -1730,10 +1752,8 @@ float4 main(V i) : SV_Target
                     m_device->CreateUnorderedAccessView(out->resource.Get(), nullptr, nullptr, CpuHandle(m_srv_heap.Get(), m_srv_size, uint32_t(out->uav)));
                 }
                 Use(*out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                m_list->SetComputeRootDescriptorTable(kComputeOutput, {heap.ptr + uint64_t(out->uav) * m_srv_size});
+                m_list->SetComputeRootDescriptorTable(slots[i], {heap.ptr + uint64_t(out->uav) * m_srv_size});
             }
-            else
-                m_list->SetComputeRootDescriptorTable(kComputeOutput, heap);
             m_list->SetComputeRootDescriptorTable(kComputeTextures, heap);
             m_list->SetComputeRootDescriptorTable(kComputeSamplers, m_sampler_heap->GetGPUDescriptorHandleForHeapStart());
             m_list->SetPipelineState(static_cast<D3D12ComputePipeline&>(pipeline).state.Get());

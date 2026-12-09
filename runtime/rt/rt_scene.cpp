@@ -180,6 +180,270 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )HLSL";
 
+    // ReSTIR GI (docs/phase5-rt.md "ReSTIR GI"): the GI shader's helpers (kGiShader up to its
+    // main) with one of these mains. A reservoir is three float4 per pixel:
+    //   A: the sample's position (relative to its frame's camera eye), W (its weight)
+    //   B: the light it sends towards the pixel (albedo there times its direct light), M (count)
+    //   C: the pixel's own position (relative to the camera eye), its normal packed
+    constexpr char kRestirCommon[] = R"HLSL(
+RWTexture2D<float4> g_ReservoirA : register(u1);
+RWTexture2D<float4> g_ReservoirB : register(u2);
+RWTexture2D<float4> g_ReservoirC : register(u3);
+static const float kPi = 3.14159265;
+
+float Luminance(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+float Random(inout uint state)
+{
+    state = Hash(state + 0x9E3779B9u);
+    return float(state & 0xFFFFFF) / 16777216.0;
+}
+// A unit normal as one float, exact in 32 bits: octahedral, 10 bits a component (0: none).
+float PackNormal(float3 n)
+{
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    float2 o = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    const uint2 q = uint2(round(saturate(o * 0.5 + 0.5) * 1022.0)) + 1u;
+    return float(q.x * 1024u + q.y);
+}
+float3 UnpackNormal(float v)
+{
+    const uint u = uint(v);
+    const float2 o = (float2(u / 1024u, u % 1024u) - 1.0) / 1022.0 * 2.0 - 1.0;
+    float3 n = float3(o, 1.0 - abs(o.x) - abs(o.y));
+    if (n.z < 0.0)
+        n.xy = (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(n);
+}
+// The surface at pixel p: position (relative to the camera eye) in c, false if none.
+bool Surface(int2 p, out float4 c, out float3 n)
+{
+    n = 0.0;
+    c = ViewPos(p);
+    if (c.w <= 0.0)
+        return false;
+    const float4 l = ViewPos(p + int2(-1, 0)), r = ViewPos(p + int2(1, 0));
+    const float4 u = ViewPos(p + int2(0, -1)), d = ViewPos(p + int2(0, 1));
+    const float3 dx = l.w > 0.0 && (r.w == 0.0 || length(c.xyz - l.xyz) < length(r.xyz - c.xyz)) ? c.xyz - l.xyz : r.xyz - c.xyz;
+    const float3 dy = u.w > 0.0 && (d.w == 0.0 || length(c.xyz - u.xyz) < length(d.xyz - c.xyz)) ? c.xyz - u.xyz : d.xyz - c.xyz;
+    n = cross(dy, dx);
+    if (dot(n, n) <= 0.0)
+        return false;
+    n = normalize(n);
+    if (dot(n, c.xyz) > 0.0)
+        n = -n;
+    return true;
+}
+// The sample (position x, light L) as seen from the pixel at c with normal n: its target
+// weight (the light's luminance times the cosine).
+float Target(float3 x, float3 L, float3 c, float3 n)
+{
+    const float3 d = x - c;
+    const float len = length(d);
+    return len > 0.0 ? Luminance(L) * max(dot(n, d / len), 0.0) : 0.0;
+}
+struct Reservoir
+{
+    float3 x, L;
+    float w_sum, M;
+};
+// Streams in a sample of weight w (already target * W * M), keeping it with probability w / sum.
+void Add(inout Reservoir r, float3 x, float3 L, float w, float M, inout uint rng)
+{
+    r.w_sum += w;
+    r.M += M;
+    if (w > 0.0 && Random(rng) * r.w_sum < w)
+    {
+        r.x = x;
+        r.L = L;
+    }
+}
+)HLSL";
+
+    // Pass 1: a new sample per pixel (one cosine ray, its hit lit by one of the engine's lights),
+    // merged with the pixel's reservoir of the previous frame where the surface is the same.
+    constexpr char kRestirSampleMain[] = R"HLSL(
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(g_Rect.xy + id.xy);
+    if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
+        return;
+    float open = 1.0;
+    float3 texture = -1.0; // none
+    float4 A = 0.0, B = 0.0, C = 0.0;
+    float4 c;
+    float3 n;
+    if (Surface(p, c, n))
+    {
+        float3 colour;
+        const bool textured = PixelTexture(c.xyz, colour);
+        const float3 t = normalize(abs(n.z) < 0.9 ? cross(n, float3(0, 0, 1)) : cross(n, float3(1, 0, 0)));
+        const float3 b = cross(n, t);
+        const float3 origin = c.xyz + g_EyeShift.xyz + n * (0.5 + 0.001 * length(c.xyz));
+        uint rng = Hash(uint(p.x) * 1973u + uint(p.y) * 9277u + g_Info.w * 26699u);
+        if (g_Params.w > 0.0)
+        {
+            // Ambient occlusion, as the GI pass's (a fixed spiral per pixel).
+            const uint rays = uint(g_Params.y);
+            const float rotate = float(Hash(uint(p.x) * 1973u + uint(p.y) * 9277u) & 0xFFFF) / 65536.0;
+            float blocked = 0.0;
+            for (uint i = 0; i < rays; i++)
+            {
+                const float v = (float(i) + 0.5) / float(rays);
+                const float phi = 6.2831853 * frac(float(i) * 0.618034 + rotate);
+                const float s = sqrt(v);
+                RayDesc ray;
+                ray.Origin = origin;
+                ray.Direction = t * (cos(phi) * s) + b * (sin(phi) * s) + n * sqrt(1.0 - v);
+                ray.TMin = 0.0;
+                ray.TMax = g_Params.x;
+                RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+                q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kSolidMask, ray);
+                q.Proceed();
+                if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                    blocked += 1.0 - q.CommittedRayT() / g_Params.x;
+            }
+            open = 1.0 - blocked / float(rays);
+        }
+        if (textured)
+        {
+            texture = colour;
+            Reservoir r;
+            r.x = 0.0;
+            r.L = 0.0;
+            r.w_sum = 0.0;
+            r.M = 0.0;
+            // The new sample: a cosine-distributed ray (pdf cos / pi).
+            const float v = Random(rng), phi = 6.2831853 * Random(rng);
+            const float3 dir = t * (cos(phi) * sqrt(v)) + b * (sin(phi) * sqrt(v)) + n * sqrt(1.0 - v);
+            RayDesc ray;
+            ray.Origin = origin;
+            ray.Direction = dir;
+            ray.TMin = 0.0;
+            ray.TMax = g_Params.z;
+            RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+            q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
+            q.Proceed();
+            float3 x = 0.0, L = 0.0;
+            if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            {
+                const float hit_t = q.CommittedRayT();
+                const uint prim = Prim(q.CommittedInstanceID(), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex());
+                const uint4 draw = FindDraw(prim);
+                if ((draw.w & 1u) != 0u)
+                {
+                    const float3 pa = Corner(prim, 0);
+                    float3 hn = normalize(cross(Corner(prim, 1) - pa, Corner(prim, 2) - pa));
+                    if (dot(hn, dir) > 0.0)
+                        hn = -hn;
+                    const float3 albedo = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), hit_t * 0.5).rgb;
+                    L = albedo * DirectLight(origin + dir * hit_t, hn, Random(rng));
+                    x = origin + dir * hit_t - g_EyeShift.xyz;
+                }
+            }
+            const float cosine = max(dot(n, dir), 1e-4);
+            Add(r, x, L, Target(x, L, c.xyz, n) / (cosine / kPi), 1.0, rng);
+            // The previous frame's reservoir of the same surface.
+            if (g_PrevShift.w > 0.0)
+            {
+                const float4 h = float4(c.xyz, 1.0);
+                const float4 pc = float4(dot(g_PrevClip[0], h), dot(g_PrevClip[1], h), dot(g_PrevClip[2], h), dot(g_PrevClip[3], h));
+                if (pc.w > 0.0)
+                {
+                    const float2 ndc = pc.xy / pc.w;
+                    const int2 q = int2(floor(float2(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * float2(g_Info.yz)));
+                    if (all(q >= 0) && all(q < int2(g_Info.yz)))
+                    {
+                        const float4 pC = g_Textures[g_Reservoirs.z].Load(int3(q, 0));
+                        const float3 there = pC.xyz + g_PrevShift.xyz;
+                        if (pC.w > 0.0 && length(there - c.xyz) < 1.0 + 0.02 * length(c.xyz) && dot(UnpackNormal(pC.w), n) > 0.9)
+                        {
+                            const float4 pA = g_Textures[g_Reservoirs.x].Load(int3(q, 0));
+                            const float4 pB = g_Textures[g_Reservoirs.y].Load(int3(q, 0));
+                            const float M = min(pB.w, float(g_Reuse.z));
+                            const float3 px = pA.xyz + g_PrevShift.xyz;
+                            Add(r, px, pB.rgb, Target(px, pB.rgb, c.xyz, n) * pA.w * M, M, rng);
+                        }
+                    }
+                }
+            }
+            const float target = Target(r.x, r.L, c.xyz, n);
+            A = float4(r.x, target > 0.0 ? r.w_sum / (r.M * target) : 0.0);
+            B = float4(r.L, r.M);
+            C = float4(c.xyz, PackNormal(n));
+        }
+    }
+    g_Output[p] = float4(texture, open);
+    g_ReservoirA[p] = A;
+    g_ReservoirB[p] = B;
+    g_ReservoirC[p] = C;
+}
+)HLSL";
+
+    // Pass 2: each pixel's reservoir merged with a few neighbours' on the same surface, its
+    // sample checked for visibility, and the light it brings: texture * L * cos / pi * W.
+    constexpr char kRestirResolveMain[] = R"HLSL(
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(g_Rect.xy + id.xy);
+    if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
+        return;
+    const float4 info = g_Textures[g_Reservoirs.w].Load(int3(p, 0));
+    const float4 C = g_Textures[g_Reservoirs.z].Load(int3(p, 0));
+    if (info.r < 0.0 || C.w <= 0.0)
+    {
+        g_Output[p] = float4(0.0, 0.0, 0.0, info.a);
+        return;
+    }
+    const float3 c = C.xyz, n = UnpackNormal(C.w);
+    uint rng = Hash(uint(p.x) * 7919u + uint(p.y) * 104729u + g_Info.w * 15485863u);
+    Reservoir r;
+    r.x = 0.0;
+    r.L = 0.0;
+    r.w_sum = 0.0;
+    r.M = 0.0;
+    {
+        const float4 a = g_Textures[g_Reservoirs.x].Load(int3(p, 0)), b = g_Textures[g_Reservoirs.y].Load(int3(p, 0));
+        Add(r, a.xyz, b.rgb, Target(a.xyz, b.rgb, c, n) * a.w * b.w, b.w, rng);
+    }
+    for (uint k = 0; k < g_Reuse.x; k++)
+    {
+        const float radius = float(g_Reuse.y) * sqrt(Random(rng)), angle = 6.2831853 * Random(rng);
+        const int2 q = p + int2(round(float2(cos(angle), sin(angle)) * radius));
+        if (any(q < int2(g_Rect.xy)) || any(q >= int2(g_Rect.zw)) || all(q == p))
+            continue;
+        const float4 qC = g_Textures[g_Reservoirs.z].Load(int3(q, 0));
+        if (qC.w <= 0.0 || abs(dot(n, qC.xyz - c)) > 1.0 + 0.01 * length(c) || dot(UnpackNormal(qC.w), n) < 0.9)
+            continue;
+        const float4 a = g_Textures[g_Reservoirs.x].Load(int3(q, 0)), b = g_Textures[g_Reservoirs.y].Load(int3(q, 0));
+        Add(r, a.xyz, b.rgb, Target(a.xyz, b.rgb, c, n) * a.w * b.w, b.w, rng);
+    }
+    float3 bounce = 0.0;
+    const float target = Target(r.x, r.L, c, n);
+    if (target > 0.0)
+    {
+        const float W = r.w_sum / (r.M * target);
+        // Visible from here? (A neighbour's sample may be behind something.) Stops short of
+        // the sample's surface.
+        const float3 origin = c + g_EyeShift.xyz + n * (0.5 + 0.001 * length(c));
+        const float3 to = r.x + g_EyeShift.xyz - origin;
+        const float d = length(to);
+        RayDesc ray;
+        ray.Origin = origin;
+        ray.Direction = to / max(d, 1e-4);
+        ray.TMin = 0.0;
+        ray.TMax = max(d - 1.0, 0.0);
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+        q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kSolidMask, ray);
+        q.Proceed();
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            bounce = info.rgb * r.L * (max(dot(n, ray.Direction), 0.0) / kPi * W);
+    }
+    g_Output[p] = float4(bounce, info.a);
+}
+)HLSL";
+
     // Static geometry cache: each captured draw's bounds (RtScene::RequestBounds), one group per draw.
     constexpr char kBoundsShader[] = R"HLSL(
 cbuffer BoundsConstants : register(b0)
@@ -474,6 +738,11 @@ cbuffer TraceConstants : register(b0)
     uint4 g_Info;       // x: depth texture index, y: width, z: height, w: frame
     uint4 g_TableInfo;  // x: draws, y: where they start in g_Table (uints), z: lights, w: where they start
     float4 g_Footprint; // x: a pixel's size per unit of distance
+    // ReSTIR passes only (RtScene::TraceRestir; RestirConstants):
+    float4 g_PrevClip[4]; // this frame's eye-relative world to the previous frame's clip
+    float4 g_PrevShift;   // xyz: the previous frame's eye less this frame's; w: 1 if the history is usable
+    uint4 g_Reservoirs;   // texture indices: the reservoirs read (A, B, C) and the pixel information
+    uint4 g_Reuse;        // x: spatial neighbours, y: their radius in pixels, z: the history's sample count cap
 };
 RaytracingAccelerationStructure g_Scene : register(t0);
 ByteAddressBuffer g_Vertices : register(t1); // float4 position, float4 TEXCOORD0; three per triangle
@@ -1424,8 +1693,176 @@ Rhi::Texture* RtScene::TraceAmbientOcclusion(const TraceQuery& query)
     return RunTrace(m_ao_pass, "Ray-traced ambient occlusion", kAoShader, query, params);
 }
 
+namespace
+{
+    // kGiShader's helpers and constants with another main (the ReSTIR passes).
+    std::string GiWith(const char* common, const char* main)
+    {
+        const std::string gi = kGiShader;
+        return gi.substr(0, gi.find("[numthreads(8, 8, 1)]")) + common + main;
+    }
+
+    struct RestirConstants
+    {
+        TraceConstants trace;
+        float prev_clip[16];   // this frame's eye-relative world to the last frame's clip
+        float prev_shift[4];   // xyz: the last frame's eye less this frame's; w: history usable
+        uint32_t reservoirs[4]; // texture indices (A, B, C read, pixel information)
+        uint32_t reuse[4];      // spatial neighbours, their radius in pixels, history count cap
+    };
+}
+
+Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
+{
+    if (!m_built || query.depth == nullptr || m_restir_sample.failed || m_restir_resolve.failed || m_hit_draws == 0 ||
+        m_hit_vertices == nullptr || m_hit_table == nullptr)
+        return nullptr;
+    static const std::string sample_source = GiWith(kRestirCommon, kRestirSampleMain);
+    static const std::string resolve_source = GiWith(kRestirCommon, kRestirResolveMain);
+    struct
+    {
+        TracePass& pass;
+        const std::string& source;
+        const char* name;
+    } passes[2] = {{m_restir_sample, sample_source, "ReSTIR GI: samples and temporal reuse"},
+                   {m_restir_resolve, resolve_source, "ReSTIR GI: spatial reuse and resolve"}};
+    for (auto& [pass, source, name] : passes)
+        if (pass.pipeline == nullptr)
+        {
+            std::string error;
+            pass.pipeline = m_device.CreateComputePipeline(Source(source.c_str()).c_str(), name, error);
+            if (pass.pipeline == nullptr)
+            {
+                LOG_RT(ERROR, "%s: the compute shader did not build:\n%s", name, error.c_str());
+                pass.failed = true;
+                return nullptr;
+            }
+        }
+    const uint32_t width = query.depth->Width(), height = query.depth->Height();
+    auto make = [&](std::unique_ptr<Rhi::Texture>& texture, Rhi::Format format, const char* name) {
+        if (texture != nullptr && texture->Width() == width && texture->Height() == height)
+            return true;
+        Rhi::TextureDesc td;
+        td.width = width;
+        td.height = height;
+        td.format = format;
+        td.unordered_access = true;
+        td.name = name;
+        texture = m_device.CreateTexture(td);
+        m_restir_history = false;
+        return texture != nullptr;
+    };
+    bool ok = make(m_restir_info, Rhi::Format::R16G16B16A16_FLOAT, "ReSTIR GI pixel information") &&
+              make(m_restir_resolve.output, Rhi::Format::R16G16B16A16_FLOAT, "ReSTIR GI");
+    for (auto& set : m_reservoirs)
+        for (auto& texture : set)
+            ok = ok && make(texture, Rhi::Format::R32G32B32A32_FLOAT, "ReSTIR GI reservoir");
+    if (!ok)
+    {
+        m_restir_sample.failed = true;
+        return nullptr;
+    }
+
+    // A new frame: last frame's reservoirs become the history (if they are last frame's).
+    if (m_restir_frame != m_frames)
+    {
+        m_restir_history = m_restir_frame != UINT64_MAX && m_restir_frame + 1 == m_frames;
+        m_restir_set ^= 1;
+        if (m_restir_history)
+            m_restir_camera_prev = m_restir_camera;
+        m_restir_camera = query.camera;
+        m_restir_frame = m_frames;
+    }
+
+    RestirConstants c{};
+    std::memcpy(c.trace.clip_to_world, query.clip_to_world, sizeof(c.trace.clip_to_world));
+    for (int i = 0; i < 3; i++)
+        c.trace.eye_shift[i] = float(double(query.camera.eye[i]) - m_built_eye[i]);
+    c.trace.params[0] = kAoRadius;
+    c.trace.params[1] = float(kAoRays);
+    c.trace.params[2] = kGiLength;
+    c.trace.params[3] = occlusion ? 1.0f : 0.0f;
+    c.trace.rect[0] = uint32_t(std::max(query.rect.left, 0));
+    c.trace.rect[1] = uint32_t(std::max(query.rect.top, 0));
+    c.trace.rect[2] = std::min(uint32_t(std::max(query.rect.right, 0)), width);
+    c.trace.rect[3] = std::min(uint32_t(std::max(query.rect.bottom, 0)), height);
+    if (c.trace.rect[2] <= c.trace.rect[0] || c.trace.rect[3] <= c.trace.rect[1])
+        return nullptr;
+    c.trace.info[1] = width;
+    c.trace.info[2] = height;
+    c.trace.info[3] = uint32_t(m_frames);
+    c.trace.table[0] = m_hit_draws;
+    c.trace.table[1] = m_hit_draws_at;
+    c.trace.table[2] = m_hit_lights;
+    c.trace.table[3] = m_hit_lights_at;
+    const float yy = query.camera.view_to_clip[5];
+    c.trace.footprint[0] = yy > 0.0f ? 2.0f / (float(height) * yy) : 0.0f;
+    // The last frame's clip from this frame's eye-relative world: its world_to_clip with this
+    // frame's eye folded into the translation (in double: world coordinates are large).
+    if (m_restir_history)
+    {
+        const float* m = m_restir_camera_prev.world_to_clip;
+        for (int r = 0; r < 4; r++)
+        {
+            double t = m[r * 4 + 3];
+            for (int k = 0; k < 3; k++)
+            {
+                c.prev_clip[r * 4 + k] = m[r * 4 + k];
+                t += double(m[r * 4 + k]) * double(query.camera.eye[k]);
+            }
+            c.prev_clip[r * 4 + 3] = float(t);
+        }
+        for (int i = 0; i < 3; i++)
+            c.prev_shift[i] = float(double(m_restir_camera_prev.eye[i]) - double(query.camera.eye[i]));
+        c.prev_shift[3] = 1.0f;
+    }
+    c.reuse[0] = kRestirNeighbours;
+    c.reuse[1] = kRestirRadius;
+    c.reuse[2] = kRestirHistory;
+    const uint32_t groups_x = (c.trace.rect[2] - c.trace.rect[0] + 7) / 8, groups_y = (c.trace.rect[3] - c.trace.rect[1] + 7) / 8;
+    auto (&written)[3] = m_reservoirs[m_restir_set];
+    auto (&history)[3] = m_reservoirs[m_restir_set ^ 1];
+
+    Rhi::ComputeBindings bind;
+    bind.constants = &c;
+    bind.constants_size = sizeof(c);
+    bind.scene = m_tlas.get();
+    bind.buffers[0] = m_hit_vertices;
+    bind.buffers[1] = m_hit_table.get();
+    // Pass 1 writes this frame's reservoirs and reads the last frame's.
+    c.trace.info[0] = m_device.TextureIndex(*query.depth, Rhi::Swizzle{});
+    for (int i = 0; i < 3; i++)
+        c.reservoirs[i] = m_device.TextureIndex(*history[i], Rhi::Swizzle{});
+    bind.output = m_restir_info.get();
+    for (int i = 0; i < 3; i++)
+        bind.more_outputs[i] = written[i].get();
+    {
+        Rhi::ScopedMarker marker(m_device, passes[0].name);
+        m_device.Dispatch(*m_restir_sample.pipeline, bind, groups_x, groups_y, 1);
+    }
+    // Pass 2 reads them (now shader resources) and writes the light.
+    c.trace.info[0] = m_device.TextureIndex(*query.depth, Rhi::Swizzle{});
+    for (int i = 0; i < 3; i++)
+        c.reservoirs[i] = m_device.TextureIndex(*written[i], Rhi::Swizzle{});
+    c.reservoirs[3] = m_device.TextureIndex(*m_restir_info, Rhi::Swizzle{});
+    bind.output = m_restir_resolve.output.get();
+    for (auto& more : bind.more_outputs)
+        more = nullptr;
+    {
+        Rhi::ScopedMarker marker(m_device, passes[1].name);
+        m_device.Dispatch(*m_restir_resolve.pipeline, bind, groups_x, groups_y, 1);
+    }
+    if ((m_restir_resolve.queries++ % 3000) == 0)
+        LOG_RT(INFO, "ReSTIR GI: query %llu, rectangle %u,%u-%u,%u of %ux%u, history %s, %u lights",
+               static_cast<unsigned long long>(m_restir_resolve.queries), c.trace.rect[0], c.trace.rect[1], c.trace.rect[2],
+               c.trace.rect[3], width, height, m_restir_history ? "used" : "none", c.trace.table[2]);
+    return m_restir_resolve.output.get();
+}
+
 Rhi::Texture* RtScene::TraceIndirect(const TraceQuery& query, bool occlusion)
 {
+    if (m_restir)
+        return TraceRestir(query, occlusion);
     const float params[4] = {kAoRadius, float(kAoRays), kGiLength, occlusion ? 1.0f : 0.0f};
     return RunTrace(m_gi_pass, "Ray-traced global illumination", kGiShader, query, params, Rhi::Format::R16G16B16A16_FLOAT,
                     HitTable::Needed);

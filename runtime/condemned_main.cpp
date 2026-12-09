@@ -248,6 +248,10 @@ int main(int argc, char** argv)
         {
             rt_scene.SetDebugView(rt_view);
             rt_scene.SetStaticCache(Port::Config::Get().rt_static_cache);
+            rt_scene.SetRestir(Port::Config::Get().rt_restir);
+            if (rt_gi)
+                LOG_RT(INFO, "Global illumination sampling: %s (graphics.ini RtRestir)",
+                       Port::Config::Get().rt_restir ? "ReSTIR" : "twelve fixed rays a pixel");
             if (!Port::Config::Get().rt_static_cache)
                 LOG_RT(INFO, "Static geometry cache off (graphics.ini RtStaticCache): only what the camera draws blocks rays");
             command_processor.SetSceneObserver(&rt_scene);

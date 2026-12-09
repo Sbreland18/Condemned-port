@@ -629,6 +629,7 @@ RT_ROWS = [
     ('RT_Reflections', 'check', 'Reflections'),
     ('RT_Gi', 'check', 'Global illumination'),
     ('RT_StaticCache', 'check', 'Off-screen geometry'),
+    ('RT_Restir', 'check', 'ReSTIR bounce light'),
 ]
 RT_NOTE = 'Applied at the next start.'
 
