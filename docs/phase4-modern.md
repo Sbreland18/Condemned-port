@@ -1109,3 +1109,87 @@ Before adding it, I measured what the game's loads spend on reading files.
 - **Package.** `Microsoft.Direct3D.DirectStorage` on NuGet (1.4.0, November 2026) needs no
   licence acceptance (`requireLicenseAcceptance` is false in its metadata). Nothing was
   downloaded.
+
+## Per-object motion vectors: plan
+
+Today's motion vectors are the camera's (Scene buffers): every pixel is reprojected as if it
+were static. Characters, the player's arms and weapon, and physics props get the camera's
+motion only. They can smear or ghost under FSR, XeSS and DLSS, more so in the modes below
+Native. Upscaler quality is not called done until this is fixed. This is the plan; nothing
+here is built yet.
+
+### What the game gives us (checked in the translated shaders, `--shader-dump`)
+
+- **Every constant read goes through one macro.** Each translated vertex shader reads its
+  constants through `C(INDEX)`, defined once at the top. That includes relative addressing
+  (`C(0 + a0)`).
+- **Skinned meshes.** In VS 3318C7A44DCB31EB (characters in level 1), bones are 3x4 matrices
+  read with `C(0 + a0)`, `C(1 + a0)`, `C(2 + a0)`, indexed by the vertex's bone indices. The
+  skinned position goes through c76-c79 into `oPos`. Rigid world geometry (VS
+  7C42F3B22E132292) has no bones.
+- **Per-object transforms.** The engine sets each object's transform, including the camera,
+  in shader constants before every draw (`mObjectToClip`, see the camera section). So the
+  previous frame's constants of the same draw describe where each vertex was.
+
+### Approach: run each scene vertex shader twice
+
+1. **Previous constants per draw.** When a scene draw is recorded, its vertex constants are
+   kept under a draw key. The same key in the next frame gets them as its "previous"
+   constants.
+   - The key: VS hash, vertex buffer and index buffer addresses, index count, and the
+     occurrence of that combination in the frame.
+   - A draw with no match (first frame, a new object) is flagged as having no previous data.
+2. **Vertex shader variant.** This is host-side text processing of XenosRecomp's output, as
+   CLAUDE.md §8 allows; nothing in `/recomp/` is touched.
+   - The translated `main` is compiled twice into one shader: once with `C()` reading the
+     current constants, once reading the previous ones.
+   - The previous constants are a new constant block (`Rhi::ConstantBlock::Previous`, root
+     parameter b3).
+   - The new `main` outputs the current position as before, plus both clip positions before
+     the viewport/jitter epilogue, as two extra interpolants (TEXCOORD16/17; 18 of 32 used
+     today).
+3. **Pixel shader variant.** The translated `main` is wrapped so it also writes
+   `SV_Target1`: the pixel motion (previous − current, in render pixels, +y down, without
+   jitter), from the two interpolated clip positions.
+   - Alpha-tested pixels are discarded from both targets alike.
+   - Blended draws (smoke, glass, particles) do not write it: render target 1's write mask is
+     0. Their pixels keep the motion of what is behind them, as the SDKs recommend.
+4. **Motion target.** An R16G16 render-size target cleared each frame to "no data".
+   - The scene draws write it as a second render target.
+   - The scene-buffer export then takes it where it was written, and the camera
+     reprojection elsewhere (sky, no-match draws).
+5. **Pipelines.** Scene pipelines gain the second target, so their PSO keys change.
+   - The PSO pre-compilation cache records them as usual (CLAUDE.md §8).
+   - Only draws that `ScaledDraw`/`JitterDraw` pick use the variants. Post-processing, the
+     HUD and menus keep the original shaders.
+
+### Risks
+
+- **Mismatched keys.** A dynamic vertex buffer reused for a different object would get wrong
+  previous constants. Mitigations:
+  - the vertex count and VS must match too;
+  - blended draws (most particles) are skipped;
+  - a debug view shows where object motion was used.
+- **Cost.** About 900 scene draws a frame keep 4 KB of constants each, about 3.6 MB of copying
+  a frame. The vertex work doubles for scene draws only. This is small next to today's frame,
+  but it will be measured.
+- **Shader text processing.** The wrapper depends on the shape of XenosRecomp's output:
+  `void main(` with `in`/`out` parameters, and the `C(INDEX)` macro. It checks for that shape
+  and falls back to the original shader (logged once) if a shader differs.
+
+### Verification (CLAUDE.md §8)
+
+- `--scene-view motion` shows object motion over the camera's. A character walking across a
+  still camera must show motion on the character only.
+- `--scene-view reprojection` must go dark on moving characters, not just on static
+  scenery.
+- Before and after under DLSS Performance: the first cut-scene (the officer's arm and the
+  flashlight) and a melee fight in level 1. Moving limbs should show no trails.
+- Build with zero warnings, ctest, and a frame-time comparison.
+
+### Order of work
+
+1. Draw keys and kept constants, with a debug log of the match rate per frame.
+2. The VS/PS variants and the second render target, behind `--object-motion` (off by
+   default) with the debug views.
+3. Combining in the export, the A/B checks above, then on by default with any upscaler.
