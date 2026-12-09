@@ -1083,7 +1083,11 @@ the same calls (`Rhi::Device::SetLowLatency` and `LatencySleep`), implemented by
   SDK's header and sample exactly. Checking that `Anti-Lag 2: available` and `Anti-Lag 2:
   on` appear needs a run on a Radeon with a current driver.
 
-## DirectStorage: measured, deferred
+## DirectStorage: measured, deferred to Phase 5
+
+**Deferred by Spencer's decision (9 December 2026, "Defer to Phase 5 mods").** No
+DirectStorage code is in Phase 4. It is added in Phase 5, when large `/mods/` texture packs
+need fast streaming. The carried-forward note is in `docs/phase5-notes.md`.
 
 CLAUDE.md §5.2 plans DirectStorage (async I/O and GPU decompression) for faster level loads.
 Before adding it, I measured what the game's loads spend on reading files.
