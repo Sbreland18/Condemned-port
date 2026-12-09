@@ -62,6 +62,17 @@ SDKS = [
         ],
     },
     {
+        # AMD Anti-Lag 2 SDK v2.0.0a (commit 390aa4a8): header-only, MIT (LICENSE.txt). The
+        # implementation is in AMD's driver (amdxc64.dll); nothing is redistributed but the header.
+        'name': 'AMD Anti-Lag 2 SDK v2.0.0a',
+        'base': 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK/390aa4a8c8655d0ae6e90079db2c85e103a96da3/',
+        'dest': 'runtime/thirdparty/antilag2',
+        'files': [
+            ('ffx_antilag2_dx12.h', '0554c804cfb02442974b90cf1887031bfd18d41fba2054a2cd23c8ee65e6265f'),
+            ('LICENSE.txt', '020463d3b92d6d901c9b9d93a432359529be76883bb48f76eaeeecaea2f15c71'),
+        ],
+    },
+    {
         # NVIDIA Streamline SDK v2.14.16 (commit 625db07d): DLSS Super Resolution and Reflex.
         # Streamline itself is MIT (license.txt); nvngx_dlss.dll and the DLSS / Reflex plugins
         # are under the NVIDIA RTX SDKs License (bin/x64/nvngx_dlss.license.txt), accepted by

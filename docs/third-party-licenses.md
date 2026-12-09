@@ -67,6 +67,17 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - Used by `runtime/gpu/d3d12/d3d12_upscaler_xess.cpp` (see `docs/phase4-modern.md`, Intel
   XeSS).
 
+## AMD Anti-Lag 2 SDK: low latency on AMD GPUs
+
+- Source: <https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK>, release `v2.0.0a`
+  (commit 390aa4a8c8655d0ae6e90079db2c85e103a96da3). `tools/fetch_sdks.py` fetches the files
+  from that commit into the git-ignored `runtime/thirdparty/antilag2/`, each checked against a
+  pinned SHA-256. No sign-in or licence click-through is involved.
+- Files: `ffx_antilag2_dx12.h` (header-only; the implementation is in AMD's display driver,
+  `amdxc64.dll`, which is not redistributed) and `LICENSE.txt`.
+- License: MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. Keep the copyright and
+  permission notice with copies of the header.
+
 ## NVIDIA Streamline SDK: DLSS Super Resolution (and Reflex)
 
 - **Source.** <https://github.com/NVIDIA-RTX/Streamline>, release `v2.14.16`, tag commit

@@ -94,7 +94,7 @@ namespace
         {kPcPage, "PC_PerfOverlay", "PerformanceOverlay", false, {}},
         {kEffectsPage, "FX_Upscaler", "Upscaler", true, {}},
         {kEffectsPage, "FX_UpscalerMode", "UpscalerMode", true, {}},
-        {kEffectsPage, "FX_Reflex", "Reflex", true, {}},
+        {kEffectsPage, "FX_LowLatency", "LowLatency", true, {}},
         {kEffectsPage, "FX_HeadBob", "HeadBob", false, {}},
         {kEffectsPage, "FX_CameraShake", "CameraShake", false, {}},
         {kEffectsPage, "FX_DamageBlur", "DamageBlur", false, {}},
@@ -154,11 +154,13 @@ namespace
                       : c.upscaler_mode == Mode::UltraPerformance ? "ultraperformance"
                                                                   : "native";
         }
-        else if (strcmp(row.setting, "Reflex") == 0)
+        else if (strcmp(row.setting, "LowLatency") == 0)
         {
-            // Offered on every GPU; on others than NVIDIA's it has no effect (logged).
+            // Offered on every GPU: Reflex on NVIDIA's, Anti-Lag 2 on AMD's (Boost = On); no
+            // effect on others (logged).
             ch = {{"Off", "off"}, {"On", "on"}, {"On + Boost", "boost"}};
-            current = c.reflex == Port::Config::Reflex::On ? "on" : c.reflex == Port::Config::Reflex::Boost ? "boost" : "off";
+            using Mode = Port::Config::LowLatency;
+            current = c.low_latency == Mode::On ? "on" : c.low_latency == Mode::Boost ? "boost" : "off";
         }
         else
         {

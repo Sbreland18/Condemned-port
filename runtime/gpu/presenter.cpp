@@ -127,18 +127,19 @@ void Presenter::SetCaptures(const std::string& prefix, std::vector<double> secon
     m_capture_seconds = std::move(seconds);
 }
 
-// Game thread, inside VdSwap: frame `index`'s simulation ends; the Reflex setting is applied
-// (here, the thread that also sleeps); Reflex may wait; the next frame's simulation starts.
+// Game thread, inside VdSwap: frame `index`'s simulation ends; the low-latency setting is
+// applied (here, the thread that also waits); Reflex or Anti-Lag 2 may wait; the next frame's
+// simulation starts.
 void Presenter::OnSwapIssued(uint64_t index)
 {
-    const auto reflex = Port::Config::Get().reflex;
+    const auto mode = Port::Config::Get().low_latency;
     m_device->MarkLatency(Rhi::LatencyMarker::SimulationEnd, index);
-    if (!m_reflex_set || reflex != m_reflex)
+    if (!m_low_latency_set || mode != m_low_latency)
     {
-        m_reflex_set = true;
-        m_reflex = reflex;
-        m_device->SetLowLatency(reflex == Port::Config::Reflex::On      ? Rhi::LowLatencyMode::On
-                                : reflex == Port::Config::Reflex::Boost ? Rhi::LowLatencyMode::Boost
+        m_low_latency_set = true;
+        m_low_latency = mode;
+        m_device->SetLowLatency(mode == Port::Config::LowLatency::On      ? Rhi::LowLatencyMode::On
+                                : mode == Port::Config::LowLatency::Boost ? Rhi::LowLatencyMode::Boost
                                                                         : Rhi::LowLatencyMode::Off);
     }
     m_device->LatencySleep(index + 1);

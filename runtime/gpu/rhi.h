@@ -333,7 +333,8 @@ namespace Rhi
             return nullptr;
         }
 
-        // Low latency (NVIDIA Reflex through Streamline). Backends without it ignore these:
+        // Low latency (NVIDIA Reflex through Streamline, or AMD Anti-Lag 2, which has no markers
+        // and no Boost). Backends without either ignore these:
         // there is then nothing to mark or wait for. Thread safe, except that SetLowLatency and
         // LatencySleep must come from one thread (the game thread). LatencySleep: at the start
         // of a frame's simulation, may wait so that the CPU does not run ahead of the GPU.

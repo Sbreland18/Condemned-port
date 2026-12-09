@@ -108,6 +108,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_upscaler_fsr.cpp
         gpu/d3d12/d3d12_upscaler_xess.cpp
         gpu/d3d12/d3d12_streamline.cpp
+        gpu/d3d12/d3d12_antilag.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     # Upscaler SDKs (tools/fetch_sdks.py fetches the pinned files into git-ignored folders;
@@ -131,6 +132,15 @@ if(CONDEMNED_RHI_D3D12)
     else()
         set(CONDEMNED_HAS_XESS OFF)
         message(STATUS "Intel XeSS SDK: not found, XeSS is left out (run tools/fetch_sdks.py)")
+    endif()
+    # AMD Anti-Lag 2 SDK: one header; the driver does the work.
+    set(ANTILAG2_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/antilag2")
+    if(EXISTS "${ANTILAG2_SDK_DIR}/ffx_antilag2_dx12.h")
+        target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_ANTILAG2=1)
+        target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${ANTILAG2_SDK_DIR}")
+        message(STATUS "AMD Anti-Lag 2 SDK: found (${ANTILAG2_SDK_DIR})")
+    else()
+        message(STATUS "AMD Anti-Lag 2 SDK: not found, Anti-Lag 2 is left out (run tools/fetch_sdks.py)")
     endif()
     set(STREAMLINE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/streamline")
     set(STREAMLINE_DLLS sl.interposer.dll sl.common.dll sl.dlss.dll nvngx_dlss.dll sl.reflex.dll sl.pcl.dll)

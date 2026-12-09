@@ -42,7 +42,7 @@ public:
     // the GPU command-processor thread.
     void OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame);
     // The title's thread, inside VdSwap #index (Video::SetSwapIssuedHandler): low-latency
-    // markers, the Reflex setting, and the Reflex wait before the next frame.
+    // markers, the low-latency setting, and its wait before the next frame.
     void OnSwapIssued(uint64_t index);
 
     // The device (valid after a successful Init).
@@ -58,8 +58,8 @@ private:
     std::unique_ptr<Rhi::Device> m_device;
     std::atomic<uint32_t> m_pending_width{0}, m_pending_height{0}; // resize requested by the main thread
     std::atomic<uint64_t> m_presented{0};
-    bool m_reflex_set = false;                 // title's thread only (OnSwapIssued)
-    Port::Config::Reflex m_reflex = Port::Config::Reflex::Off;
+    bool m_low_latency_set = false;            // title's thread only (OnSwapIssued)
+    Port::Config::LowLatency m_low_latency = Port::Config::LowLatency::Off;
     uint64_t m_title_presented = 0;     // main thread: frames at the last title update
     uint64_t m_title_time_ns = 0;
     std::string m_capture_prefix;       // GPU thread

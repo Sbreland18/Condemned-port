@@ -606,7 +606,7 @@ PC_NOTE = '* Applies after restarting the game'
 FX_ROWS = [
     ('FX_Upscaler', 'list', 'Upscaler'),
     ('FX_UpscalerMode', 'list', 'Upscaler mode'),
-    ('FX_Reflex', 'list', 'NVIDIA Reflex'),
+    ('FX_LowLatency', 'list', 'Low latency'),
     ('FX_HeadBob', 'check', 'Head bob'),
     ('FX_CameraShake', 'check', 'Camera kick when hit'),
     ('FX_DamageBlur', 'check', 'Blur when hit'),

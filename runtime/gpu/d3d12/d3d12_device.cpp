@@ -3,6 +3,7 @@
 // translated Xenos shaders, textures, samplers, pipelines, and PIX-compatible debug markers.
 
 #include "d3d12_backend.h"
+#include "d3d12_antilag.h"
 #include "d3d12_streamline.h"
 #include "d3d12_upscalers.h"
 #include "log.h"
@@ -344,6 +345,7 @@ float4 main(V i) : SV_Target
             SavePipelineLibrary();
             if (m_fence_event != nullptr)
                 CloseHandle(m_fence_event);
+            m_antilag.reset(); // its interface before the device
             if (m_streamline != nullptr)
             {
                 // Streamline's proxies go before slShutdown, the native objects after it.
@@ -421,6 +423,8 @@ float4 main(V i) : SV_Target
                 m_streamline->Upgrade(reinterpret_cast<void**>(&factory)); // unchanged on failure
                 m_factory.Attach(factory);
             }
+            // AMD Anti-Lag 2 (d3d12_antilag.h), on AMD GPUs.
+            m_antilag = Rhi::D3D12::AntiLag::Create(m_device.Get(), adapter_desc.VendorId);
 
             D3D12_COMMAND_QUEUE_DESC queue_desc{};
             queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -601,16 +605,23 @@ float4 main(V i) : SV_Target
             return ok;
         }
 
-        bool LowLatencyAvailable() const override { return m_streamline != nullptr && m_streamline->ReflexAvailable(); }
+        bool LowLatencyAvailable() const override
+        {
+            return (m_streamline != nullptr && m_streamline->ReflexAvailable()) || m_antilag != nullptr;
+        }
         void SetLowLatency(Rhi::LowLatencyMode mode) override
         {
             if (m_streamline != nullptr)
                 m_streamline->SetReflexMode(mode);
+            if (m_antilag != nullptr)
+                m_antilag->SetEnabled(mode != Rhi::LowLatencyMode::Off); // Anti-Lag 2 has no Boost
         }
         void LatencySleep(uint64_t frame) override
         {
             if (m_streamline != nullptr)
                 m_streamline->Sleep(frame);
+            if (m_antilag != nullptr)
+                m_antilag->Update();
         }
         void MarkLatency(Rhi::LatencyMarker marker, uint64_t frame) override
         {
@@ -2260,6 +2271,7 @@ float4 main(V i) : SV_Target
         ComPtr<ID3D12PipelineState> m_overlay_blit;
         ComPtr<IDXGIAdapter3> m_adapter3; // video memory queries
         std::atomic<uint64_t> m_latency_frame{0}; // the frame of the last RenderSubmitEnd: the one presented next
+        std::unique_ptr<Rhi::D3D12::AntiLag> m_antilag; // AMD Anti-Lag 2, on AMD GPUs whose driver has it
         // NVIDIA Streamline, when loaded (declared last: destroyed explicitly in ~D3D12Device);
         // m_sl_device is its proxy of m_device, used only to create m_queue.
         ComPtr<ID3D12Device> m_sl_device;

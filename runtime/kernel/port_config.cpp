@@ -79,9 +79,9 @@ Upscaler = off
 # faster and softer than the one before, and upscaled. The menus and HUD stay sharp.
 UpscalerMode = native
 
-# NVIDIA Reflex: lower input latency on NVIDIA GPUs (no effect on others). off, on, or boost
+# Lower input latency: NVIDIA Reflex on NVIDIA GPUs, AMD Anti-Lag 2 on AMD GPUs. off, on, or boost
 # (also keeps the GPU clocks up: a little lower latency, more power).
-Reflex = on
+LowLatency = on
 )";
 
         std::string Trim(const std::string& s)
@@ -244,15 +244,15 @@ Reflex = on
                     else
                         ok = false;
                 }
-                else if (Is(name, "Reflex"))
+                else if (Is(name, "LowLatency") || Is(name, "Reflex"))
                 {
                     ok = true;
                     if (Is(value, "off"))
-                        c.reflex = Config::Reflex::Off;
+                        c.low_latency = Config::LowLatency::Off;
                     else if (Is(value, "on"))
-                        c.reflex = Config::Reflex::On;
+                        c.low_latency = Config::LowLatency::On;
                     else if (Is(value, "boost"))
-                        c.reflex = Config::Reflex::Boost;
+                        c.low_latency = Config::LowLatency::Boost;
                     else
                         ok = false;
                 }
@@ -320,12 +320,15 @@ Reflex = on
             for (std::string l; std::getline(file, l);)
                 lines.push_back(l);
         }
+        // A key's earlier name is replaced too (Reflex became LowLatency).
+        const char* old_name = Is(name, "LowLatency") ? "Reflex" : nullptr;
         bool found = false;
         for (std::string& l : lines)
         {
             const std::string t = Trim(l);
             const size_t eq = t.find('=');
-            if (!t.empty() && t[0] != '#' && eq != std::string::npos && Is(Trim(t.substr(0, eq)), name))
+            if (!t.empty() && t[0] != '#' && eq != std::string::npos &&
+                (Is(Trim(t.substr(0, eq)), name) || (old_name != nullptr && Is(Trim(t.substr(0, eq)), old_name))))
             {
                 l = line;
                 found = true;

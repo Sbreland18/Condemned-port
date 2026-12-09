@@ -927,9 +927,12 @@ to the executable.
   - As Streamline's Reflex guide asks, the sleep and the markers run whatever the mode.
   - `slReflexSetOptions` is called once at start-up (Off) and again from the same thread
     whenever the setting changes.
-- **Setting.** `graphics.ini` `Reflex = off | on | boost`, default `on` (NVIDIA's checklist).
-  The menu row is "NVIDIA Reflex" on PC Settings > Graphics: Off, On, On + Boost. It is
-  applied at the next swap.
+- **Setting.** `graphics.ini` `LowLatency = off | on | boost`, default `on` (NVIDIA's
+  checklist).
+  - It was first called `Reflex`. That key is still read, and the menu replaces its line.
+  - The menu row is "Low latency" on PC Settings > Graphics (first "NVIDIA Reflex"): Off, On,
+    On + Boost. It is applied at the next swap.
+  - On AMD GPUs the same setting drives Anti-Lag 2 (below).
   - On other GPUs, and with `--no-streamline`, the device's latency calls are documented
     no-ops.
 - **Latency report.** Every 3000 frames the driver's report is logged: simulation start to
@@ -1042,3 +1045,40 @@ Limits:
   using render-size motion vectors. In the modes below Native it is only right for Native.
 - A full-size colour resolve of the scene phase other than the scene texture would be
   stretched, not upscaled. None was seen.
+
+## AMD Anti-Lag 2 (Anti-Lag 2 SDK v2.0.0a)
+
+AMD's counterpart to Reflex Low Latency. It is driven by the same "Low latency" setting and
+the same calls (`Rhi::Device::SetLowLatency` and `LatencySleep`), implemented by
+`Rhi::D3D12::AntiLag` (`d3d12_antilag.cpp`).
+
+- **SDK.** Header-only and MIT, from AMD's GPUOpen repository, release v2.0.0a, commit
+  390aa4a8.
+  - `tools/fetch_sdks.py` fetches `ffx_antilag2_dx12.h` and `LICENSE.txt` into the git-ignored
+    `runtime/thirdparty/antilag2/`, checked against pinned SHA-256s.
+  - CMake compiles it in when the header is there (`AMD Anti-Lag 2 SDK: found`).
+  - The work is done by AMD's driver (`amdxc64.dll`). Nothing is redistributed.
+- **When.** Only on an AMD adapter (vendor 0x1002). `AntiLag2DX12::Initialize` must return
+  S_OK (the driver has Anti-Lag 2), which logs `Anti-Lag 2: available (AMD driver)`. Otherwise
+  it is not created, and the latency calls do nothing for it.
+- **Per frame.** `AntiLag2DX12::Update(enabled, 0)` runs on the title's thread inside
+  VdSwap, before the next frame's simulation reads input. That is the point where Reflex
+  sleeps, and the SDK asks for "just before the input is polled".
+  - The SDK sends the state to the driver only when it changes.
+  - Its frame-rate limiter is not used (0); the port's own limiter stays in charge.
+- **Modes.** Off, or On. Anti-Lag 2 has no Boost, so On + Boost is On.
+- **Not used:** `MarkEndOfFrameRendering` and `SetFrameGenFrameType`, which are for frame
+  generation only (the SDK's header). There is no frame generation yet.
+
+### Verification
+
+- **Build.** It compiles with the SDK, and without it (the stub logs on AMD adapters that the
+  build has none). No warnings. `ctest --test-dir build` passes 8 of 8.
+- **On this machine (RTX 3080 Ti, no AMD GPU):**
+  - Anti-Lag 2 is not created and nothing is logged for it.
+  - Reflex works as before (`Reflex: On + Boost` from an old `Reflex = boost` line).
+  - The renamed menu row "Low latency" saved `LowLatency = on` in place of that line, and
+    Reflex switched to On.
+- **Not tested on AMD hardware.** The machine has only the NVIDIA GPU. The calls follow the
+  SDK's header and sample exactly. Checking that `Anti-Lag 2: available` and `Anti-Lag 2:
+  on` appear needs a run on a Radeon with a current driver.

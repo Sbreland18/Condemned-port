@@ -55,11 +55,12 @@ namespace Port
         // only); the others draw it smaller and upscale it (Rhi::UpscalerQuality, same order).
         enum class UpscalerMode : unsigned char { Native, Quality, Balanced, Performance, UltraPerformance };
         UpscalerMode upscaler_mode = UpscalerMode::Native;
-        // NVIDIA Reflex Low Latency (runtime/gpu/d3d12/d3d12_streamline.cpp): the game thread
-        // waits at the start of each frame so that it does not run ahead of the GPU. On by
-        // default, as NVIDIA's Reflex checklist asks; no effect on other GPUs.
-        enum class Reflex : unsigned char { Off, On, Boost };
-        Reflex reflex = Reflex::On;
+        // Low latency: the game thread waits at the start of each frame so that it does not run
+        // ahead of the GPU. NVIDIA Reflex on NVIDIA GPUs (d3d12_streamline.cpp), AMD Anti-Lag 2
+        // on AMD GPUs (d3d12_antilag.cpp; Boost is On there). On by default, as NVIDIA's Reflex
+        // checklist asks. graphics.ini LowLatency (Reflex, its earlier name, is read too).
+        enum class LowLatency : unsigned char { Off, On, Boost };
+        LowLatency low_latency = LowLatency::On;
 
         static const Config& Get();
     };
