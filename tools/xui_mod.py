@@ -587,6 +587,7 @@ def float_of(bits):
 PC_SCENE = 'frontEnd_PC.xur'
 FX_SCENE = 'frontEnd_PCFx.xur'
 IN_SCENE = 'frontEnd_PCIn.xur'
+ACC_SCENE = 'frontEnd_PCAcc.xur'
 # The rows of the PC Settings page, top to bottom. The Ids are what patches/xui_pc_settings.cpp
 # looks up; it fills the choice lists and reads every row back. A 'button' row opens the scene
 # named in its fourth field.
@@ -630,7 +631,39 @@ IN_ROWS = [
     ('IN_Volume', 'list', 'Volume'),
     ('IN_DynamicRange', 'list', 'Dynamic range'),
     ('IN_MuteUnfocused', 'check', 'Mute in background'),
+    ('IN_Accessibility', 'button', 'Accessibility', ACC_SCENE),
 ]
+# The Accessibility page (Controls & Audio > Accessibility, frontEnd_PCAcc.xur).
+ACC_ROWS = [
+    ('ACC_ColorFilter', 'list', 'Colour filter'),
+    ('ACC_SubtitleSize', 'list', 'Subtitle size'),
+]
+
+
+# Larger subtitles (PC Settings > Accessibility, patches/xui_center.cpp): copies of the HUD
+# scene whose two subtitle texts (SubtitleTextBox and its shadow, SubtitleTextDropBox; 26
+# points, 544 x 138) are scaled up about the middle of the box's bottom edge (Scale, Pivot), so
+# that the text grows upwards and stays centred. A larger PointSize alone does not change the
+# drawn size (tried: the box moved, the glyphs did not), and the line breaks stay the game's
+# since the box is scaled with its text. The game opens HUDScene.xur; the port opens one of
+# these instead when SubtitleSize asks for it.
+HUD_SCENE = 'HUDScene.xur'
+SEP = chr(92)  # the package's path separator
+SUBTITLE_SCENES = [('HUDScene_SubL.xur', 32.0), ('HUDScene_SubXL.xur', 38.0)]
+
+
+def make_subtitle_scene(hud_blob, schema, point_size):
+    scene = Scene(hud_blob, schema)
+    ed = Editor(scene)
+    for eid in ('SubtitleTextBox', 'SubtitleTextDropBox'):
+        el = ed.find(scene.root, eid)
+        if el is None:
+            raise ValueError('%s has no %s' % (HUD_SCENE, eid))
+        k = point_size / float_of(ed.get(el, 'PointSize'))
+        w, h = float_of(ed.get(el, 'Width')), float_of(ed.get(el, 'Height'))
+        ed.set(el, 'Pivot', (w / 2, h, 0.0))
+        ed.set(el, 'Scale', (k, k, 1.0))
+    return scene
 
 
 def edit_options(scene):
@@ -751,10 +784,27 @@ def build_package(archive):
     pc = make_pc_scene(blob, schema).serialize()
     fx = make_pc_scene(blob, schema, 'Graphics', FX_ROWS, None).serialize()
     inp = make_pc_scene(blob, schema, 'Controls & Audio', IN_ROWS, None).serialize()
+    acc = make_pc_scene(blob, schema, 'Accessibility', ACC_ROWS, None).serialize()
     files[i] = (name, edit_options(Scene(blob, schema)).serialize(), trailer)
     files.insert(i + 1, (PC_SCENE, pc, trailer))
     files.insert(i + 2, (FX_SCENE, fx, trailer))
     files.insert(i + 3, (IN_SCENE, inp, trailer))
+    files.insert(i + 4, (ACC_SCENE, acc, trailer))
+    Scene(acc, schema)
+    # The larger-subtitle HUD scenes, each with a copy of the HUD's string tables (one per
+    # language folder) under its own name.
+    names = [n.lower() for n, _, _ in files]
+    h = names.index(HUD_SCENE.lower())
+    hud_name, hud_blob, hud_trailer = files[h]
+    tables = [(n, b, t) for n, b, t in files if n.lower().endswith(SEP + HUD_SCENE.lower()[:-4] + '.xus')]
+    for k, (variant, size) in enumerate(SUBTITLE_SCENES):
+        made = make_subtitle_scene(hud_blob, schema, size).serialize()
+        Scene(made, schema)
+        files.insert(h + 1 + k, (variant, made, hud_trailer))
+    for n, b, t in tables:
+        folder = n.rsplit(SEP, 1)[0]
+        for variant, _ in SUBTITLE_SCENES:
+            files.append((folder + SEP + variant[:-4] + '.xus', b, t))
     # The edited scenes must read back.
     Scene(files[i][1], schema)
     Scene(pc, schema)

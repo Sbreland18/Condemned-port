@@ -1506,3 +1506,60 @@ with a scratch save folder and scratch settings files.
   the level's models, so it is left for later.
 - The first frame of a level still waits about 75 ms for its vertex shaders and 20 ms for new
   pipelines on a first run. Later runs are unchanged: about 5 ms.
+
+## Accessibility page (PC Settings > Controls & Audio > Accessibility)
+
+CLAUDE.md §5.5 asks for subtitle and caption options, hold-vs-toggle controls and colour vision
+filters, "where the game supports them". A new page, `frontEnd_PCAcc.xur`, is opened by the last
+row of Controls & Audio. It has two rows, both stored in graphics.ini.
+
+| Row | graphics.ini | Choices | When it applies |
+|---|---|---|---|
+| Colour filter | `ColorFilter` | off, protanopia, deuteranopia, tritanopia | at once |
+| Subtitle size | `SubtitleSize` | normal, large, extra_large | from the next level or checkpoint load |
+
+### Colour filter
+
+- **Where:** applied as the picture is presented: one 3x3 matrix on linear colour in the present
+  shader (`d3d12_device.cpp`, `ColorMatrix`), in SDR and in HDR10, before the HDR expansion. The
+  overlay is not filtered. The RHI call is `SetColorMatrix`.
+- **The matrix:** `Presenter::ApplyColorFilter` builds `I + E (I - S)`. S simulates the
+  deficiency, using the severity-1.0 matrices of Machado, Oliveira and Fernandes (2009). E moves
+  the colour lost to the deficiency into channels the viewer still tells apart: green and blue
+  gain 0.7 of the red error, which is the daltonization step daltonize.js uses. The matrix is
+  logged when it changes.
+- **Verified:** a New Game run with `ColorFilter = deuteranopia` logged the deuteranopia matrix at
+  start. In the menu, choosing Protanopia on the page changed the picture on the next frame; the
+  log line is `ACC_ColorFilter -> Protanopia`.
+
+### Subtitle size
+
+- **How it works:** the subtitles are two XuiText elements of `HUDScene.xur`: `SubtitleTextBox`
+  and its shadow, `SubtitleTextDropBox`, at 26 points in a 544 x 138 box. `tools/xui_mod.py`
+  adds two copies of the HUD scene to the menu package, `HUDScene_SubL.xur` and
+  `HUDScene_SubXL.xur`, each with its own copy of the per-language string tables. In the copies,
+  both subtitle elements are scaled (Scale, about Pivot = the middle of the bottom edge) by
+  32/26 and 38/26.
+- **What does not work:** raising PointSize alone does not change the drawn glyphs. I tried it:
+  the box moved and the text kept its size.
+- **The redirect:** the XuiSceneCreate hook (`patches/xui_center.cpp`) points the file-name
+  argument at the chosen copy when the title creates `HUDScene.xur`.
+- **Verified:** New Game runs with `normal` and `extra_large`, screenshots 78 s after the
+  intro's load screen. The line "Follow me. / Body's this way." is drawn about 1.5 times as large
+  and stays centred on the box. The log line is
+  `Subtitles: HUDScene_SubXL.xur instead of HUDScene.xur`. `large` was checked only in the dry-run
+  package build (scale 32/26), not on screen.
+
+### Not done
+
+- **Hold vs toggle:**
+  - The game's own control list (`frontEnd_Controls.xus`) names the actions. Sprint is on the
+    left stick click and Block on LT; Aim and Crouch do not exist.
+  - Scripted runs could not settle whether sprint and block are hold- or press-based. A tap
+    and a hold of the sprint key look alike in screenshots, and at the start of the first level
+    there is nothing to block with.
+  - A toggle added without knowing would risk breaking the controls, so none was added.
+- **Subtitle background opacity, speaker labels, directional captions:**
+  - The HUD's subtitles have no background element.
+  - The game passes only the line's text: no speaker and no direction.
+  - These would need new data the game does not have, so they were not added.

@@ -66,6 +66,16 @@ namespace Port
         // checklist asks. graphics.ini LowLatency (Reflex, its earlier name, is read too).
         enum class LowLatency : unsigned char { Off, On, Boost };
         LowLatency low_latency = LowLatency::On;
+        // Colour filter for colour vision deficiency (CLAUDE.md §5.5), applied as the picture is
+        // presented (presenter.cpp): colours a protan, deutan or tritan viewer confuses are moved
+        // towards ones they tell apart. graphics.ini ColorFilter; takes effect at once.
+        enum class ColorFilter : unsigned char { Off, Protanopia, Deuteranopia, Tritanopia };
+        ColorFilter color_filter = ColorFilter::Off;
+        // Subtitle text size: the HUD scene with larger subtitles (tools/xui_mod.py
+        // SUBTITLE_SCENES, patches/xui_center.cpp). graphics.ini SubtitleSize; the HUD is made
+        // when a level or checkpoint loads, so a change shows from the next load.
+        enum class SubtitleSize : unsigned char { Normal, Large, ExtraLarge };
+        SubtitleSize subtitle_size = SubtitleSize::Normal;
 
         static const Config& Get();
     };

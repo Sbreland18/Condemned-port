@@ -88,6 +88,14 @@ DynamicResolution = off
 # Lower input latency: NVIDIA Reflex on NVIDIA GPUs, AMD Anti-Lag 2 on AMD GPUs. off, on, or boost
 # (also keeps the GPU clocks up: a little lower latency, more power).
 LowLatency = on
+
+# Colour filter for colour vision deficiency: off, protanopia, deuteranopia or tritanopia.
+# Colours that are hard to tell apart with that deficiency are shifted towards ones that are not.
+ColorFilter = off
+
+# Subtitle text size: normal (the game's), large or extra_large. Shows from the next level or
+# checkpoint load.
+SubtitleSize = normal
 )";
 
         std::string Trim(const std::string& s)
@@ -272,6 +280,32 @@ LowLatency = on
                         c.low_latency = Config::LowLatency::On;
                     else if (Is(value, "boost"))
                         c.low_latency = Config::LowLatency::Boost;
+                    else
+                        ok = false;
+                }
+                else if (Is(name, "SubtitleSize"))
+                {
+                    ok = true;
+                    if (Is(value, "normal"))
+                        c.subtitle_size = Config::SubtitleSize::Normal;
+                    else if (Is(value, "large"))
+                        c.subtitle_size = Config::SubtitleSize::Large;
+                    else if (Is(value, "extra_large"))
+                        c.subtitle_size = Config::SubtitleSize::ExtraLarge;
+                    else
+                        ok = false;
+                }
+                else if (Is(name, "ColorFilter"))
+                {
+                    ok = true;
+                    if (Is(value, "off"))
+                        c.color_filter = Config::ColorFilter::Off;
+                    else if (Is(value, "protanopia"))
+                        c.color_filter = Config::ColorFilter::Protanopia;
+                    else if (Is(value, "deuteranopia"))
+                        c.color_filter = Config::ColorFilter::Deuteranopia;
+                    else if (Is(value, "tritanopia"))
+                        c.color_filter = Config::ColorFilter::Tritanopia;
                     else
                         ok = false;
                 }

@@ -228,7 +228,15 @@ namespace
     // Present blit: a full-screen triangle sampling one bindless texture (indices in the shared
     // constants block), on the same root signature as the translated shaders.
     constexpr char kBlitCommon[] = R"HLSL(
-cbuffer SharedConstants : register(b2, space4) { uint g_Texture; uint g_Sampler; float g_PaperWhite; float g_Peak; };
+cbuffer SharedConstants : register(b2, space4)
+{
+    uint g_Texture; uint g_Sampler; float g_PaperWhite; float g_Peak;
+    float4 g_Color0, g_Color1, g_Color2; // present only: colour matrix rows (xyz); g_Color0.w = 1 when set
+};
+float3 ColorMatrix(float3 lin)
+{
+    return g_Color0.w > 0.5 ? max(float3(dot(g_Color0.xyz, lin), dot(g_Color1.xyz, lin), dot(g_Color2.xyz, lin)), 0.0) : lin;
+}
 Texture2D<float4> g_Textures[] : register(t0, space0);
 SamplerState g_Samplers[] : register(s0, space3);
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -245,7 +253,10 @@ V main(uint id : SV_VertexID)
     constexpr char kBlitPixel[] = R"HLSL(
 float4 main(V i) : SV_Target
 {
-    return float4(g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb, 1.0);
+    float3 c = g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb;
+    if (g_Color0.w > 0.5) // in linear light (display gamma 2.2), back to the picture's encoding
+        c = pow(saturate(ColorMatrix(pow(saturate(c), 2.2))), 1.0 / 2.2);
+    return float4(c, 1.0);
 }
 )HLSL";
 
@@ -269,7 +280,7 @@ static const float3x3 kRec709To2020 = float3x3(0.6274040, 0.3292820, 0.0433136,
 float4 main(V i) : SV_Target
 {
     float3 sdr = saturate(g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb);
-    float3 lin = pow(sdr, 2.2);
+    float3 lin = saturate(ColorMatrix(pow(sdr, 2.2)));
     float y = dot(lin, float3(0.2126, 0.7152, 0.0722));
     const float knee = 0.75;
     float t = saturate((y - knee) / (1.0 - knee));
@@ -700,11 +711,13 @@ float4 main(V i) : SV_Target
                     const float sx = float(m_width) / float(present->Width()), sy = float(m_height) / float(present->Height());
                     const float s = std::min(sx, sy);
                     const float w = float(present->Width()) * s, h = float(present->Height()) * s;
-                    const struct
+                    struct
                     {
                         uint32_t texture, sampler;
                         float paper_white, peak;
-                    } constants{TextureIndex(*present, Rhi::Swizzle{}), m_linear_clamp, m_paper_white, m_peak};
+                        float color[12];
+                    } constants{TextureIndex(*present, Rhi::Swizzle{}), m_linear_clamp, m_paper_white, m_peak, {}};
+                    std::memcpy(constants.color, m_color, sizeof(m_color));
                     TransitionPending();
                     m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                     const D3D12_VIEWPORT vp{(float(m_width) - w) * 0.5f, (float(m_height) - h) * 0.5f, w, h, 0.0f, 1.0f};
@@ -1249,6 +1262,17 @@ float4 main(V i) : SV_Target
             std::filesystem::rename(temp, path, ec);
             if (ec)
                 std::filesystem::remove(temp, ec);
+        }
+
+        void SetColorMatrix(const float* matrix) override
+        {
+            std::memset(m_color, 0, sizeof(m_color));
+            if (matrix == nullptr)
+                return;
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++)
+                    m_color[r * 4 + c] = matrix[r * 3 + c];
+            m_color[3] = 1.0f;
         }
 
         bool PrecompileShader(const std::string& hlsl, bool pixel, std::string& error) override
@@ -2449,6 +2473,7 @@ float4 main(V i) : SV_Target
         HWND m_hwnd = nullptr;
         bool m_hdr_requested = false, m_hdr = false;
         float m_peak = 0.0f, m_paper_white = 200.0f;
+        float m_color[12] = {}; // SetColorMatrix: three rows of four (w of the first = 1 when set)
         DXGI_FORMAT m_back_format = kBackBufferFormat;
         std::string m_capture_path; // --capture-output: written after the next present
         ComPtr<ID3D12Resource> m_capture_buffer;

@@ -8,6 +8,45 @@
 #include <cstdio>
 #include <functional>
 
+// Colour vision deficiency filter ("daltonization"): the picture's linear colour c becomes
+// c + E (c - S c). S simulates the deficiency in linear RGB: the severity-1.0 matrices of
+// Machado, Oliveira and Fernandes, "A Physiologically-based Model for Simulation of Color
+// Vision Deficiency" (IEEE TVCG 15(6), 2009). E moves the colour lost to the deficiency into
+// channels the viewer still separates, as daltonize.js (Fidaner, Lin and Ozguven) does:
+// green and blue gain 0.7 of the red error, and each keeps its own. One 3x3 matrix,
+// I + E (I - S), applied when the frame is presented (d3d12_device.cpp, ColorMatrix).
+void Presenter::ApplyColorFilter(Port::Config::ColorFilter filter)
+{
+    using F = Port::Config::ColorFilter;
+    static constexpr float kProtanopia[9] = {0.152286f, 1.052583f, -0.204868f, 0.114503f, 0.786281f, 0.099216f,
+                                             -0.003882f, -0.048116f, 1.051998f};
+    static constexpr float kDeuteranopia[9] = {0.367322f, 0.860646f, -0.227968f, 0.280085f, 0.672501f, 0.047413f,
+                                               -0.011820f, 0.042940f, 0.968881f};
+    static constexpr float kTritanopia[9] = {1.255528f, -0.076749f, -0.178779f, -0.078411f, 0.930809f, 0.147602f,
+                                             0.004733f, 0.691367f, 0.303900f};
+    static constexpr float kShift[9] = {0.0f, 0.0f, 0.0f, 0.7f, 1.0f, 0.0f, 0.7f, 0.0f, 1.0f};
+    const float* sim = filter == F::Protanopia ? kProtanopia : filter == F::Deuteranopia ? kDeuteranopia : kTritanopia;
+    if (filter == F::Off)
+    {
+        m_device->SetColorMatrix(nullptr);
+        LOG_GPU(INFO, "Colour filter off");
+        return;
+    }
+    float m[9];
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+        {
+            float v = r == c ? 1.0f : 0.0f; // I + E (I - S)
+            for (int k = 0; k < 3; k++)
+                v += kShift[r * 3 + k] * ((k == c ? 1.0f : 0.0f) - sim[k * 3 + c]);
+            m[r * 3 + c] = v;
+        }
+    m_device->SetColorMatrix(m);
+    LOG_GPU(INFO, "Colour filter %s: (%.3f %.3f %.3f) (%.3f %.3f %.3f) (%.3f %.3f %.3f)",
+            filter == F::Protanopia ? "protanopia" : filter == F::Deuteranopia ? "deuteranopia" : "tritanopia", double(m[0]),
+            double(m[1]), double(m[2]), double(m[3]), double(m[4]), double(m[5]), double(m[6]), double(m[7]), double(m[8]));
+}
+
 Presenter::~Presenter()
 {
     m_device.reset();
@@ -157,6 +196,12 @@ void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
         m_capture_seconds.pop_back();
     }
     m_overlay->OnFrame(SDL_GetTicksNS());
+    if (const auto filter = Port::Config::Get().color_filter; !m_color_filter_set || filter != m_color_filter)
+    {
+        m_color_filter_set = true;
+        m_color_filter = filter;
+        ApplyColorFilter(filter);
+    }
     // VSync on (graphics.ini): present on the host's vertical blank, like the console's swap.
     // Off: at once (tearing where supported).
     m_device->MarkLatency(Rhi::LatencyMarker::RenderSubmitEnd, swap.index);

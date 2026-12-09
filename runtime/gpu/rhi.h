@@ -289,6 +289,12 @@ namespace Rhi
         // Compile into the backend's disk cache only, ahead of use (shader_prebuild.h): nothing
         // to do if the shader is already cached. Thread-safe. Returns whether it compiled now;
         // false with an empty error if it was cached (or there is no disk cache).
+        // Colour transform of the presented picture: a 3x3 matrix (row-major) applied to linear
+        // Rec.709 colour; nullptr for none. Render thread, between frames.
+        virtual void SetColorMatrix(const float* matrix)
+        {
+            (void)matrix;
+        }
         virtual bool PrecompileShader(const std::string& hlsl, bool pixel, std::string& error)
         {
             (void)hlsl, (void)pixel, (void)error;

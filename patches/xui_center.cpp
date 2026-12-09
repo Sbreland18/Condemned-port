@@ -18,7 +18,12 @@
 // XuiElementSetBounds does.
 //
 // The same hook tells patches/xui_pc_settings.cpp about every new scene (its PC Settings page).
+//
+// Larger subtitles (graphics.ini SubtitleSize): when the title creates HUDScene.xur, the file
+// name argument is pointed at HUDScene_SubL.xur or HUDScene_SubXL.xur instead, copies of the
+// HUD with larger subtitle text that tools/xui_mod.py adds to the menu package.
 
+#include "guest_memory.h"
 #include "log.h"
 #include "port_config.h"
 #include "xui_menu_input.h"
@@ -70,6 +75,23 @@ namespace
 
 PPC_FUNC(sub_82C92B40)
 {
+    if (const auto size = Port::Config::Get().subtitle_size; size != Port::Config::SubtitleSize::Normal &&
+                                                             _stricmp(FileName(ctx.r4.u32, base).c_str(), "HUDScene.xur") == 0)
+    {
+        // The other name, in guest memory once per variant (UTF-16, as the title passes it).
+        static uint32_t names[2] = {};
+        const bool xl = size == Port::Config::SubtitleSize::ExtraLarge;
+        const char* name = xl ? "HUDScene_SubXL.xur" : "HUDScene_SubL.xur";
+        uint32_t& guest = names[xl ? 1 : 0];
+        if (guest == 0 && (guest = GuestMemory::Alloc(uint32_t(strlen(name) + 1) * 2)) != 0)
+            for (size_t i = 0; i <= strlen(name); i++)
+                PPC_STORE_U16(guest + uint32_t(i) * 2, uint16_t(name[i]));
+        if (guest != 0)
+        {
+            ctx.r4.u64 = guest;
+            LOG_PATCH(INFO, "Subtitles: %s instead of HUDScene.xur", name);
+        }
+    }
     const uint32_t file = ctx.r4.u32, out = ctx.r6.u32;
     const uint64_t sp = ctx.r1.u64;
     __imp__sub_82C92B40(ctx, base);
@@ -85,7 +107,7 @@ PPC_FUNC(sub_82C92B40)
         return;
     const uint32_t scene = PPC_LOAD_U32(out);
     const std::string name = FileName(file, base);
-    if (scene == 0 || _stricmp(name.c_str(), "HUDScene.xur") == 0)
+    if (scene == 0 || _strnicmp(name.c_str(), "HUDScene", 8) == 0)
     {
         LOG_PATCH(INFO, "XUI scene %s left in place (handle %08X)", name.c_str(), scene);
         return;

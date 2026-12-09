@@ -7,7 +7,8 @@
 // effect toggles (patches/post_fx.cpp), and Controls & Audio (frontEnd_PCIn.xur) with the
 // mouse and gamepad options of bindings.ini and the audio.ini settings, which go through
 // their owners (Port::SetOwnedSetting: runtime/input/host_input.h, runtime/audio/host_audio.h)
-// instead of graphics.ini. All pages work the same way.
+// instead of graphics.ini. Controls & Audio's last row opens Accessibility
+// (frontEnd_PCAcc.xur: colour filter, subtitle size). All pages work the same way.
 // Its rows are plain XUI checkboxes and choice lists with the Ids below and no class override
 // (the game's own option classes would write its profile settings). This file gives them
 // their values and applies what the player picks:
@@ -71,9 +72,10 @@ namespace
         kPcPage,
         kEffectsPage,
         kInputPage, // its settings are Port::SetOwnedSetting's, not graphics.ini's
+        kAccessPage,
         kPageCount
     };
-    constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur", "frontEnd_PCIn.xur"};
+    constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur", "frontEnd_PCIn.xur", "frontEnd_PCAcc.xur"};
 
     struct Row
     {
@@ -88,7 +90,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 25> g_rows = {{
+    std::array<Row, 27> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -114,6 +116,8 @@ namespace
         {kInputPage, "IN_Volume", "Volume", true, {}},
         {kInputPage, "IN_DynamicRange", "DynamicRange", true, {}},
         {kInputPage, "IN_MuteUnfocused", "MuteOnFocusLoss", false, {}},
+        {kAccessPage, "ACC_ColorFilter", "ColorFilter", true, {}},
+        {kAccessPage, "ACC_SubtitleSize", "SubtitleSize", true, {}},
     }};
     // Each page's scene while it is (or was last) open: the Effects page opens on top of the
     // PC Settings page, which stays and is used again after Back.
@@ -189,6 +193,21 @@ namespace
             current = Port::GetOwnedSetting(row.setting);
             if (current.empty()) // no owner (the headless runner): shown, but nothing to change
                 current = ch.back().value;
+        }
+        else if (strcmp(row.setting, "ColorFilter") == 0)
+        {
+            using F = Port::Config::ColorFilter;
+            ch = {{"Off", "off"}, {"Protanopia", "protanopia"}, {"Deuteranopia", "deuteranopia"}, {"Tritanopia", "tritanopia"}};
+            current = c.color_filter == F::Protanopia     ? "protanopia"
+                      : c.color_filter == F::Deuteranopia ? "deuteranopia"
+                      : c.color_filter == F::Tritanopia   ? "tritanopia"
+                                                          : "off";
+        }
+        else if (strcmp(row.setting, "SubtitleSize") == 0)
+        {
+            using S = Port::Config::SubtitleSize;
+            ch = {{"Normal", "normal"}, {"Large", "large"}, {"Extra large", "extra_large"}};
+            current = c.subtitle_size == S::Large ? "large" : c.subtitle_size == S::ExtraLarge ? "extra_large" : "normal";
         }
         else if (strcmp(row.setting, "LowLatency") == 0)
         {

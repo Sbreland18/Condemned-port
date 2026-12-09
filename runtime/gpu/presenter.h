@@ -58,6 +58,10 @@ private:
     std::unique_ptr<Rhi::Device> m_device;
     std::atomic<uint32_t> m_pending_width{0}, m_pending_height{0}; // resize requested by the main thread
     std::atomic<uint64_t> m_presented{0};
+    // graphics.ini ColorFilter, as last given to the device (render thread, OnSwap).
+    void ApplyColorFilter(Port::Config::ColorFilter filter);
+    bool m_color_filter_set = false;
+    Port::Config::ColorFilter m_color_filter = Port::Config::ColorFilter::Off;
     bool m_low_latency_set = false;            // title's thread only (OnSwapIssued)
     Port::Config::LowLatency m_low_latency = Port::Config::LowLatency::Off;
     uint64_t m_title_presented = 0;     // main thread: frames at the last title update
