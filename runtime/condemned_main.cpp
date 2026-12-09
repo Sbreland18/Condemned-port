@@ -240,20 +240,22 @@ int main(int argc, char** argv)
     command_processor.SetSceneDebugView(scene_view);
     // Ray tracing: only when asked for, and only on a device that has it.
     RtScene rt_scene(presenter.GetDevice());
-    const bool rt_shadows = Port::Config::Get().rt_shadows;
-    if (rt_view != RtScene::DebugView::Off || rt_shadows)
+    const bool rt_shadows = Port::Config::Get().rt_shadows, rt_ao = Port::Config::Get().rt_ao;
+    if (rt_view != RtScene::DebugView::Off || rt_shadows || rt_ao)
     {
         if (rt_scene.Available())
         {
             rt_scene.SetDebugView(rt_view);
             command_processor.SetSceneObserver(&rt_scene);
             command_processor.SetRtShadows(rt_shadows);
+            command_processor.SetRtAo(rt_ao);
             if (rt_shadows)
                 LOG_RT(INFO, "Ray-traced shadows on (graphics.ini RtShadows)");
+            if (rt_ao)
+                LOG_RT(INFO, "Ray-traced ambient occlusion on (graphics.ini RtAo)");
         }
         else
-            LOG_RT(WARN, "%s: this device has no ray tracing (DXR 1.1); ignored",
-                   rt_shadows ? "RtShadows" : "--rt-view");
+            LOG_RT(WARN, "RtShadows / RtAo / --rt-view: this device has no ray tracing (DXR 1.1); ignored");
     }
     command_processor.SetJitter(jitter);
     command_processor.SetObjectMotion(object_motion);

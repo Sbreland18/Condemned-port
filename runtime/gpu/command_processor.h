@@ -60,6 +60,8 @@ public:
     // Ray-traced shadows in place of the game's stencil shadow volumes (needs an observer;
     // Config::rt_shadows, docs/phase5-rt.md "Milestone 3").
     void SetRtShadows(bool on) { m_rt_shadows = on; }
+    // Ray-traced ambient occlusion on the game's base pass (Config::rt_ao).
+    void SetRtAo(bool on) { m_rt_ao = on; }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
     void IndexImageShaders();
@@ -389,7 +391,7 @@ private:
     uint32_t m_capture_skipped = 0; // this frame: draws left out (buffer full)
     uint64_t m_capture_frames = 0;
 
-    // Ray-traced shadows (scene_capture.h, ShadowQuery). A light's shadow group: the stencil
+    // Ray-traced shadows (scene_capture.h, TraceQuery). A light's shadow group: the stencil
     // quad that sets its rectangle to the reference value, the shadow volumes, then its draws.
     // RtShadowDraw is called for every draw: true when the draw is a shadow volume that the
     // traced stencil has replaced (not drawn).
@@ -397,6 +399,18 @@ private:
                       const uint32_t* vs_constants, const Rhi::Rect& scissor, float width, float height);
     bool TraceShadowStencil(const Video::SceneLight& light, const Rhi::Rect& scissor, uint8_t value, float width,
                             float height);
+    // Fills query (camera, clip to world, a depth copy of rect); false if it cannot.
+    bool MakeTraceQuery(const Rhi::Rect& rect, float width, float height, TraceQuery& query);
+    // Ray-traced ambient occlusion. Each tile of the scene starts with the game's base pass
+    // (depth written, no blending: the ambient term) before its lights add their light. At the
+    // first blended draw after base-pass draws, the tile's colour is multiplied by the traced
+    // occlusion.
+    void RtAoDraw(bool base_pass, bool blended, const Rhi::Rect& scissor, float width, float height);
+    bool m_rt_ao = false;
+    bool m_ao_pending = false; // base-pass draws since the last occlusion pass
+    Rhi::Rect m_ao_rect;
+    std::unique_ptr<Rhi::Pipeline> m_ao_apply;
+    bool m_ao_apply_failed = false;
     bool m_rt_shadows = false;
     struct ShadowGroup
     {

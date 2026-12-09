@@ -622,10 +622,12 @@ FX_ROWS = [
     ('FX_Letterbox', 'check', 'Letterbox in scenes'),
 ]
 # The Ray tracing page (PC Settings > Ray tracing, frontEnd_PCRt.xur): the ray-traced effects
-# (docs/phase5-rt.md), each applied at the next start.
+# (docs/phase5-rt.md), each applied at the next start, which the page's note says.
 RT_ROWS = [
-    ('RT_Shadows', 'check', 'Shadows (restart)'),
+    ('RT_Shadows', 'check', 'Shadows'),
+    ('RT_Ao', 'check', 'Ambient occlusion'),
 ]
+RT_NOTE = 'Applied at the next start.'
 
 
 # The Controls & Audio page (PC Settings > Controls & Audio, frontEnd_PCIn.xur): the mouse and
@@ -823,7 +825,7 @@ def build_package(archive):
     files.insert(i + 2, (FX_SCENE, fx, trailer))
     files.insert(i + 3, (IN_SCENE, inp, trailer))
     files.insert(i + 4, (ACC_SCENE, acc, trailer))
-    rt = make_pc_scene(blob, schema, 'Ray Tracing', RT_ROWS, None).serialize()
+    rt = make_pc_scene(blob, schema, 'Ray Tracing', RT_ROWS, RT_NOTE).serialize()
     files.insert(i + 5, (RT_SCENE, rt, trailer))
     Scene(acc, schema)
     Scene(rt, schema)

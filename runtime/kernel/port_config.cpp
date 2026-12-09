@@ -74,6 +74,8 @@ PerformanceOverlay = off
 # Ray-traced shadows (GPUs with DirectX Raytracing 1.1): the lights' shadows are traced
 # through the scene instead of drawn with the game's shadow volumes. on or off.
 RtShadows = off
+# Ray-traced ambient occlusion: corners and creases darken where the scene closes them in.
+RtAo = off
 
 # Temporal upscaler: off, fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12 GPU, or dlss
 # (NVIDIA DLSS, GeForce RTX only). It replaces the jagged edges of the original picture.
@@ -234,6 +236,8 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.performance_overlay);
                 else if (Is(name, "RtShadows"))
                     ok = ParseBool(value, c.rt_shadows);
+                else if (Is(name, "RtAo"))
+                    ok = ParseBool(value, c.rt_ao);
                 else if (Is(name, "Upscaler"))
                 {
                     ok = true;

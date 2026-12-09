@@ -1116,6 +1116,10 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
              static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
     Rhi::ScopedMarker marker(*m_device, name);
     const Rhi::Rect scissor = scaled ? ScaleRect({left, top, right, bottom}) : Rhi::Rect{left, top, right, bottom};
+    // Ray-traced ambient occlusion, applied once the tile's base pass is drawn.
+    if (m_rt_ao && m_observer != nullptr)
+        RtAoDraw(desc.depth_write && !desc.blend && desc.write_mask != 0 && (scene_draw || SceneCameraDraw()),
+                 desc.blend && desc.write_mask != 0, scissor, RW, RH);
     // Ray-traced shadows: shadow volumes whose stencil the traced pass has written are not drawn.
     if (m_rt_shadows && m_observer != nullptr && RtShadowDraw(desc, depth_control, stencil_ref, vs_constants, scissor, RW, RH))
         return; // VERIFIED_NOOP: the traced stencil pass wrote what this shadow volume would have.
@@ -2239,7 +2243,7 @@ bool CommandProcessor::EnsureTargets()
     return true;
 }
 
-// Ray-traced shadows (scene_capture.h, ShadowQuery; docs/phase5-rt.md "Milestone 3"). Each light
+// Ray-traced shadows (scene_capture.h, TraceQuery; docs/phase5-rt.md "Milestone 3"). Each light
 // of the game that casts shadows is drawn as a group, all in the light's screen rectangle:
 //   1. a quad with colour writes off, no depth test and stencil ALWAYS / REPLACE: the
 //      rectangle's stencil becomes the reference value (RB_DEPTHCONTROL 0x00008701);
@@ -2351,14 +2355,9 @@ float4 main(float4 pos : SV_Position) : SV_Target
             return false;
         }
     }
-    ShadowQuery query;
+    TraceQuery query;
     query.light = light;
-    query.rect = scissor;
-    if (!Video::GetSceneCamera(m_last_swap + 1, query.camera) ||
-        !SceneBuffers::ClipToEyeRelativeWorld(query.camera, query.clip_to_world))
-        return false;
-    query.depth = m_scene.CopyDepthForShadows(*m_depth, scissor, uint32_t(width), uint32_t(height));
-    if (query.depth == nullptr)
+    if (!MakeTraceQuery(scissor, width, height, query))
         return false;
     Rhi::Texture* mask = m_observer->TraceShadows(query);
     if (mask == nullptr)
@@ -2373,4 +2372,105 @@ float4 main(float4 pos : SV_Position) : SV_Target
     m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
     m_device->Draw(3);
     return true;
+}
+
+bool CommandProcessor::MakeTraceQuery(const Rhi::Rect& rect, float width, float height, TraceQuery& query)
+{
+    query.rect = rect;
+    if (m_depth == nullptr || !Video::GetSceneCamera(m_last_swap + 1, query.camera) ||
+        !SceneBuffers::ClipToEyeRelativeWorld(query.camera, query.clip_to_world))
+        return false;
+    query.depth = m_scene.CopyDepthForShadows(*m_depth, rect, uint32_t(width), uint32_t(height));
+    return query.depth != nullptr;
+}
+
+void CommandProcessor::RtAoDraw(bool base_pass, bool blended, const Rhi::Rect& scissor, float width, float height)
+{
+    if (base_pass)
+    {
+        m_ao_pending = true;
+        m_ao_rect = scissor;
+        return;
+    }
+    if (!m_ao_pending || !blended || m_scene_resolved)
+        return;
+    m_ao_pending = false;
+    if (m_ao_apply_failed || m_rt == nullptr)
+        return;
+    if (m_ao_apply == nullptr)
+    {
+        // Full-screen triangle; the colour target is multiplied by the occlusion, averaged over
+        // the pixel's 3x3 neighbours of a similar depth (the rays are few per pixel).
+        static const char kVertex[] = R"HLSL(
+float4 main(uint id : SV_VertexID) : SV_Position
+{
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+)HLSL";
+        static const char kPixel[] = R"HLSL(
+cbuffer SharedConstants : register(b2, space4)
+{
+    uint g_Ao, g_Depth, g_Width, g_Height;
+};
+Texture2D<float4> g_Textures[] : register(t0, space0);
+float4 main(float4 pos : SV_Position) : SV_Target
+{
+    const int2 p = int2(pos.xy), size = int2(g_Width, g_Height) - 1;
+    const float d = g_Textures[g_Depth].Load(int3(p, 0)).r;
+    float sum = 0.0, weight = 0.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+        {
+            const int2 q = clamp(p + int2(x, y), int2(0, 0), size);
+            const float dq = g_Textures[g_Depth].Load(int3(q, 0)).r;
+            const float w = abs(dq - d) < 0.0005 ? 1.0 : 0.0;
+            sum += w * g_Textures[g_Ao].Load(int3(q, 0)).r;
+            weight += w;
+        }
+    const float ao = weight > 0.0 ? sum / weight : 1.0;
+    return float4(ao, ao, ao, 1.0);
+}
+)HLSL";
+        static std::vector<uint8_t> s_vs, s_ps; // the pipeline's bytecode (one pipeline per process)
+        std::string error;
+        if (!m_device->CompileShader(kVertex, false, s_vs, error) || !m_device->CompileShader(kPixel, true, s_ps, error))
+        {
+            LOG_GPU(ERROR, "Ray-traced ambient occlusion: shader compilation failed:\n%s", error.c_str());
+            m_ao_apply_failed = true;
+            return;
+        }
+        Rhi::PipelineDesc desc;
+        desc.vertex_shader = &s_vs;
+        desc.pixel_shader = &s_ps;
+        desc.color_format = Rhi::Format::R8G8B8A8_UNORM;
+        desc.write_mask = 0x7; // RGB
+        desc.blend = true;     // colour * occlusion
+        desc.src = Rhi::BlendFactor::Zero;
+        desc.dst = Rhi::BlendFactor::SrcColor;
+        desc.src_alpha = Rhi::BlendFactor::Zero;
+        desc.dst_alpha = Rhi::BlendFactor::One;
+        desc.depth_format = Rhi::Format::D32_FLOAT_S8;
+        m_ao_apply = m_device->CreatePipeline(desc);
+        if (m_ao_apply == nullptr)
+        {
+            m_ao_apply_failed = true;
+            return;
+        }
+    }
+    TraceQuery query;
+    if (!MakeTraceQuery(m_ao_rect, width, height, query))
+        return;
+    Rhi::Texture* ao = m_observer->TraceAmbientOcclusion(query);
+    if (ao == nullptr)
+        return;
+    Rhi::ScopedMarker marker(*m_device, "Ray-traced ambient occlusion: apply");
+    const uint32_t shared[4] = {m_device->TextureIndex(*ao, Rhi::Swizzle{}), m_device->TextureIndex(*query.depth, Rhi::Swizzle{}),
+                                uint32_t(width), uint32_t(height)};
+    m_device->SetRenderTarget(*m_rt, m_depth.get());
+    m_device->SetViewport(0.0f, 0.0f, width, height);
+    m_device->SetScissor(m_ao_rect.left, m_ao_rect.top, m_ao_rect.right, m_ao_rect.bottom);
+    m_device->SetPipeline(*m_ao_apply);
+    m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
+    m_device->Draw(3);
 }

@@ -49,6 +49,10 @@ namespace Port
         // game's lights come from rays traced through the scene instead of its stencil shadow
         // volumes. Needs DirectX Raytracing 1.1; ignored without it.
         bool rt_shadows = false;
+        // Ray-traced ambient occlusion (docs/phase5-rt.md "Milestone 3"): the light the game's
+        // base pass gives each surface (its ambient term) is darkened where nearby geometry
+        // closes it in. Needs DirectX Raytracing 1.1; ignored without it.
+        bool rt_ao = false;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

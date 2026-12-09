@@ -38,14 +38,17 @@ public:
     // Ray-traced shadows: rays from each pixel of the rectangle to the light, through the last
     // frame's acceleration structures (this frame's are built at its swap, after its lights
     // are drawn), so moving objects' shadows are one frame late.
-    Rhi::Texture* TraceShadows(const ShadowQuery& query) override;
+    Rhi::Texture* TraceShadows(const TraceQuery& query) override;
+    // Ray-traced ambient occlusion: per pixel of the rectangle, how open its hemisphere is.
+    Rhi::Texture* TraceAmbientOcclusion(const TraceQuery& query) override;
 
 private:
     Rhi::Texture* DrawDebugView(const CapturedScene& scene);
 
     Rhi::Device& m_device;
     DebugView m_view = DebugView::Off;
-    std::unique_ptr<Rhi::AccelerationStructure> m_blas, m_tlas;
+    std::unique_ptr<Rhi::AccelerationStructure> m_blas, m_blas_alpha, m_tlas; // opaque (mask 1), alpha-tested (2)
+    std::vector<uint32_t> m_geometry_starts; // per instance's geometries: the first triangle in the positions
     std::unique_ptr<Rhi::Buffer> m_view_data; // Draws view: each draw's first triangle; Lights view: the lights
     std::unique_ptr<Rhi::ComputePipeline> m_view_pipeline;
     bool m_view_failed = false;
@@ -55,8 +58,14 @@ private:
     // relative to.
     bool m_built = false;
     double m_built_eye[3] = {};
-    std::unique_ptr<Rhi::ComputePipeline> m_shadow_pipeline;
-    bool m_shadow_failed = false;
-    std::unique_ptr<Rhi::Texture> m_shadow_mask;
-    uint64_t m_shadow_queries = 0;
+    // A compute pass over a rectangle of the scene's depth (TraceShadows, TraceAmbientOcclusion).
+    struct TracePass
+    {
+        std::unique_ptr<Rhi::ComputePipeline> pipeline;
+        bool failed = false;
+        std::unique_ptr<Rhi::Texture> output;
+        uint64_t queries = 0;
+    } m_shadow_pass, m_ao_pass;
+    Rhi::Texture* RunTrace(TracePass& pass, const char* name, const char* shader, const TraceQuery& query,
+                           const float (&params)[4]);
 };

@@ -263,7 +263,7 @@ The ray starts 1 unit plus 0.2% of the view distance off the surface, and stops 
 of the light, so the light's own fixture does not shadow it.
 
 **Settings.** `graphics.ini RtShadows = on|off` (default off), or PC Settings > Ray tracing >
-Shadows. The Ray tracing page is new, and its button shares a line with Graphics because the
+Shadows (the page notes that its changes apply at the next start). The Ray tracing page is new, and its button shares a line with Graphics because the
 PC Settings page has no free line. The setting is read at start-up and needs DXR 1.1; without
 it a warning is logged and the game's volumes are kept. With RT shadows off, the rasterizer
 behaves as before.
@@ -305,3 +305,78 @@ Level 1 alley (the lamp over the door and the flashing police light), scripted r
   game's volumes. Finding their light through the object's transform is a later step.
 - **Pipeline cache.** The three new pipelines are created on first use and are not in the
   pipeline cache yet.
+
+## Milestone 3: ray-traced ambient occlusion (`RtAo`)
+
+### Where the game's ambient light is
+
+Each tile starts with a base pass: depth written, no blending, colour written (pixel shader
+ADA0 and others; `RB_DEPTHCONTROL` 0x00700236). The light groups then add each light on top
+with additive blending. With `--show-draw 252` (the last base-pass draw of tile 1 in a traced
+alley frame), the tile shows the scene with its ambient light only: dim walls and none of the
+lamp's light. So multiplying the colour target once its base pass is drawn darkens only the
+ambient light, and the lights added afterwards are untouched.
+
+### What `RtAo = on` does
+
+The code is in `runtime/gpu/command_processor_draw.cpp` (`RtAoDraw`) and
+`runtime/rt/rt_scene.cpp` (`TraceAmbientOcclusion`, `kAoShader`).
+
+- **Trigger.** A base-pass draw is a scene-camera draw (full-height scissor) that writes depth
+  and colour without blending. At the first blended draw that follows base-pass draws, before
+  the scene is resolved, the tile is processed once.
+- **Trace (PIX: "Ray-traced ambient occlusion").** The depth drawn so far is copied, as for the
+  shadows. A compute pass rebuilds each pixel's position and normal from depth and its
+  neighbours. It traces 12 cosine-weighted rays of 48 units over the hemisphere, on a spiral
+  rotated by a fixed per-pixel hash, so the pattern does not change between frames. A hit
+  counts 1 - distance / 48, and the pixel's openness is 1 minus the average.
+- **Apply (PIX: "Ray-traced ambient occlusion: apply").** A full-screen pass over the tile
+  multiplies the colour target by the openness, averaged over the 3x3 neighbours of similar
+  depth.
+
+### Opaque and alpha-tested geometry
+
+The first version darkened the alley floor near the camera, and the car and fence at the far
+end. A view of the raw occlusion showed why. The litter layer on the floor and the chain-link
+fence are alpha-tested, and the BVH treated them as solid. The floor under the litter layer
+was therefore fully closed in.
+
+The scene is now two bottom-level structures:
+- opaque draws: instance mask 1;
+- alpha-tested draws: instance mask 2. A draw counts as alpha-tested when it has the hardware
+  alpha test on, GREATER or GREATER_EQUAL in `RB_COLORCONTROL` (`CapturedDraw::alpha_test`).
+
+Shadow and occlusion rays see only mask 1, while the debug views see both. The debug views
+find a hit triangle's place in the captured positions through a table of each geometry's
+first triangle, indexed by the instance ID plus the geometry index.
+
+### Verification
+
+Level 1 alley, AO on against off, on the same build:
+
+- **Image.** Both artefacts are gone.
+- **Where it darkens.** A difference image (how much darker each pixel is, times 4) shows it in
+  the corners and creases:
+  - the wall–floor seams;
+  - the window frame on the left;
+  - behind the board leaning on the wall;
+  - along the kerb;
+  - around the bin and the door frame;
+  - at the dumpster and the fence.
+
+  Open walls and the middle of the floor are unchanged.
+- **Debug layer.** `--gpu-validation` with AO and shadows on shows no errors, only the known
+  ID 820 warnings. ctest 8/8.
+- **Cost.** RTX 3080 Ti, VSync off, the same spot, 1728x720:
+  - all off: 82 fps / 12.21 ms, 250 MB VRAM;
+  - AO on: 79 fps / 12.73 ms, about 0.5 ms more;
+  - AO and shadows: 76 fps / 13.15 ms, 405 MB VRAM.
+
+### Limits
+
+- **Emissive surfaces.** The base pass also holds emissive surfaces, which are darkened too.
+  The lamp's glass is dimmed a little by its own fixture.
+- **No denoiser yet.** 12 rays and a 3x3 average leave a fine still grain on closed-in
+  surfaces. Temporal accumulation comes with the denoiser milestone.
+- **Shared limits.** It shares the shadows' limits: one-frame-old BVH, only on-screen geometry.
+  The alpha-tested fence and litter no longer occlude, either for AO or for shadows.

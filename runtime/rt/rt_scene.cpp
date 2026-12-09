@@ -21,7 +21,8 @@ cbuffer ViewConstants : register(b0)
     uint g_View;             // 1 normals, 2 depth, 3 draws, 4 lights
     uint g_DrawCount;        // draws (draws view) or lights (lights view)
     float g_Near;
-    float3 g_Pad;
+    uint g_GeometryTable;    // byte offset in g_DrawStarts of the geometries' first triangles
+    float2 g_Pad;
 };
 RaytracingAccelerationStructure g_Scene : register(t0);
 ByteAddressBuffer g_Positions : register(t1);  // float4 per vertex, three per triangle
@@ -133,7 +134,10 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 rgb = 0.0;
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
-        const uint prim = q.CommittedPrimitiveIndex();
+        // The triangle's index in g_Positions: its geometry's first triangle (a table indexed
+        // by the instance's ID plus the geometry's index) plus its index in the geometry.
+        const uint prim = g_DrawStarts.Load(g_GeometryTable + (q.CommittedInstanceID() + q.CommittedGeometryIndex()) * 4u) +
+                          q.CommittedPrimitiveIndex();
         const float3 a = asfloat(g_Positions.Load3(prim * 48u));
         const float3 b = asfloat(g_Positions.Load3(prim * 48u + 16u));
         const float3 c = asfloat(g_Positions.Load3(prim * 48u + 32u));
@@ -170,13 +174,17 @@ void main(uint3 id : SV_DispatchThreadID)
     // Ray-traced shadows (TraceShadows): one ray per pixel of the query's rectangle, from the
     // position its depth gives toward the light.
     constexpr char kShadowShader[] = R"HLSL(
-cbuffer ShadowConstants : register(b0)
+// Instance masks (RtScene::OnSceneCaptured): opaque geometry 1, alpha-tested 2. Shadow and
+// occlusion rays see only the opaque (an alpha-tested surface, the chain-link fence or the
+// litter on the ground, would be solid).
+static const uint kOpaqueMask = 1;
+cbuffer TraceConstants : register(b0)
 {
     float4 g_ClipToWorld[4]; // this frame's clip -> world relative to this frame's eye
     float4 g_EyeShift;       // xyz: this frame's eye - the structures' eye
     float4 g_Light;          // xyz: light position relative to the structures' eye, w: 1 / radius
     uint4 g_Rect;            // left, top, right, bottom (pixels)
-    uint4 g_Info;            // x: depth texture index, y: width, z: height
+    uint4 g_Info;            // x: depth texture index, y: width, z: height, w: frame
 };
 RaytracingAccelerationStructure g_Scene : register(t0);
 Texture2D<float4> g_Textures[] : register(t0, space10);
@@ -212,7 +220,7 @@ void main(uint3 id : SV_DispatchThreadID)
             ray.TMin = bias;
             ray.TMax = max(dist - 12.0, bias);
             RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-            q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 0xFF, ray);
+            q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
             q.Proceed();
             blocked = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1.0 : 0.0;
         }
@@ -221,11 +229,101 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )HLSL";
 
-    struct ShadowConstants
+    // Ray-traced ambient occlusion (TraceAmbientOcclusion): from the position each pixel's
+    // depth gives, rays over the hemisphere about the normal (from the neighbours' positions);
+    // red: the fraction of the hemisphere open within the radius, nearer hits weighing more.
+    constexpr float kAoRadius = 48.0f; // world units
+    constexpr uint32_t kAoRays = 12;
+    constexpr char kAoShader[] = R"HLSL(
+static const uint kOpaqueMask = 1; // as the shadow shader's
+cbuffer TraceConstants : register(b0)
+{
+    float4 g_ClipToWorld[4];
+    float4 g_EyeShift;
+    float4 g_Params; // x: radius, y: rays
+    uint4 g_Rect;
+    uint4 g_Info;    // x: depth texture index, y: width, z: height, w: frame
+};
+RaytracingAccelerationStructure g_Scene : register(t0);
+Texture2D<float4> g_Textures[] : register(t0, space10);
+RWTexture2D<float4> g_Output : register(u0);
+
+// Position relative to this frame's eye at pixel p; w = 0 where nothing was drawn.
+float4 ViewPos(int2 p)
+{
+    p = clamp(p, int2(0, 0), int2(g_Info.yz) - 1);
+    const float d = g_Textures[g_Info.x].Load(int3(p, 0)).r;
+    const float2 ndc = (float2(p) + 0.5) / float2(g_Info.yz) * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    const float4 c = float4(ndc, d, 1.0);
+    const float4 h = float4(dot(g_ClipToWorld[0], c), dot(g_ClipToWorld[1], c), dot(g_ClipToWorld[2], c), dot(g_ClipToWorld[3], c));
+    return d < 1.0 && h.w > 0.0 ? float4(h.xyz / h.w, 1.0) : float4(0, 0, 0, 0);
+}
+uint Hash(uint x)
+{
+    x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+    return x;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(g_Rect.xy + id.xy);
+    if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
+        return;
+    float open = 1.0;
+    const float4 c = ViewPos(p);
+    if (c.w > 0.0)
+    {
+        // The nearer neighbour on each axis, so edges take the surface the pixel is on.
+        const float4 l = ViewPos(p + int2(-1, 0)), r = ViewPos(p + int2(1, 0));
+        const float4 u = ViewPos(p + int2(0, -1)), d = ViewPos(p + int2(0, 1));
+        const float3 dx = l.w > 0.0 && (r.w == 0.0 || length(c.xyz - l.xyz) < length(r.xyz - c.xyz)) ? c.xyz - l.xyz : r.xyz - c.xyz;
+        const float3 dy = u.w > 0.0 && (d.w == 0.0 || length(c.xyz - u.xyz) < length(d.xyz - c.xyz)) ? c.xyz - u.xyz : d.xyz - c.xyz;
+        float3 n = cross(dy, dx);
+        if (dot(n, n) > 0.0)
+        {
+            n = normalize(n);
+            if (dot(n, c.xyz) > 0.0)
+                n = -n; // toward the eye
+            const float3 t = normalize(abs(n.z) < 0.9 ? cross(n, float3(0, 0, 1)) : cross(n, float3(1, 0, 0)));
+            const float3 b = cross(n, t);
+            const float3 origin = c.xyz + g_EyeShift.xyz + n * (0.5 + 0.001 * length(c.xyz));
+            const uint rays = uint(g_Params.y);
+            // Fixed per pixel: a pattern that changes every frame flickers until a denoiser
+            // accumulates it (a later milestone); a still one reads as texture.
+            const uint seed = Hash(uint(p.x) * 1973u + uint(p.y) * 9277u);
+            const float rotate = float(seed & 0xFFFF) / 65536.0;
+            float blocked = 0.0;
+            for (uint i = 0; i < rays; i++)
+            {
+                // Cosine-weighted directions on a rotated spiral.
+                const float v = (float(i) + 0.5) / float(rays);
+                const float phi = 6.2831853 * frac(float(i) * 0.618034 + rotate);
+                const float s = sqrt(v);
+                const float3 dir = t * (cos(phi) * s) + b * (sin(phi) * s) + n * sqrt(1.0 - v);
+                RayDesc ray;
+                ray.Origin = origin;
+                ray.Direction = dir;
+                ray.TMin = 0.0;
+                ray.TMax = g_Params.x;
+                RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+                q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
+                q.Proceed();
+                if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+                    blocked += 1.0 - q.CommittedRayT() / g_Params.x;
+            }
+            open = 1.0 - blocked / float(rays);
+        }
+    }
+    g_Output[p] = float4(open, 0.0, 0.0, 1.0);
+}
+)HLSL";
+
+    struct TraceConstants
     {
         float clip_to_world[16];
         float eye_shift[4];
-        float light[4];
+        float params[4];
         uint32_t rect[4];
         uint32_t info[4];
     };
@@ -237,7 +335,8 @@ void main(uint3 id : SV_DispatchThreadID)
         uint32_t view;
         uint32_t draw_count;
         float near_plane;
-        float pad[3];
+        uint32_t geometry_table;
+        float pad[2];
     };
 }
 
@@ -272,21 +371,49 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
         return nullptr;
     if (m_blas == nullptr)
     {
-        m_blas = m_device.CreateAccelerationStructure("scene BLAS");
+        m_blas = m_device.CreateAccelerationStructure("scene BLAS (opaque)");
+        m_blas_alpha = m_device.CreateAccelerationStructure("scene BLAS (alpha-tested)");
         m_tlas = m_device.CreateAccelerationStructure("scene TLAS");
-        if (m_blas == nullptr || m_tlas == nullptr)
+        if (m_blas == nullptr || m_blas_alpha == nullptr || m_tlas == nullptr)
             return nullptr;
     }
-    // The whole frame's geometry in one bottom-level structure, rebuilt every frame: positions
-    // are re-captured each frame (animated and skinned meshes, and the eye moves the origin).
-    Rhi::RayGeometry geometry;
-    geometry.vertices = scene.positions;
-    geometry.vertex_count = scene.vertex_count;
-    if (!m_device.BuildBottomLevel(*m_blas, {geometry}, true))
-        return nullptr;
-    Rhi::RayInstance instance;
-    instance.blas = m_blas.get();
-    if (!m_device.BuildTopLevel(*m_tlas, {instance}))
+    // The frame's geometry in two bottom-level structures, opaque and alpha-tested, rebuilt
+    // every frame: positions are re-captured each frame (animated and skinned meshes, and the
+    // eye moves the origin). Consecutive draws of the same kind are one geometry (their
+    // vertices are consecutive in the buffer).
+    std::vector<Rhi::RayGeometry> opaque, alpha;
+    for (const CapturedDraw& d : scene.draws)
+    {
+        auto& list = d.alpha_test ? alpha : opaque;
+        if (!list.empty() && list.back().offset / 16 + list.back().vertex_count == d.first_vertex)
+            list.back().vertex_count += d.vertex_count;
+        else
+        {
+            Rhi::RayGeometry g;
+            g.vertices = scene.positions;
+            g.offset = d.first_vertex * 16;
+            g.vertex_count = d.vertex_count;
+            list.push_back(g);
+        }
+    }
+    // Each instance's ID is where its geometries start in m_geometry_starts (the debug views
+    // find a hit triangle's place in the positions through it).
+    std::vector<Rhi::RayInstance> instances;
+    m_geometry_starts.clear();
+    auto add = [&](Rhi::AccelerationStructure& blas, const std::vector<Rhi::RayGeometry>& list, uint8_t mask) {
+        if (list.empty() || !m_device.BuildBottomLevel(blas, list, true))
+            return;
+        Rhi::RayInstance instance;
+        instance.blas = &blas;
+        instance.mask = mask;
+        instance.id = uint32_t(m_geometry_starts.size());
+        for (const Rhi::RayGeometry& g : list)
+            m_geometry_starts.push_back(g.offset / 48);
+        instances.push_back(instance);
+    };
+    add(*m_blas, opaque, 1);
+    add(*m_blas_alpha, alpha, 2);
+    if (instances.empty() || !m_device.BuildTopLevel(*m_tlas, instances))
     {
         m_built = false;
         return nullptr;
@@ -383,6 +510,8 @@ Rhi::Texture* RtScene::DrawDebugView(const CapturedScene& scene)
             data.push_back(d.first_vertex / 3);
         count = uint32_t(scene.draws.size());
     }
+    const uint32_t geometry_table = uint32_t(data.size() * 4);
+    data.insert(data.end(), m_geometry_starts.begin(), m_geometry_starts.end());
     const uint32_t bytes = uint32_t(std::max<size_t>(data.size(), 1) * 4);
     if (m_view_data == nullptr || m_view_data->Size() < bytes)
         m_view_data = m_device.CreateBuffer(std::max<uint32_t>(bytes * 2, 4096), "ray tracing debug view data");
@@ -397,6 +526,7 @@ Rhi::Texture* RtScene::DrawDebugView(const CapturedScene& scene)
     c.size[1] = scene.height;
     c.view = uint32_t(m_view);
     c.draw_count = count;
+    c.geometry_table = geometry_table;
     // view_to_clip row 2 is (0, 0, a, b): depth = a + b / z, 0 at the near plane z = -b / a.
     const float a = scene.camera.view_to_clip[10], b = scene.camera.view_to_clip[11];
     c.near_plane = a != 0.0f ? -b / a : 1.0f;
@@ -414,68 +544,81 @@ Rhi::Texture* RtScene::DrawDebugView(const CapturedScene& scene)
     return m_output.get();
 }
 
-Rhi::Texture* RtScene::TraceShadows(const ShadowQuery& query)
+Rhi::Texture* RtScene::RunTrace(TracePass& pass, const char* name, const char* shader, const TraceQuery& query,
+                               const float (&params)[4])
 {
-    if (!m_built || m_shadow_failed || query.depth == nullptr || query.rect.right <= query.rect.left ||
-        query.rect.bottom <= query.rect.top || query.light.inv_radius <= 0.0f)
+    if (!m_built || pass.failed || query.depth == nullptr)
         return nullptr;
-    if (m_shadow_pipeline == nullptr)
+    if (pass.pipeline == nullptr)
     {
         std::string error;
-        m_shadow_pipeline = m_device.CreateComputePipeline(kShadowShader, "ray-traced shadows", error);
-        if (m_shadow_pipeline == nullptr)
+        pass.pipeline = m_device.CreateComputePipeline(shader, name, error);
+        if (pass.pipeline == nullptr)
         {
-            LOG_RT(ERROR, "Ray-traced shadows: the compute shader did not build:\n%s", error.c_str());
-            m_shadow_failed = true;
+            LOG_RT(ERROR, "%s: the compute shader did not build:\n%s", name, error.c_str());
+            pass.failed = true;
             return nullptr;
         }
     }
     const uint32_t width = query.depth->Width(), height = query.depth->Height();
-    if (m_shadow_mask == nullptr || m_shadow_mask->Width() != width || m_shadow_mask->Height() != height)
+    if (pass.output == nullptr || pass.output->Width() != width || pass.output->Height() != height)
     {
         Rhi::TextureDesc td;
         td.width = width;
         td.height = height;
         td.format = Rhi::Format::R8G8B8A8_UNORM;
         td.unordered_access = true;
-        td.name = "ray-traced shadow mask";
-        m_shadow_mask = m_device.CreateTexture(td);
-        if (m_shadow_mask == nullptr)
+        td.name = name;
+        pass.output = m_device.CreateTexture(td);
+        if (pass.output == nullptr)
         {
-            m_shadow_failed = true;
+            pass.failed = true;
             return nullptr;
         }
     }
-    ShadowConstants c{};
+    TraceConstants c{};
     std::memcpy(c.clip_to_world, query.clip_to_world, sizeof(c.clip_to_world));
     for (int i = 0; i < 3; i++)
-    {
         c.eye_shift[i] = float(double(query.camera.eye[i]) - m_built_eye[i]);
-        c.light[i] = float(double(query.light.position[i]) - m_built_eye[i]);
-    }
-    c.light[3] = query.light.inv_radius;
-    const uint32_t right = std::min(uint32_t(query.rect.right), width), bottom = std::min(uint32_t(query.rect.bottom), height);
+    std::memcpy(c.params, params, sizeof(c.params));
     c.rect[0] = uint32_t(std::max(query.rect.left, 0));
     c.rect[1] = uint32_t(std::max(query.rect.top, 0));
-    c.rect[2] = right;
-    c.rect[3] = bottom;
+    c.rect[2] = std::min(uint32_t(std::max(query.rect.right, 0)), width);
+    c.rect[3] = std::min(uint32_t(std::max(query.rect.bottom, 0)), height);
     if (c.rect[2] <= c.rect[0] || c.rect[3] <= c.rect[1])
         return nullptr;
     c.info[0] = m_device.TextureIndex(*query.depth, Rhi::Swizzle{});
     c.info[1] = width;
     c.info[2] = height;
+    c.info[3] = uint32_t(m_frames);
     Rhi::ComputeBindings bind;
     bind.constants = &c;
     bind.constants_size = sizeof(c);
     bind.scene = m_tlas.get();
-    bind.output = m_shadow_mask.get();
+    bind.output = pass.output.get();
     {
-        Rhi::ScopedMarker marker(m_device, "Ray-traced shadows");
-        m_device.Dispatch(*m_shadow_pipeline, bind, (c.rect[2] - c.rect[0] + 7) / 8, (c.rect[3] - c.rect[1] + 7) / 8, 1);
+        Rhi::ScopedMarker marker(m_device, name);
+        m_device.Dispatch(*pass.pipeline, bind, (c.rect[2] - c.rect[0] + 7) / 8, (c.rect[3] - c.rect[1] + 7) / 8, 1);
     }
-    if ((m_shadow_queries++ % 3000) == 0)
-        LOG_RT(INFO, "Ray-traced shadows: query %llu, light at (%.1f, %.1f, %.1f), rectangle %u,%u-%u,%u of %ux%u",
-               static_cast<unsigned long long>(m_shadow_queries), query.light.position[0], query.light.position[1],
-               query.light.position[2], c.rect[0], c.rect[1], c.rect[2], c.rect[3], width, height);
-    return m_shadow_mask.get();
+    if ((pass.queries++ % 3000) == 0)
+        LOG_RT(INFO, "%s: query %llu, rectangle %u,%u-%u,%u of %ux%u", name, static_cast<unsigned long long>(pass.queries),
+               c.rect[0], c.rect[1], c.rect[2], c.rect[3], width, height);
+    return pass.output.get();
+}
+
+Rhi::Texture* RtScene::TraceShadows(const TraceQuery& query)
+{
+    if (query.light.inv_radius <= 0.0f)
+        return nullptr;
+    float params[4];
+    for (int i = 0; i < 3; i++)
+        params[i] = float(double(query.light.position[i]) - m_built_eye[i]);
+    params[3] = query.light.inv_radius;
+    return RunTrace(m_shadow_pass, "Ray-traced shadows", kShadowShader, query, params);
+}
+
+Rhi::Texture* RtScene::TraceAmbientOcclusion(const TraceQuery& query)
+{
+    const float params[4] = {kAoRadius, float(kAoRays), 0.0f, 0.0f};
+    return RunTrace(m_ao_pass, "Ray-traced ambient occlusion", kAoShader, query, params);
 }
