@@ -1704,6 +1704,7 @@ void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, 
     for (const auto& s : g.gpu_streams)
         key = Mix(key, reinterpret_cast<uintptr_t>(s.buffer));
     key = Mix(key, reinterpret_cast<uintptr_t>(g.gpu_index));
+    const uint64_t identity = key; // without the constants (the camera is in them)
     key = Mix(key, XXH3_64bits(vs_constants, kKeptConstants * 4));
     if (!m_capture_keys.try_emplace(key, uint32_t(m_captured.draws.size())).second)
         return;
@@ -1777,6 +1778,7 @@ void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, 
     d.vertex_count = vertices;
     d.vs = m_vs;
     d.ps = m_ps;
+    d.identity = identity;
     d.alpha_test = alpha_test;
     // shared: bindless indices for s0-s15 by kind (c0-c3 2D, c4-c7 3D, c8-c11 cube), then the
     // samplers (c12-c15). A 2D texture at fetch constant 0 has a 2D index other than 0 (the

@@ -122,17 +122,26 @@ void main(uint3 id : SV_DispatchThreadID)
     if (id.x >= g_Size.x || id.y >= g_Size.y)
         return;
     const float2 ndc = (float2(id.xy) + 0.5) / float2(g_Size) * float2(2.0, -2.0) + float2(-1.0, 1.0);
-    const float3 dir = Direction(ndc);
+    const float3 dir = Direction(ndc) * (g_View == 6 ? -1.0 : 1.0); // behind: the cache view mirrored
     RayDesc ray;
     ray.Origin = 0.0;
     ray.Direction = dir;
     ray.TMin = 0.0;
     ray.TMax = 1e7;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 0xFF, ray);
+    // The cache view sees only the kept static geometry (instance mask 4, RtScene's static
+    // cache); the others the frame's own (1 opaque, 2 alpha-tested), whose hits they look up.
+    q.TraceRayInline(g_Scene, RAY_FLAG_NONE, g_View >= 5 ? 4 : 3, ray);
     q.Proceed();
     float3 rgb = 0.0;
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && g_View >= 5)
+    {
+        // Kept geometry (its triangles are not in g_Positions): the depth view's scale, in orange.
+        const float z = q.CommittedRayT() * abs(dot(dir, Direction(0.0)));
+        const float nearz = max(g_Near, 1e-3);
+        rgb = float3(1.0, 0.6, 0.2) * (1.0 - saturate(log2(max(z, nearz) / nearz) / log2(4096.0 / nearz)));
+    }
+    else if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         // The triangle's index in g_Positions: its geometry's first triangle (a table indexed
         // by the instance's ID plus the geometry's index) plus its index in the geometry.
@@ -168,6 +177,50 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
     g_Output[id.xy] = float4(rgb, 1.0);
+}
+)HLSL";
+
+    // Static geometry cache: each captured draw's bounds (RtScene::RequestBounds), one group per draw.
+    constexpr char kBoundsShader[] = R"HLSL(
+cbuffer BoundsConstants : register(b0)
+{
+    uint4 g_Count; // x: draws
+};
+ByteAddressBuffer g_Vertices : register(t1); // the capture's: float4 position, float4 TEXCOORD0
+ByteAddressBuffer g_Ranges : register(t2);   // per draw: uint2 (first vertex, vertex count)
+RWTexture2D<float4> g_Output : register(u0); // per draw: min at (2i, 0), max at (2i + 1, 0)
+groupshared float3 s_lo[64], s_hi[64];
+
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
+{
+    if (group.x >= g_Count.x)
+        return;
+    const uint2 r = g_Ranges.Load2(group.x * 8u);
+    float3 lo = 1e30, hi = -1e30;
+    for (uint i = t; i < r.y; i += 64u)
+    {
+        const float3 p = asfloat(g_Vertices.Load3((r.x + i) * 32u));
+        lo = min(lo, p);
+        hi = max(hi, p);
+    }
+    s_lo[t] = lo;
+    s_hi[t] = hi;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32u; s > 0u; s >>= 1)
+    {
+        if (t < s)
+        {
+            s_lo[t] = min(s_lo[t], s_lo[t + s]);
+            s_hi[t] = max(s_hi[t], s_hi[t + s]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (t == 0u)
+    {
+        g_Output[uint2(group.x * 2u, 0)] = float4(s_lo[0], 1.0);
+        g_Output[uint2(group.x * 2u + 1u, 0)] = float4(s_hi[0], 1.0);
+    }
 }
 )HLSL";
 
@@ -229,6 +282,7 @@ float4 SampleDraw(uint prim, uint4 draw, float2 bary, float spread)
 // litter on the ground, would be solid).
 static const uint kOpaqueMask = 1;
 static const uint kAlphaTestedMask = 2;
+static const uint kSolidMask = 1 | 4; // the frame's opaque geometry and the kept static geometry (RtScene's cache)
 cbuffer TraceConstants : register(b0)
 {
     float4 g_ClipToWorld[4]; // this frame's clip -> world relative to this frame's eye
@@ -278,7 +332,7 @@ void main(uint3 id : SV_DispatchThreadID)
             ray.TMin = bias;
             ray.TMax = max(dist - 12.0, bias);
             RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-            q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
+            q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kSolidMask, ray);
             q.Proceed();
             blocked = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1.0 : 0.0;
             // Alpha-tested geometry (the chain-link fence, the litter): it blocks where its
@@ -309,7 +363,7 @@ void main(uint3 id : SV_DispatchThreadID)
     constexpr float kAoRadius = 48.0f; // world units
     constexpr uint32_t kAoRays = 12;
     constexpr char kAoShader[] = R"HLSL(
-static const uint kOpaqueMask = 1; // as the shadow shader's
+static const uint kSolidMask = 1 | 4; // as the shadow shader's
 cbuffer TraceConstants : register(b0)
 {
     float4 g_ClipToWorld[4];
@@ -381,7 +435,7 @@ void main(uint3 id : SV_DispatchThreadID)
                 ray.TMin = 0.0;
                 ray.TMax = g_Params.x;
                 RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-                q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
+                q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kSolidMask, ray);
                 q.Proceed();
                 if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                     blocked += 1.0 - q.CommittedRayT() / g_Params.x;
@@ -407,7 +461,10 @@ void main(uint3 id : SV_DispatchThreadID)
     //    game's (colour = texture * light) receives, cosine-weighted, needs no further factor.
     constexpr float kGiLength = 400.0f; // world units: the lamps' reach in the alley
     constexpr char kGiShader[] = R"HLSL(
-static const uint kOpaqueMask = 1; // as the shadow shader's
+// Gather rays need the hit's texture: the frame's opaque geometry (1), whose hits the hit table
+// describes. Shadow rays also see the kept static geometry (4, RtScene's cache).
+static const uint kOpaqueMask = 1;
+static const uint kSolidMask = 1 | 4;
 cbuffer TraceConstants : register(b0)
 {
     float4 g_ClipToWorld[4];
@@ -517,7 +574,7 @@ float3 DirectLight(float3 p, float3 n, float u)
         ray.TMin = 0.0;
         ray.TMax = max(d - 12.0, 0.0);
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-        q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
+        q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kSolidMask, ray);
         q.Proceed();
         return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0 : light * (total / weight);
     }
@@ -537,7 +594,7 @@ bool PixelTexture(float3 view, out float3 colour)
     ray.TMin = max(dist - tolerance, 0.0);
     ray.TMax = dist + tolerance;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-    q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 0xFF, ray);
+    q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 1 | 2, ray); // the frame's own geometry (the hit table's)
     while (q.Proceed())
     {
         const uint prim = Prim(q.CandidateInstanceID(), q.CandidateGeometryIndex(), q.CandidatePrimitiveIndex());
@@ -700,7 +757,7 @@ bool RtScene::ParseDebugView(const char* text, DebugView& out)
 {
     static const std::pair<const char*, DebugView> kNames[] = {
         {"off", DebugView::Off},     {"normals", DebugView::Normals}, {"depth", DebugView::Depth},
-        {"draws", DebugView::Draws}, {"lights", DebugView::Lights}};
+        {"draws", DebugView::Draws}, {"lights", DebugView::Lights}, {"cache", DebugView::Cache}, {"behind", DebugView::Behind}};
     for (const auto& [name, view] : kNames)
         if (_stricmp(text, name) == 0)
         {
@@ -758,6 +815,8 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
     };
     add(*m_blas, opaque, 1);
     add(*m_blas_alpha, alpha, 2);
+    if (m_static_cache || m_view == DebugView::Cache || m_view == DebugView::Behind)
+        UpdateStaticCache(scene, instances);
     if (instances.empty() || !m_device.BuildTopLevel(*m_tlas, instances))
     {
         m_built = false;
@@ -784,6 +843,348 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
                        l.type == Video::SceneLight::Type::Point ? "" : Matrix(l.transform).c_str());
     }
     return m_view != DebugView::Off ? DrawDebugView(scene) : nullptr;
+}
+
+// Static geometry cache (rt_scene.h).
+bool RtScene::SameBounds(const Bounds& a, const Bounds& b)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        const double tolerance = 0.5 + 1e-5 * (std::abs(a.lo[i]) + std::abs(a.hi[i]));
+        if (std::abs(a.lo[i] - b.lo[i]) > tolerance || std::abs(a.hi[i] - b.hi[i]) > tolerance)
+            return false;
+    }
+    return true;
+}
+
+void RtScene::RequestBounds(const CapturedScene& scene, const std::vector<const CapturedDraw*>& draws)
+{
+    if (m_bounds_failed || draws.empty() || m_bounds_reads.size() >= 8)
+        return;
+    if (m_bounds_pipeline == nullptr)
+    {
+        std::string error;
+        m_bounds_pipeline = m_device.CreateComputePipeline(kBoundsShader, "Static geometry cache: bounds", error);
+        Rhi::TextureDesc td;
+        td.width = kBoundsDraws * 2;
+        td.height = 1;
+        td.format = Rhi::Format::R32G32B32A32_FLOAT;
+        td.unordered_access = true;
+        td.name = "ray tracing static cache bounds";
+        m_bounds_output = m_device.CreateTexture(td);
+        m_bounds_ranges = m_device.CreateBuffer(kBoundsDraws * 8, "ray tracing static cache ranges");
+        if (m_bounds_pipeline == nullptr || m_bounds_output == nullptr || m_bounds_ranges == nullptr)
+        {
+            LOG_RT(ERROR, "Static geometry cache: the bounds pass did not build (no geometry is kept):\n%s", error.c_str());
+            m_bounds_failed = true;
+            return;
+        }
+    }
+    BoundsRead read;
+    std::vector<uint32_t> ranges;
+    for (const CapturedDraw* d : draws)
+    {
+        if (read.draws.size() >= kBoundsDraws)
+            break;
+        ranges.push_back(d->first_vertex);
+        ranges.push_back(d->vertex_count);
+        read.draws.push_back(d->identity);
+    }
+    m_device.UploadBuffer(*m_bounds_ranges, 0, ranges.data(), uint32_t(ranges.size() * 4));
+    const uint32_t constants[4] = {uint32_t(read.draws.size()), 0, 0, 0};
+    Rhi::ComputeBindings bind;
+    bind.constants = constants;
+    bind.constants_size = sizeof(constants);
+    bind.buffers[0] = scene.positions;
+    bind.buffers[1] = m_bounds_ranges.get();
+    bind.output = m_bounds_output.get();
+    {
+        Rhi::ScopedMarker marker(m_device, "Static geometry cache: bounds");
+        m_device.Dispatch(*m_bounds_pipeline, bind, uint32_t(read.draws.size()), 1, 1);
+    }
+    read.ticket = m_device.RequestRead(*m_bounds_output);
+    if (read.ticket == 0)
+        return;
+    for (int i = 0; i < 3; i++)
+        read.eye[i] = scene.camera.eye[i];
+    m_bounds_reads.push_back(std::move(read));
+}
+
+void RtScene::UpdateStaticCache(const CapturedScene& scene, std::vector<Rhi::RayInstance>& instances)
+{
+    const uint64_t now = m_frames + 1; // this capture (m_frames counts the ones before)
+    // A level load or a jump: nothing kept applies (the same buffers may hold other geometry).
+    double jump = 0.0;
+    for (int i = 0; i < 3; i++)
+        jump += (scene.camera.eye[i] - m_last_eye[i]) * (scene.camera.eye[i] - m_last_eye[i]);
+    if (m_last_scene_frame != 0 && (scene.frame > m_last_scene_frame + 30 || jump > 1500.0 * 1500.0) &&
+        (!m_cached.empty() || !m_tracks.empty()))
+    {
+        LOG_RT(INFO, "Static cache: cleared (%s)", scene.frame > m_last_scene_frame + 30 ? "a gap in frames" : "the eye jumped");
+        ClearStaticCache();
+    }
+    m_last_scene_frame = scene.frame;
+    for (int i = 0; i < 3; i++)
+        m_last_eye[i] = scene.camera.eye[i];
+
+    // The frame's draws that are their identity's only one (not instances of a shared mesh).
+    std::unordered_map<uint64_t, uint32_t> counts;
+    for (const CapturedDraw& d : scene.draws)
+        counts[d.identity]++;
+    std::vector<const CapturedDraw*> own;
+    for (const CapturedDraw& d : scene.draws)
+        if (counts[d.identity] == 1 && !d.alpha_test && d.vertex_count >= 3)
+            own.push_back(&d);
+        else if (counts[d.identity] > 1)
+            m_cache_shared++;
+
+    // Bounds back from the GPU: still or moved.
+    while (!m_bounds_reads.empty())
+    {
+        BoundsRead& r = m_bounds_reads.front();
+        std::vector<uint8_t> data;
+        if (!m_device.FetchRead(r.ticket, data))
+            break;
+        for (size_t i = 0; i < r.draws.size() && (i + 1) * 32 <= data.size(); i++)
+        {
+            float v[8];
+            std::memcpy(v, &data[i * 32], sizeof(v));
+            if (!(v[0] <= v[4]))
+                continue;
+            Bounds b;
+            for (int k = 0; k < 3; k++)
+            {
+                b.lo[k] = r.eye[k] + v[k];
+                b.hi[k] = r.eye[k] + v[4 + k];
+            }
+            Track& t = m_tracks[r.draws[i]];
+            t.stable = t.stable > 0 && SameBounds(t.bounds, b) ? t.stable + 1 : 1;
+            t.bounds = b;
+            t.frame = now;
+            t.near = true;
+            for (int k = 0; k < 3; k++)
+                t.near = t.near && std::max(std::abs(v[k]), std::abs(v[4 + k])) < kNearUnits;
+            if (auto it = m_cached.find(r.draws[i]); it != m_cached.end() && !SameBounds(it->second.bounds, b))
+            {
+                m_cache_moved++;
+                DropCached(it);
+            }
+        }
+        m_bounds_reads.erase(m_bounds_reads.begin());
+    }
+    if ((now % 600) == 0)
+        for (auto it = m_tracks.begin(); it != m_tracks.end();)
+            it = it->second.frame + 60 < now ? m_tracks.erase(it) : std::next(it);
+
+    // Seen draws; those still for kStaticFrames frames are kept.
+    std::vector<const CapturedDraw*> fresh;
+    for (const CapturedDraw* d : own)
+    {
+        if (auto it = m_cached.find(d->identity); it != m_cached.end())
+        {
+            it->second.last_seen = now;
+            it->second.missing = 0;
+            if (m_chunks[it->second.chunk] != nullptr)
+                m_chunks[it->second.chunk]->last_seen = now;
+            continue;
+        }
+        const auto t = m_tracks.find(d->identity);
+        if (t == m_tracks.end() || t->second.stable < kStaticFrames || t->second.frame + 8 < now || t->second.dropped >= kMaxDrops)
+            continue;
+        if (t->second.near)
+        {
+            m_cache_near++; // follows the camera: in the frame's own structures only
+            continue;
+        }
+        fresh.push_back(d);
+    }
+    RequestBounds(scene, own);
+    if (!fresh.empty())
+        MakeChunk(scene, fresh);
+
+    // Kept draws well inside the view but not drawn: moved, opened, broken or picked up.
+    const float* m = scene.camera.world_to_clip;
+    for (auto it = m_cached.begin(); it != m_cached.end();)
+    {
+        CachedDraw& c = it->second;
+        if (c.last_seen == now)
+        {
+            ++it;
+            continue;
+        }
+        bool inside = true;
+        for (int corner = 0; corner < 8 && inside; corner++)
+        {
+            const double p[3] = {corner & 1 ? c.bounds.hi[0] : c.bounds.lo[0], corner & 2 ? c.bounds.hi[1] : c.bounds.lo[1],
+                                 corner & 4 ? c.bounds.hi[2] : c.bounds.lo[2]};
+            double clip[4];
+            for (int r = 0; r < 4; r++)
+                clip[r] = m[r * 4] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3];
+            inside = clip[3] > 1.0 && std::abs(clip[0]) <= 0.9 * clip[3] && std::abs(clip[1]) <= 0.9 * clip[3] && clip[2] >= 0.0 &&
+                     clip[2] <= clip[3];
+        }
+        if (inside && ++c.missing >= kEvictFrames)
+        {
+            m_cache_missing++;
+            DropCached(it++);
+        }
+        else
+            ++it;
+    }
+
+    // Over budget: the chunks seen least recently go.
+    while (m_cache_bytes > kCacheBytes)
+    {
+        uint32_t oldest = UINT32_MAX;
+        for (uint32_t i = 0; i < m_chunks.size(); i++)
+            if (m_chunks[i] != nullptr && (oldest == UINT32_MAX || m_chunks[i]->last_seen < m_chunks[oldest]->last_seen))
+                oldest = i;
+        if (oldest == UINT32_MAX)
+            break;
+        FreeChunk(oldest);
+    }
+
+    // Chunks that lost draws are rebuilt without them (a few a frame).
+    uint32_t rebuilt = 0;
+    for (uint32_t i = 0; i < m_chunks.size() && rebuilt < 4; i++)
+    {
+        Chunk* c = m_chunks[i].get();
+        if (c == nullptr || !c->dirty)
+            continue;
+        c->dirty = false;
+        std::vector<Rhi::RayGeometry> list;
+        for (uint64_t identity : c->draws)
+        {
+            auto it = m_cached.find(identity);
+            if (it == m_cached.end() || it->second.chunk != i)
+                continue;
+            Rhi::RayGeometry g;
+            g.vertices = c->vertices.get();
+            g.offset = it->second.first_vertex * Rhi::kCapturedVertexBytes;
+            g.vertex_count = it->second.vertex_count;
+            list.push_back(g);
+        }
+        if (list.empty() || !m_device.BuildBottomLevel(*c->blas, list, false))
+            FreeChunk(i);
+        rebuilt++;
+    }
+
+    // In the TLAS where they were kept: vertices relative to the chunk's eye, moved to this
+    // frame's.
+    for (const std::unique_ptr<Chunk>& c : m_chunks)
+    {
+        if (c == nullptr)
+            continue;
+        Rhi::RayInstance instance;
+        instance.blas = c->blas.get();
+        instance.mask = 4;
+        for (int i = 0; i < 3; i++)
+            instance.transform[i * 4 + 3] = float(c->eye[i] - double(scene.camera.eye[i]));
+        instances.push_back(instance);
+    }
+    if ((now % 600) == 1)
+    {
+        size_t chunks = 0;
+        for (const std::unique_ptr<Chunk>& c : m_chunks)
+            chunks += c != nullptr ? 1 : 0;
+        LOG_RT(INFO,
+               "Static cache: %zu draws kept in %zu chunks, %.1f MB; dropped %llu moved, %llu missing in view; not kept: %llu "
+               "draws of shared meshes, %llu near the eye",
+               m_cached.size(), chunks, double(m_cache_bytes) / (1 << 20), static_cast<unsigned long long>(m_cache_moved),
+               static_cast<unsigned long long>(m_cache_missing), static_cast<unsigned long long>(m_cache_shared),
+               static_cast<unsigned long long>(m_cache_near));
+    }
+}
+
+void RtScene::MakeChunk(const CapturedScene& scene, const std::vector<const CapturedDraw*>& draws)
+{
+    auto chunk = std::make_unique<Chunk>();
+    uint32_t vertices = 0;
+    std::vector<const CapturedDraw*> taken;
+    for (const CapturedDraw* d : draws)
+    {
+        if (taken.size() >= kChunkDraws || vertices + d->vertex_count > kChunkVertices)
+            break; // the rest next frame
+        taken.push_back(d);
+        vertices += d->vertex_count;
+    }
+    if (taken.empty())
+        return;
+    chunk->bytes = vertices * Rhi::kCapturedVertexBytes;
+    chunk->vertices = m_device.CreateBuffer(chunk->bytes, "ray tracing static cache vertices");
+    chunk->blas = m_device.CreateAccelerationStructure("ray tracing static cache BLAS");
+    if (chunk->vertices == nullptr || chunk->blas == nullptr)
+        return;
+    for (int i = 0; i < 3; i++)
+        chunk->eye[i] = scene.camera.eye[i];
+    const uint32_t index = uint32_t(m_chunks.size());
+    std::vector<Rhi::RayGeometry> list;
+    uint32_t at = 0;
+    Rhi::ScopedMarker marker(m_device, "Static geometry cache: keep");
+    for (const CapturedDraw* d : taken)
+    {
+        m_device.CopyBuffer(*chunk->vertices, at * Rhi::kCapturedVertexBytes, *scene.positions, d->first_vertex * Rhi::kCapturedVertexBytes,
+                            d->vertex_count * Rhi::kCapturedVertexBytes);
+        Rhi::RayGeometry g;
+        g.vertices = chunk->vertices.get();
+        g.offset = at * Rhi::kCapturedVertexBytes;
+        g.vertex_count = d->vertex_count;
+        list.push_back(g);
+        chunk->draws.push_back(d->identity);
+        at += d->vertex_count;
+    }
+    if (!m_device.BuildBottomLevel(*chunk->blas, list, false))
+        return;
+    at = 0;
+    for (const CapturedDraw* d : taken)
+    {
+        CachedDraw c;
+        c.chunk = index;
+        c.first_vertex = at;
+        c.vertex_count = d->vertex_count;
+        c.last_seen = m_frames + 1;
+        c.bounds = m_tracks[d->identity].bounds;
+        m_cached[d->identity] = c;
+        at += d->vertex_count;
+    }
+    chunk->last_seen = m_frames + 1;
+    m_cache_bytes += chunk->bytes;
+    m_chunks.push_back(std::move(chunk));
+}
+
+void RtScene::FreeChunk(uint32_t index)
+{
+    Chunk* c = m_chunks[index].get();
+    if (c == nullptr)
+        return;
+    for (uint64_t identity : c->draws)
+        if (auto it = m_cached.find(identity); it != m_cached.end() && it->second.chunk == index)
+            m_cached.erase(it);
+    m_cache_bytes -= c->bytes;
+    m_chunks[index].reset(); // the device keeps its resources until the GPU is done with them
+}
+
+// A kept draw moved or went away: out of the cache, and its chunk rebuilt without it.
+void RtScene::DropCached(std::unordered_map<uint64_t, CachedDraw>::iterator it)
+{
+    if (auto t = m_tracks.find(it->first); t != m_tracks.end())
+    {
+        t->second.dropped++;
+        t->second.stable = 0;
+    }
+    if (m_chunks[it->second.chunk] != nullptr)
+        m_chunks[it->second.chunk]->dirty = true;
+    m_cached.erase(it);
+}
+
+void RtScene::ClearStaticCache()
+{
+    for (uint32_t i = 0; i < m_chunks.size(); i++)
+        FreeChunk(i);
+    m_chunks.clear();
+    m_cached.clear();
+    m_tracks.clear();
+    m_cache_bytes = 0;
 }
 
 // The hit table (xenos_shader_common.h, g_RayTable): each geometry's first triangle, then per

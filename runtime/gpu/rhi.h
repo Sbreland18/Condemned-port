@@ -468,6 +468,26 @@ namespace Rhi
             (void)tlas, (void)instances;
             return false;
         }
+        // Copies size bytes from src to dst, recorded into the current frame (the ray tracing
+        // scene keeps captured geometry this way).
+        virtual void CopyBuffer(Buffer& dst, uint32_t dst_offset, Buffer& src, uint32_t src_offset, uint32_t size)
+        {
+            (void)dst, (void)dst_offset, (void)src, (void)src_offset, (void)size; // VERIFIED_NOOP: no ray tracing
+        }
+        // Reads a 2D texture back without waiting: RequestRead records the copy into the current
+        // frame and returns a ticket (0 if it cannot); FetchRead returns false until the GPU has
+        // passed that frame, then fills data (rows of width * the format's texel size, no padding)
+        // once and forgets the ticket.
+        virtual uint64_t RequestRead(Texture& texture)
+        {
+            (void)texture;
+            return 0;
+        }
+        virtual bool FetchRead(uint64_t ticket, std::vector<uint8_t>& data)
+        {
+            (void)ticket, (void)data;
+            return false;
+        }
         virtual std::unique_ptr<ComputePipeline> CreateComputePipeline(const std::string& hlsl, const char* name, std::string& error)
         {
             (void)hlsl, (void)name;

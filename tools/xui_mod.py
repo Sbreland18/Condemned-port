@@ -628,6 +628,7 @@ RT_ROWS = [
     ('RT_Ao', 'check', 'Ambient occlusion'),
     ('RT_Reflections', 'check', 'Reflections'),
     ('RT_Gi', 'check', 'Global illumination'),
+    ('RT_StaticCache', 'check', 'Off-screen geometry'),
 ]
 RT_NOTE = 'Applied at the next start.'
 

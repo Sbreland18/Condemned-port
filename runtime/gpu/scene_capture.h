@@ -27,6 +27,10 @@ struct CapturedDraw
 {
     uint32_t first_vertex = 0, vertex_count = 0; // in CapturedScene::positions (Rhi::kCapturedVertexBytes each)
     uint64_t vs = 0, ps = 0;                     // microcode hashes
+    // Its identity across frames: the vertex shader, vertex and index buffers, first vertex,
+    // count and primitive, not the vertex constants (they hold the camera). Instances of one
+    // mesh share it; one frame can hold several draws with the same identity.
+    uint64_t identity = 0;
     bool alpha_test = false;
     // Its first texture (fetch constant 0) if that is a 2D texture: bindless texture and
     // sampler indices (Rhi::Device::TextureIndex, SamplerIndex). The game's materials take

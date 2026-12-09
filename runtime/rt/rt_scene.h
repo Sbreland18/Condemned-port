@@ -17,22 +17,29 @@
 //            radius, NdotL and a (1 - d / radius)^2 falloff, spot projectors in a round cone
 //            (their textures are not sampled), plus a dot at each light's position; to check
 //            the light list against the frame
+//   cache    the static geometry cache only (instance mask 4), on the depth view's scale in
+//            orange: what is kept
+//   behind   the cache view looking the other way (the view mirrored), to see that what was
+//            kept stays in the structures when it is off screen
 
 #include "rhi.h"
 #include "scene_capture.h"
 
 #include <memory>
+#include <unordered_map>
 
 class RtScene final : public SceneObserver
 {
 public:
-    enum class DebugView : uint8_t { Off, Normals, Depth, Draws, Lights };
+    enum class DebugView : uint8_t { Off, Normals, Depth, Draws, Lights, Cache, Behind };
     static bool ParseDebugView(const char* text, DebugView& out);
 
     // device must outlive this; false (logged) if it has no ray tracing.
     explicit RtScene(Rhi::Device& device) : m_device(device) {}
     bool Available() const { return m_device.RayTracingSupported(); }
     void SetDebugView(DebugView view) { m_view = view; }
+    // The static geometry cache (below; graphics.ini RtStaticCache). On by default.
+    void SetStaticCache(bool on) { m_static_cache = on; }
 
     Rhi::Texture* OnSceneCaptured(const CapturedScene& scene) override;
     // Ray-traced shadows: rays from each pixel of the rectangle to the light, through the last
@@ -89,6 +96,75 @@ private:
         std::unique_ptr<Rhi::Texture> output;
         uint64_t queries = 0;
     } m_shadow_pass, m_ao_pass, m_gi_pass;
+    // Static geometry cache (docs/phase5-rt.md "Static geometry cache"). The frame's BVH holds
+    // only what the camera drew, so geometry off screen casts no shadow. Every frame a compute
+    // pass finds each captured draw's world bounds, read back a few frames later. A draw whose
+    // identity (CapturedDraw::identity) is its own in the frame (not an instance of a shared
+    // mesh) and whose bounds stayed put for kStaticFrames frames is copied out of the capture
+    // buffer into a chunk (the frame's new such draws) with its own BLAS, built once for
+    // tracing, and placed in the TLAS (instance mask 4) every frame after, on screen or not, for
+    // the rays that only ask whether something is there (shadows, AO, GI's shadow rays). It is
+    // dropped when its bounds change (it moved), when its bounds are well inside the view for
+    // kEvictFrames frames in which it is not drawn (it went away), when the cache is over
+    // kCacheBytes (the chunks seen least recently), and on a jump in time or place.
+    static constexpr uint32_t kStaticFrames = 30, kEvictFrames = 3, kChunkDraws = 256, kChunkVertices = 3 * 100000,
+                              kBoundsDraws = 8192, kMaxDrops = 2;
+    static constexpr double kNearUnits = 120.0;
+    static constexpr uint64_t kCacheBytes = 192ull << 20;
+    struct Bounds
+    {
+        double lo[3] = {}, hi[3] = {}; // world
+    };
+    struct Track // a draw's bounds as read back
+    {
+        Bounds bounds;
+        uint32_t stable = 0;     // read-backs in a row with the same bounds
+        uint64_t frame = 0;      // m_frames of the latest
+        uint8_t dropped = 0;     // times kept and then dropped: after kMaxDrops, not kept again
+        bool near = false;       // all within kNearUnits of the eye (the player's hands, weapon)
+    };
+    struct CachedDraw
+    {
+        uint32_t chunk = 0, first_vertex = 0, vertex_count = 0; // in the chunk's vertices
+        uint64_t last_seen = 0;                                // m_frames
+        uint32_t missing = 0;                                  // frames in view but not drawn
+        Bounds bounds;
+    };
+    struct Chunk
+    {
+        std::unique_ptr<Rhi::Buffer> vertices;
+        std::unique_ptr<Rhi::AccelerationStructure> blas;
+        double eye[3] = {};          // its vertices are relative to this
+        std::vector<uint64_t> draws; // identities, in its vertex order
+        uint32_t bytes = 0;
+        uint64_t last_seen = 0;
+        bool dirty = false;
+    };
+    struct BoundsRead
+    {
+        uint64_t ticket = 0;
+        double eye[3] = {};
+        std::vector<uint64_t> draws; // identities, in the read's order
+    };
+    void UpdateStaticCache(const CapturedScene& scene, std::vector<Rhi::RayInstance>& instances);
+    void RequestBounds(const CapturedScene& scene, const std::vector<const CapturedDraw*>& draws);
+    void MakeChunk(const CapturedScene& scene, const std::vector<const CapturedDraw*>& draws);
+    void FreeChunk(uint32_t index);
+    void ClearStaticCache();
+    void DropCached(std::unordered_map<uint64_t, CachedDraw>::iterator it);
+    static bool SameBounds(const Bounds& a, const Bounds& b);
+    std::unordered_map<uint64_t, CachedDraw> m_cached;
+    std::unordered_map<uint64_t, Track> m_tracks;
+    std::vector<std::unique_ptr<Chunk>> m_chunks; // nullptr: freed (indices stay)
+    std::vector<BoundsRead> m_bounds_reads;
+    uint64_t m_cache_bytes = 0, m_cache_moved = 0, m_cache_missing = 0, m_cache_shared = 0, m_cache_near = 0, m_last_scene_frame = 0;
+    double m_last_eye[3] = {};
+    std::unique_ptr<Rhi::ComputePipeline> m_bounds_pipeline;
+    std::unique_ptr<Rhi::Buffer> m_bounds_ranges;
+    std::unique_ptr<Rhi::Texture> m_bounds_output;
+    bool m_bounds_failed = false;
+    bool m_static_cache = true;
+
     // Whether a pass reads the hit table: not at all, if there is one (its shader checks
     // g_TableInfo.x), or only with one (nothing is traced without it).
     enum class HitTable : uint8_t { None, IfAny, Needed };

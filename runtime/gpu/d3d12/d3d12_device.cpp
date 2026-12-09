@@ -345,7 +345,9 @@ float4 main(V i) : SV_Target
     class D3D12Buffer final : public Rhi::Buffer
     {
     public:
+        ~D3D12Buffer() override; // hands the resource to the device (RetireResource)
         uint32_t Size() const override { return size; }
+        std::weak_ptr<D3D12Device*> owner; // expires with the device
 
         ComPtr<ID3D12Resource> resource;
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -366,6 +368,8 @@ float4 main(V i) : SV_Target
     class D3D12AccelerationStructure final : public Rhi::AccelerationStructure
     {
     public:
+        ~D3D12AccelerationStructure() override; // hands the buffers to the device (RetireResource)
+        std::weak_ptr<D3D12Device*> owner;      // expires with the device
         ComPtr<ID3D12Resource> buffer, scratch;
         uint64_t buffer_size = 0, scratch_size = 0;
         std::wstring name;
@@ -1488,6 +1492,7 @@ float4 main(V i) : SV_Target
             if (m_device5 == nullptr)
                 return nullptr;
             auto b = std::make_unique<D3D12Buffer>();
+            b->owner = m_self;
             b->size = (size + 15) & ~15u;
             b->stream_output = true;
             D3D12_HEAP_PROPERTIES heap{};
@@ -1536,6 +1541,7 @@ float4 main(V i) : SV_Target
                 return nullptr;
             auto a = std::make_unique<D3D12AccelerationStructure>();
             a->name = Widen(name);
+            a->owner = m_self;
             return a;
         }
 
@@ -1967,6 +1973,7 @@ float4 main(V i) : SV_Target
         std::unique_ptr<Rhi::Buffer> CreateBuffer(uint32_t size, const char* name) override
         {
             auto b = std::make_unique<D3D12Buffer>();
+            b->owner = m_self;
             b->size = size;
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1977,6 +1984,112 @@ float4 main(V i) : SV_Target
                 return nullptr;
             b->resource->SetName(Widen(name).c_str());
             return b;
+        }
+
+        void CopyBuffer(Rhi::Buffer& dst, uint32_t dst_offset, Rhi::Buffer& src, uint32_t src_offset, uint32_t size) override
+        {
+            auto& d = static_cast<D3D12Buffer&>(dst);
+            auto& s = static_cast<D3D12Buffer&>(src);
+            if (size == 0 || &d == &s || dst_offset + uint64_t(size) > d.size || src_offset + uint64_t(size) > s.size ||
+                !EnsureOpen())
+                return;
+            Use(s, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Use(d, D3D12_RESOURCE_STATE_COPY_DEST);
+            m_list->CopyBufferRegion(d.resource.Get(), dst_offset, s.resource.Get(), src_offset, size);
+        }
+
+        static uint32_t TexelBytes(Rhi::Format format)
+        {
+            switch (format)
+            {
+            case Rhi::Format::R8_UNORM: return 1;
+            case Rhi::Format::R8G8_UNORM: return 2;
+            case Rhi::Format::R8G8B8A8_UNORM:
+            case Rhi::Format::R8G8B8A8_SNORM:
+            case Rhi::Format::R8G8B8A8_UINT:
+            case Rhi::Format::R10G10B10A2_UNORM:
+            case Rhi::Format::R16G16_FLOAT:
+            case Rhi::Format::R32_FLOAT: return 4;
+            case Rhi::Format::R16G16B16A16_FLOAT:
+            case Rhi::Format::R32G32_FLOAT: return 8;
+            case Rhi::Format::R32G32B32_FLOAT: return 12;
+            case Rhi::Format::R32G32B32A32_FLOAT: return 16;
+            default: return 0;
+            }
+        }
+
+        uint64_t RequestRead(Rhi::Texture& texture) override
+        {
+            auto& t = static_cast<D3D12Texture&>(texture);
+            const uint32_t texel = TexelBytes(t.format);
+            if (texel == 0 || t.kind != Rhi::TextureKind::Texture2D || !EnsureOpen())
+                return 0;
+            PendingRead r;
+            UINT64 bytes = 0;
+            const D3D12_RESOURCE_DESC rd = t.resource->GetDesc();
+            m_device->GetCopyableFootprints(&rd, 0, 1, 0, &r.footprint, nullptr, nullptr, &bytes);
+            // A buffer from an earlier read if one is big enough (reads made every frame).
+            for (size_t i = 0; i < m_read_pool.size() && r.buffer == nullptr; i++)
+                if (m_read_pool[i]->GetDesc().Width >= bytes)
+                {
+                    r.buffer = std::move(m_read_pool[i]);
+                    m_read_pool.erase(m_read_pool.begin() + ptrdiff_t(i));
+                }
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_READBACK;
+            const D3D12_RESOURCE_DESC bd = BufferDesc(bytes);
+            if (r.buffer == nullptr &&
+                !Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&r.buffer)),
+                       "CreateCommittedResource (readback)"))
+                return 0;
+            Use(t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION dst{r.buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            dst.PlacedFootprint = r.footprint;
+            D3D12_TEXTURE_COPY_LOCATION src{t.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+            src.SubresourceIndex = 0;
+            m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            r.ticket = m_next_read++;
+            r.fence_value = m_fence_counter + 1; // the frame being recorded
+            r.row_bytes = t.width * texel;
+            r.rows = t.height;
+            // Reads never fetched (their requester went away) go, oldest first; the GPU may still
+            // write their buffers, so those are released through RetireResource.
+            if (m_reads.size() >= 64)
+            {
+                RetireResource(std::move(m_reads.front().buffer));
+                m_reads.erase(m_reads.begin());
+            }
+            m_reads.push_back(std::move(r));
+            return m_reads.back().ticket;
+        }
+
+        bool FetchRead(uint64_t ticket, std::vector<uint8_t>& data) override
+        {
+            for (size_t i = 0; i < m_reads.size(); i++)
+            {
+                PendingRead& r = m_reads[i];
+                if (r.ticket != ticket)
+                    continue;
+                if (m_fence->GetCompletedValue() < r.fence_value)
+                    return false;
+                void* mapped = nullptr;
+                const bool ok = Check(r.buffer->Map(0, nullptr, &mapped), "Map (readback)");
+                if (ok)
+                {
+                    data.resize(size_t(r.row_bytes) * r.rows);
+                    for (uint32_t y = 0; y < r.rows; y++)
+                        memcpy(&data[size_t(y) * r.row_bytes], static_cast<const uint8_t*>(mapped) + r.footprint.Offset + uint64_t(y) * r.footprint.Footprint.RowPitch,
+                               r.row_bytes);
+                    const D3D12_RANGE none{0, 0};
+                    r.buffer->Unmap(0, &none);
+                }
+                if (m_read_pool.size() < 8)
+                    m_read_pool.push_back(std::move(r.buffer)); // the GPU is done with it
+                m_reads.erase(m_reads.begin() + ptrdiff_t(i));
+                return ok;
+            }
+            return false;
         }
 
         void UploadBuffer(Rhi::Buffer& buffer, uint32_t offset, const void* data, uint32_t size) override
@@ -2356,7 +2469,11 @@ float4 main(V i) : SV_Target
             m_retired.push_back(std::move(r));
         }
 
-        // A buffer resource the GPU may still use (a grown acceleration structure's old one).
+        bool IsStreamOutput(const D3D12Buffer& b) const { return m_stream_output == &b; }
+        void SetStreamOutputNone() { m_stream_output = nullptr; }
+
+        // A buffer resource the GPU may still use (a grown acceleration structure's old one, a
+        // destroyed buffer's).
         void RetireResource(ComPtr<ID3D12Resource> resource)
         {
             if (resource == nullptr)
@@ -3059,6 +3176,17 @@ float4 main(V i) : SV_Target
         ComPtr<ID3D12GraphicsCommandList4> m_list4;
         ComPtr<ID3D12RootSignature> m_compute_root;
         D3D12Buffer* m_stream_output = nullptr;
+        // RequestRead / FetchRead: copies on their way back.
+        struct PendingRead
+        {
+            uint64_t ticket = 0, fence_value = 0;
+            ComPtr<ID3D12Resource> buffer;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+            uint32_t row_bytes = 0, rows = 0;
+        };
+        std::vector<PendingRead> m_reads;
+        std::vector<ComPtr<ID3D12Resource>> m_read_pool; // readback buffers of fetched reads
+        uint64_t m_next_read = 1;
         ComPtr<ID3D12PipelineState> m_blit;
         std::unique_ptr<Rhi::Texture> m_black;
         uint32_t m_linear_clamp = 0;
@@ -3124,6 +3252,27 @@ D3D12Texture::~D3D12Texture()
 {
     if (const auto device = owner.lock())
         (*device)->ReleaseTexture(*this);
+}
+
+// Frames recorded or in flight may still use a destroyed buffer or acceleration structure (the
+// ray tracing scene drops structures and grows buffers while frames are in flight).
+D3D12Buffer::~D3D12Buffer()
+{
+    if (const auto device = owner.lock())
+    {
+        if ((*device)->IsStreamOutput(*this))
+            (*device)->SetStreamOutputNone();
+        (*device)->RetireResource(std::move(resource));
+    }
+}
+
+D3D12AccelerationStructure::~D3D12AccelerationStructure()
+{
+    if (const auto device = owner.lock())
+    {
+        (*device)->RetireResource(std::move(buffer));
+        (*device)->RetireResource(std::move(scratch));
+    }
 }
 
 std::unique_ptr<Rhi::Device> Rhi::CreateD3D12Device(const DeviceDesc& desc)

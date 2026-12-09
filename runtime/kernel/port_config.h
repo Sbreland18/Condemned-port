@@ -62,6 +62,10 @@ namespace Port
         // engine's lights, traced from each surface of the base pass and added to it. Needs
         // DirectX Raytracing 1.1; ignored without it.
         bool rt_gi = false;
+        // Static geometry cache for the ray-traced effects (docs/phase5-rt.md "Static geometry
+        // cache"): still geometry the camera saw is kept, so walls and objects off screen still
+        // block light. Used only when one of them is on.
+        bool rt_static_cache = true;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

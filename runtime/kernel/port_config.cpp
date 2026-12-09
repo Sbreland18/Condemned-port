@@ -82,6 +82,9 @@ RtReflections = off
 # Ray-traced global illumination: light from the lamps bounces off walls and floors onto
 # the surfaces around them.
 RtGi = off
+# For the ray-traced effects above: keep still geometry the camera has seen, so walls and
+# objects off screen still cast shadows.
+RtStaticCache = on
 
 # Temporal upscaler: off, fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12 GPU, or dlss
 # (NVIDIA DLSS, GeForce RTX only). It replaces the jagged edges of the original picture.
@@ -248,6 +251,8 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.rt_reflections);
                 else if (Is(name, "RtGi"))
                     ok = ParseBool(value, c.rt_gi);
+                else if (Is(name, "RtStaticCache"))
+                    ok = ParseBool(value, c.rt_static_cache);
                 else if (Is(name, "Upscaler"))
                 {
                     ok = true;

@@ -299,7 +299,8 @@ Level 1 alley (the lamp over the door and the flashing police light), scripted r
   objects trail by one frame.
 - **Only on-screen occluders.** The BVH only holds geometry the camera drew. An occluder
   outside the view casts no traced shadow, while its game volume would. In the alley this did
-  not show.
+  not show. The static geometry cache (below) keeps still geometry once seen; moving geometry
+  and instances of shared meshes are still on-screen only.
 - **Hard shadows.** Shadows are hard-edged, like the volumes. Soft shadows (several rays, light
   size) and denoising come with the denoiser milestone.
 - **Object volumes.** (Fixed: see "Object volumes and alpha-tested occluders" below.) Groups
@@ -486,7 +487,8 @@ Level 1 alley, the same build with reflections off and on:
   diffuse texture for the alley's materials, but other materials may use another slot.
 - **Alpha-tested geometry.** It is not reflected (opaque instances only): fences and litter.
 - **Shared limits.** As with shadows and AO, the BVH is one frame old, and geometry off screen
-  is missing. Reflections of things behind the camera fall back to the cube map.
+  is missing. Reflections of things behind the camera fall back to the cube map: the static
+  geometry cache (below) has no textures, so reflection rays do not see it.
 
 ## Milestone 3: ray-traced global illumination (`RtGi`)
 
@@ -557,8 +559,9 @@ The code is in `runtime/rt/rt_scene.cpp` (`TraceIndirect`, `kGiShader`) and
 - **Fixed pattern.** 12 rays, one picked light per ray, and a 5x5 average leave a faint still
   pattern on surfaces lit only by bounce. Temporal accumulation and ReSTIR come with the next
   milestones.
-- **Shared limits.** The light list and the BVH are one frame old, and geometry off screen is
-  missing.
+- **Shared limits.** The light list and the BVH are one frame old. Off-screen geometry from the
+  static geometry cache (below) blocks GI's shadow rays, but the gather rays do not see it,
+  because they need a texture.
 
 ## Shadows follow-up: object volumes and alpha-tested occluders
 
@@ -605,3 +608,79 @@ are shared with the GI shader. The trace log names the table, for example
   apart from ID 820. ctest 8/8.
 - **Cost.** The scripted run wandered to another view, so there is no same-spot figure. The
   whole-run 1% low is 69 fps with RT shadows against 67 without.
+
+## Static geometry cache (`RtStaticCache`)
+
+The engine culls what the camera does not see, so each frame's BVH only holds what was drawn: a
+wall behind the player cast no traced shadow. The cache keeps still geometry once the camera has
+seen it, so it goes on blocking light when off screen. It is on by default
+(`RtStaticCache = on`, PC Settings > Ray tracing > Off-screen geometry) and only works when a
+ray-traced effect is on.
+
+### Which draws are kept
+
+- **Identity.** A draw's identity across frames is its vertex shader, vertex and index buffers,
+  first vertex, count and primitive (`CapturedDraw::identity`). The vertex constants are left out
+  because they hold the camera matrices; the first version keyed on them, so every draw looked
+  new whenever the view moved. An identity drawn more than once in a frame is an instance of a
+  shared mesh and is not kept, because the cache cannot tell the instances apart.
+- **Bounds.** Every frame, a compute pass ("Static geometry cache: bounds") finds each captured
+  draw's bounding box. It is read back a few frames later without stalling: the new RHI calls
+  `RequestRead` / `FetchRead` copy into a pooled readback buffer and wait for the frame's fence.
+- **Still.** A draw is kept once its box has stayed within 0.5 units for 30 frames in a row.
+  Draws whose whole box lies within 120 units of the eye (the player's hands and weapon) follow
+  the camera and are never kept.
+- **Kept.** The frame's newly kept draws are copied out of the capture buffer (new RHI
+  `CopyBuffer`) into a chunk, which gets its own BLAS, built once for tracing ("Static geometry
+  cache: keep"). Its vertices stay relative to the eye of that frame, and the chunk's TLAS
+  instance moves them to each later frame's eye.
+
+### What sees it
+
+Kept geometry is in the TLAS every frame with instance mask 4. Rays that only ask whether
+something is in the way trace masks 1 and 4: shadows, AO, and GI's shadow rays. Rays that need
+the hit's texture trace the frame's own geometry (masks 1 and 2), because the hit table only
+covers this frame's draws: GI's gather, the eye-ray texture lookup and reflections. A kept draw
+drawn this frame is in both, which changes no visibility answer.
+
+### Dropping
+
+- **Moved.** A kept draw whose read-back box changes is dropped.
+- **Went away.** A kept draw whose box is well inside the view for 3 frames in which it is not
+  drawn is dropped (opened, broken or picked up).
+- **Limits.** A draw dropped twice is not kept again (flickering draws would otherwise rebuild a
+  BLAS every few frames). The chunks seen least recently go when the cache is over 192 MB.
+- **Reset.** Everything goes on a gap of more than 30 frames or a jump of the eye of more than
+  1500 units (a level load).
+
+A chunk that loses draws has its BLAS rebuilt without them (at most four a frame). Destroyed
+buffers and acceleration structures now go through the device's retire list, which frees them
+once the GPU has passed the frame being recorded, as textures already did.
+
+### Verification
+
+- **Debug views.** `--rt-view cache` traces only the cache, on the depth view's scale in orange.
+  In the level 1 alley it matches `--rt-view depth` surface for surface, without the player's
+  hand. `--rt-view behind` is the cache view mirrored: it shows the alley behind the player
+  (walls, railing, posts), none of it on screen, so it is in the BVH.
+- **Counts.** After four minutes: 229 draws kept in 72 chunks, 4.6 MB of vertices. Dropped: 59
+  moved, 99 missing in view. Not kept: about 4 shared-mesh draws and 5 near-eye draws a frame.
+- **Images.** All four RT effects with the cache on against off, at 150 and 176 s: the same
+  lighting with no stray shadows. The far walls differ in the police light's flash phase.
+- **Debug layer and tests.** GPU-based validation with all four RT effects shows no messages
+  apart from ID 820. ctest 8/8.
+- **Cost.** Reflex GPU frame time at frames 9000 / 12000 / 15000 / 18000: 13.6 / 14.5 / 13.9 /
+  14.2 ms with the cache, against 13.9 / 14.8 / 13.9 / 14.5 ms without. That is within noise:
+  the chunk instances are cheap to trace, and the bounds pass is one small dispatch.
+
+### Limits
+
+- **Shared meshes.** Instances of one mesh (repeated props) are only in the BVH when drawn. They
+  need a per-instance identity, such as the world matrix among the vertex constants, which
+  differs per shader.
+- **Seen once.** Geometry the camera never saw is not there: the engine's culling is not
+  widened.
+- **No textures.** Kept geometry is untextured, so alpha-tested draws are not kept and
+  reflections and GI's gather do not see it.
+- **Late drops.** A kept object that moves while off screen keeps its old shadow until it is
+  drawn (moved) or its old place is in view (missing).
