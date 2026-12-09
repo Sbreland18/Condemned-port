@@ -856,3 +856,95 @@ Level 1 alley, the lamp at the taped doorway (RTX 3080 Ti, driver's DLSS 310.9.1
   picture is a little softer than with Super Resolution. Turn it off to compare.
 - **FSR Ray Regeneration** needs an AMD SDK not yet fetched. On AMD and Intel GPUs, NRD is the
   denoiser.
+
+## Photo Mode (`PhotoMode`)
+
+F9 freezes the game world and gives the player a free camera, to take pictures of the ray-traced
+lighting. A gamepad's Back + right stick click does the same. It is on by default
+(`PhotoMode = on`, PC Settings > Graphics > Photo Mode (F9)); with it off, the keys do nothing.
+It cannot be entered from a menu.
+
+| Keyboard and mouse | Gamepad | |
+|---|---|---|
+| F9, Escape | B (Back + right stick click) | leave |
+| mouse | right stick | look |
+| W A S D | left stick | move |
+| E / Q | right / left trigger | up / down |
+| Shift / Ctrl | A held | faster / slower |
+| Z / C | — | roll |
+| mouse wheel, - / = | bumpers | zoom (field of view x0.1 to x2) |
+| H | Y | HUD on / off (hidden at first) |
+| B | X | depth of field on / off |
+| [ / ] | d-pad down / up | depth of field strength |
+| R | left stick click | back to the player's view |
+
+### How it works
+
+- **Freezing the world** (`runtime/kernel/game_pause.h`, `SetClocksStopped`). The title's
+  clocks are stopped as for a focus pause: QueryPerformanceCounter and the millisecond tick.
+  Unlike a focus pause, the main loop keeps running, so every frame takes no time. The physics
+  step skips frames shorter than 1e-5 s, and animation, AI and timers all follow the frame
+  time, so the world stands still while the renderer keeps drawing it. The title's frame
+  limiter waits on the same clocks; while they are stopped, the limiter hook waits on the
+  host clock instead, at the title's 45 fps (`patches/frame_rate.cpp`). Sound keeps playing.
+- **Input** (`runtime/input/host_input.cpp`). While Photo Mode is on, the title sees idle pads
+  and no mouse look. The keys and sticks drive the free camera. After leaving, the pads stay
+  idle until every key and button is up, so the key that left does not reach the game.
+- **The free camera** (`patches/photo_mode.cpp`, `runtime/kernel/photo_mode.cpp`). The title
+  builds each view's matrices in `sub_8229E9A8` from a camera record and a projection record:
+  - the eye at camera+76;
+  - the camera-to-world rotation as a quaternion at +88 (standard, from its matrix code
+    `sub_8219EE50`);
+  - tan(half field of view) at projection+8 (x) and +12 (y).
+
+  A probe run found the calls a frame makes:
+  - the main view, 1728 x 720 (return address 0x8229EDE0);
+  - a 320 x 240 pass from the same eye;
+  - a light's 128 x 128 view;
+  - the first-person arms' own camera.
+
+  The first main view after F9 is the starting pose. Every view from the frozen player's eye
+  is then built from the free camera's eye and rotation, with the field of view scaled; the
+  records are put back after the call. World +Y is up, and the camera looks along its +Z.
+  The free camera stays within 3000 units of the player, because the world is only streamed
+  around them.
+- **HUD.** The HUD is the XUI scene HUDScene.xur. Its element's Opacity (element+0x14, from
+  the XUI property table) is set to 0 while hidden, between frames on the main thread, and put
+  back after. The engine's `DrawInterface` and `DrawWeapon` console variables also read 0
+  (`patches/post_fx.cpp`), for its own 2D interface and the first-person arms.
+- **Depth of field** (`CommandProcessor::PhotoDepthOfField`; marker "Photo Mode: depth of
+  field"). It runs right after the scene colour is resolved (and upscaled), so it comes before
+  post-processing and the HUD. It is a 48-tap disc gather over the frame's linear depth:
+  - the focus is the nearest depth around the screen centre;
+  - the blur radius is strength x |1 - focus / depth|, at most twice the strength;
+  - a tap counts only where its own blur reaches the pixel, so a sharp subject does not
+    smear onto the background.
+
+### Verification
+
+Level 1 alley, by script (`F9`, `W`, mouse, `=`, `B`, `H`, `F9`), with screenshots:
+
+- **Starting pose.** The log shows "rebuilt rotation matches to 1.000000". The first free
+  view is the player's view: the picture does not move on F9.
+- **Axes.** The title's own world-to-clip matrix (its view-depth row) agrees with the free
+  camera's forward axis to 1.00000. This holds for the first view and again after a 20-degree
+  turn (forward (0.344, 0, 0.939)), which confirms the quaternion convention.
+- **Behaviour.**
+  - Moving forward goes down the alley; turning right and zooming in work as expected.
+  - The police light's colour stays fixed for the 18 s in Photo Mode: the world is frozen.
+  - The HUD is hidden on entry, H shows it again and hides it again.
+  - Depth of field keeps the centre sharp and blurs the near and far planes, with RT on
+    and with RT off.
+- **Leaving.** The view returns to the player's view, the clocks restart ("after 18.0 s
+  stopped"), the HUD returns, and W walks the player again.
+- **Debug layer.** GPU-based validation with RT off and depth of field on shows no messages.
+- **Tests.** ctest 8/8, including a new game_pause test case: clocks stopped without the
+  paused flag, still across a focus pause, and no jump after.
+
+### Limits
+
+- Sound is not paused.
+- The first-person arms are hidden through `DrawWeapon`. No arms were drawn in the tested
+  scene, so this is not seen yet.
+- In scripted scenes with a camera of their own, the free camera takes over only the views
+  drawn from the frozen camera's eye.

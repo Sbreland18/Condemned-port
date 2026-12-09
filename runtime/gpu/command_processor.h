@@ -314,6 +314,13 @@ private:
     // input: the scene colour at the render resolution (scene itself at native resolution).
     // True if scene now holds the upscaled picture.
     bool UpscaleScene(Rhi::Texture& scene, Rhi::Texture& input);
+    // Photo Mode's depth of field (runtime/kernel/photo_mode.h), right after the scene colour is
+    // resolved (and upscaled), before post-processing and the HUD: a gather blur of the scene
+    // texture by each pixel's distance from the focus (the depth at the screen centre).
+    void PhotoDepthOfField(Rhi::Texture& scene);
+    std::unique_ptr<Rhi::ComputePipeline> m_dof_pipeline;
+    bool m_dof_failed = false;
+    std::unique_ptr<Rhi::Texture> m_dof_source, m_dof_output;
     // Upscaler modes below Native (graphics.ini UpscalerMode): the 3D scene is drawn at
     // m_render_size, the top-left of the logical targets, and its resolves are upscaled to the
     // logical size; post-processing and the HUD that follow are drawn at the logical size as

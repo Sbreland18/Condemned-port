@@ -47,6 +47,7 @@
 
 #include "game_pause.h"
 #include "log.h"
+#include "photo_mode_hud.h"
 #include "port_config.h"
 
 #include <ppc_recomp_shared.h>
@@ -129,7 +130,12 @@ PPC_FUNC(sub_8217B530)
         background_frames = 0;
     }
 
-    if (!config.unlock_fps)
+    PhotoModeFrame(ctx, base);
+    // Photo Mode stops the clocks the title's limiter waits on: wait on the host's instead, at
+    // its 45 fps.
+    if (!config.unlock_fps && Kernel::ClocksStopped())
+        WaitUntil(after(1.0 / 45.0));
+    else if (!config.unlock_fps)
         __imp__sub_8217B530(ctx, base);
     else if (config.fps_limit > 0)
         WaitUntil(after(1.0 / config.fps_limit - spent));

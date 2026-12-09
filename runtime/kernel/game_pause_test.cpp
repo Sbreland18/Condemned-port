@@ -64,6 +64,21 @@ int main()
     resume.join();
     Expect(waited >= 80 && waited < 1000, "WaitWhileGamePaused blocks until resumed");
 
+    // Photo Mode's stopped clocks: they stand still without the paused flag, and a focus pause
+    // that starts and ends inside them restarts nothing.
+    Kernel::SetClocksStopped(true);
+    Expect(Kernel::ClocksStopped() && !Kernel::GamePaused(), "clocks stopped without the paused flag");
+    const uint64_t ms6 = Kernel::GuestMilliseconds(), tb6 = Kernel::GuestTimebase();
+    Kernel::SetGamePaused(true);
+    std::this_thread::sleep_for(milliseconds(100));
+    Kernel::SetGamePaused(false);
+    std::this_thread::sleep_for(milliseconds(100));
+    Expect(Kernel::GuestMilliseconds() == ms6 && Kernel::GuestTimebase() == tb6, "clocks still while stopped, across a pause");
+    Kernel::SetClocksStopped(false);
+    Expect(!Kernel::ClocksStopped(), "stopped flag cleared");
+    const uint64_t ms7 = Kernel::GuestMilliseconds();
+    Expect(ms7 >= ms6 && ms7 - ms6 < 50, "clocks continue without a jump after being stopped");
+
     std::printf("%s\n", g_failures == 0 ? "all passed" : "FAILED");
     return g_failures == 0 ? 0 : 1;
 }

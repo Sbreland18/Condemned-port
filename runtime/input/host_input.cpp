@@ -222,7 +222,13 @@ void HostInput::HandleEvent(const SDL_Event& e)
                     OnGyro(user, e.gsensor.data, e.gsensor.sensor_timestamp);
         return;
     case SDL_EVENT_MOUSE_MOTION:
-        if (m_captured && m_bindings.mouse_aim_direct)
+        if (m_captured && Port::Photo::Active())
+        {
+            const float scale = kMouseDegreesPerCount * m_bindings.mouse_sensitivity;
+            m_photo_pending.turn[0] += e.motion.xrel * scale;
+            m_photo_pending.turn[1] += (m_bindings.invert_y ? e.motion.yrel : -e.motion.yrel) * scale;
+        }
+        else if (m_captured && m_bindings.mouse_aim_direct)
         {
             std::lock_guard lock(m_mutex);
             m_look_dx += e.motion.xrel, m_look_dy += e.motion.yrel;
@@ -234,9 +240,49 @@ void HostInput::HandleEvent(const SDL_Event& e)
         if (!m_captured && e.button.button == SDL_BUTTON_LEFT)
             SetMouseCaptured(true); // the capturing click is not passed on
         return;
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (Port::Photo::Active())
+            m_photo_pending.zoom += e.wheel.y;
+        return;
     case SDL_EVENT_KEY_DOWN:
         if (e.key.scancode == SDL_SCANCODE_F10)
             SetMouseCaptured(false);
+        if (e.key.repeat)
+            return;
+        if (e.key.scancode == SDL_SCANCODE_F9 || (e.key.scancode == SDL_SCANCODE_ESCAPE && Port::Photo::Active()))
+        {
+            if (e.key.scancode == SDL_SCANCODE_F9 || Port::Photo::Active())
+                Port::Photo::RequestToggle();
+            m_photo_pending = {};
+            return;
+        }
+        if (Port::Photo::Active())
+            switch (e.key.scancode)
+            {
+            case SDL_SCANCODE_H:
+                m_photo_pending.toggle_hud = true;
+                break;
+            case SDL_SCANCODE_B:
+                m_photo_pending.toggle_dof = true;
+                break;
+            case SDL_SCANCODE_R:
+                m_photo_pending.reset = true;
+                break;
+            case SDL_SCANCODE_LEFTBRACKET:
+                m_photo_pending.dof_strength -= 1;
+                break;
+            case SDL_SCANCODE_RIGHTBRACKET:
+                m_photo_pending.dof_strength += 1;
+                break;
+            case SDL_SCANCODE_MINUS:
+                m_photo_pending.zoom -= 1;
+                break;
+            case SDL_SCANCODE_EQUALS:
+                m_photo_pending.zoom += 1;
+                break;
+            default:
+                break;
+            }
         return;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
     {
@@ -259,6 +305,13 @@ bool HostInput::TakeLookDelta(float& yaw_degrees, float& pitch_degrees)
     std::lock_guard lock(m_mutex); // m_bindings changes under it (ApplyBindings)
     if (!m_bindings.mouse_aim_direct && !m_bindings.gyro_aim)
         return false;
+    if (Port::Photo::Active()) // the free camera has the mouse; the player's view stays still
+    {
+        yaw_degrees = pitch_degrees = 0;
+        m_look_dx = m_look_dy = 0;
+        m_gyro_yaw = m_gyro_pitch = 0;
+        return true;
+    }
     const float scale = kMouseDegreesPerCount * m_bindings.mouse_sensitivity;
     yaw_degrees = m_look_dx * scale + m_gyro_yaw;
     pitch_degrees = (m_bindings.invert_y ? m_look_dy : -m_look_dy) * scale + m_gyro_pitch; // mouse up (dy < 0) looks up
@@ -392,15 +445,34 @@ void HostInput::Update()
     if (changed)
         ApplyBindings(std::move(*changed));
     const uint64_t now_ns = SDL_GetTicksNS();
+    const float seconds = m_last_update_ns == 0 ? 0.0f : std::min(0.1f, float(now_ns - m_last_update_ns) * 1e-9f);
     const Kernel::PadState keyboard_mouse = ReadKeyboardMouse(now_ns);
     m_last_update_ns = now_ns;
+    std::array<Kernel::PadState, kUsers> gamepads{};
+    for (uint32_t user = 0; user < kUsers; user++)
+        if (m_pads[user] != nullptr)
+            gamepads[user] = ReadGamepad(m_pads[user]);
+    UpdatePhotoMode(gamepads, seconds);
+    // In Photo Mode the title sees idle pads (held buttons are released as keystrokes).
+    const bool active = Port::Photo::Active();
+    if (m_photo_was_active && !active)
+        m_photo_release = true;
+    m_photo_was_active = active;
+    if (m_photo_release)
+    {
+        bool any = keyboard_mouse.buttons != 0 || keyboard_mouse.left_trigger != 0 || keyboard_mouse.right_trigger != 0;
+        for (const Kernel::PadState& p : gamepads)
+            any |= p.buttons != 0;
+        m_photo_release = any;
+    }
+    const bool photo = active || m_photo_release;
     std::lock_guard lock(m_mutex);
     for (uint32_t user = 0; user < kUsers; user++)
     {
         Kernel::PadState s;
-        if (m_pads[user] != nullptr)
-            s = ReadGamepad(m_pads[user]);
-        if (user == 0)
+        if (m_pads[user] != nullptr && !photo)
+            s = gamepads[user];
+        if (user == 0 && !photo)
         {
             s.buttons |= keyboard_mouse.buttons;
             s.left_trigger = std::max(s.left_trigger, keyboard_mouse.left_trigger);
@@ -427,6 +499,73 @@ void HostInput::Update()
         if (m_pads[user] != nullptr && m_bindings.adaptive_triggers)
             SetTriggerEffect(user, !m_focused ? kTriggerOff : m_vibration[user] != 0 ? kTriggerVibrate : kTriggerResist);
     }
+}
+
+void HostInput::UpdatePhotoMode(const std::array<Kernel::PadState, kUsers>& pads, float seconds)
+{
+    using Port::Photo::Controls;
+    // Gamepad presses (rising edges), and the toggle: Back + right stick click.
+    uint16_t pressed = 0, held = 0;
+    for (uint32_t user = 0; user < kUsers; user++)
+    {
+        const uint16_t now = pads[user].buttons;
+        pressed |= now & ~m_photo_buttons[user];
+        held |= now;
+        const uint16_t combo = kBack | kRightThumb;
+        if ((now & combo) == combo && (m_photo_buttons[user] & combo) != combo)
+            Port::Photo::RequestToggle();
+        m_photo_buttons[user] = now;
+    }
+    if (!Port::Photo::Active())
+    {
+        m_photo_pending = {};
+        return;
+    }
+    if (pressed & kB)
+    {
+        Port::Photo::RequestToggle();
+        m_photo_pending = {};
+        return;
+    }
+    Controls c = m_photo_pending;
+    m_photo_pending = {};
+    if (m_focused)
+    {
+        const bool* keys = SDL_GetKeyboardState(nullptr);
+        auto key_axis = [&](SDL_Scancode minus, SDL_Scancode plus) { return float(keys[plus]) - float(keys[minus]); };
+        c.move[0] += key_axis(SDL_SCANCODE_A, SDL_SCANCODE_D);
+        c.move[1] += key_axis(SDL_SCANCODE_Q, SDL_SCANCODE_E);
+        c.move[2] += key_axis(SDL_SCANCODE_S, SDL_SCANCODE_W);
+        c.roll += key_axis(SDL_SCANCODE_Z, SDL_SCANCODE_C);
+        if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT])
+            c.speed = 4.0f;
+        else if (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL])
+            c.speed = 0.25f;
+    }
+    // Gamepads: left stick moves, right stick turns (120 degrees a second at full tilt),
+    // triggers move down / up, bumpers zoom (8 steps a second), A held is faster.
+    auto stick = [](int16_t v) {
+        const float f = float(v) / 32767.0f;
+        return std::fabs(f) < 0.2f ? 0.0f : std::clamp((f - std::copysign(0.2f, f)) / 0.8f, -1.0f, 1.0f);
+    };
+    for (const Kernel::PadState& p : pads)
+    {
+        c.move[0] += stick(p.thumb_lx);
+        c.move[2] += stick(p.thumb_ly);
+        c.move[1] += float(p.right_trigger) / 255.0f - float(p.left_trigger) / 255.0f;
+        c.turn[0] += stick(p.thumb_rx) * 120.0f * seconds;
+        c.turn[1] += stick(p.thumb_ry) * (m_bindings.invert_y ? -120.0f : 120.0f) * seconds;
+        c.zoom += (float((p.buttons & kRightShoulder) != 0) - float((p.buttons & kLeftShoulder) != 0)) * 8.0f * seconds;
+    }
+    for (float& m : c.move)
+        m = std::clamp(m, -1.0f, 1.0f);
+    if (held & kA)
+        c.speed = 4.0f;
+    c.toggle_hud |= (pressed & kY) != 0;
+    c.toggle_dof |= (pressed & kX) != 0;
+    c.reset |= (pressed & kLeftThumb) != 0;
+    c.dof_strength += float((pressed & kUp) != 0) - float((pressed & kDown) != 0);
+    Port::Photo::Steer(c, seconds);
 }
 
 void HostInput::ApplyBindings(Bindings bindings)

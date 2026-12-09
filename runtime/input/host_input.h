@@ -17,6 +17,7 @@
 
 #include "bindings.h"
 #include "input_provider.h"
+#include "photo_mode.h"
 #include "port_config.h"
 
 #include <array>
@@ -66,6 +67,10 @@ private:
     void SetTriggerEffect(uint32_t user, uint8_t effect);
     // Main thread: options changed from the PC Settings pages take effect.
     void ApplyBindings(Bindings bindings);
+    // Main thread, in Update: Photo Mode's gamepad toggle (Back + right stick click), and while
+    // it is on the free camera's controls from the keyboard, mouse and gamepads. pads: the
+    // users' gamepad states this update.
+    void UpdatePhotoMode(const std::array<Kernel::PadState, kUsers>& pads, float seconds);
 
     SDL_Window* m_window = nullptr;
     std::string m_bindings_path;
@@ -79,6 +84,14 @@ private:
     std::array<std::array<Held, 24>, kUsers> m_held{}; // keystroke state per user and key slot
     std::array<uint64_t, kUsers> m_gyro_ns{};          // sensor time of the last gyro sample (0: none)
     std::array<uint8_t, kUsers> m_trigger_effect{};    // DualSense trigger effect last sent (0: none yet)
+    // Photo Mode (main thread): the gamepad buttons of the last update, and the key presses,
+    // mouse motion and wheel steps since the last update.
+    std::array<uint16_t, kUsers> m_photo_buttons{};
+    Port::Photo::Controls m_photo_pending;
+    // Left Photo Mode: the title keeps seeing idle pads until every button and key is up, so
+    // the key that left (Escape, B) does not reach the game as a press.
+    bool m_photo_release = false;
+    bool m_photo_was_active = false;
 
     std::mutex m_mutex; // guards everything below
     float m_look_dx = 0, m_look_dy = 0; // direct mouse aim: counts not yet taken by the title

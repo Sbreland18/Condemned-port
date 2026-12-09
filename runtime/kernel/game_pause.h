@@ -15,6 +15,11 @@ namespace Kernel
 {
     // Enter or leave the paused state (logged with the paused duration).
     void SetGamePaused(bool paused);
+    // Photo Mode (photo_mode.h): stop or restart the title's clocks without holding any thread,
+    // so the main loop keeps drawing a frozen world (its frames last no time: the physics step
+    // skips frames under 1e-5 s, patches/frame_rate.cpp). Paused time as above.
+    void SetClocksStopped(bool stopped);
+    bool ClocksStopped();
     bool GamePaused();
     // Block the calling host thread while the game is paused.
     void WaitWhileGamePaused();

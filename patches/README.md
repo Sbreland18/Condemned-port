@@ -16,6 +16,9 @@ overrides a recompiled function with a strong `PPC_FUNC(sub_X)` that calls `__im
 - `post_fx.cpp`: effect toggles (head bob, camera kick, blur when hit, bloom, letterbox) through
   the engine's console-variable lookup and reads (sub_821ADFE8, sub_821870B0, sub_821ED658,
   sub_82186D48), behind `graphics.ini` and PC Settings > Effects, see `docs/phase4-modern.md`.
+- `photo_mode.cpp`: Photo Mode's free camera through the title's view setup (sub_8229E9A8),
+  and its HUD hide (the HUD scene's XUI opacity), behind `PhotoMode` in `graphics.ini`, see
+  `docs/phase5-rt.md`, Photo Mode.
 - `scene_camera.cpp`: the main scene camera of each frame (world-to-clip matrix, projection, eye)
   from the engine's per-object shader parameter setup (sub_822AB060), handed to the renderer
   for the depth / normals / motion vectors export, see `docs/phase4-modern.md`, scene buffers.

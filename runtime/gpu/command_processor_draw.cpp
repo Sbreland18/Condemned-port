@@ -13,6 +13,7 @@
 #include "guest_memory.h"
 #include "object_motion_shader.h"
 #include "log.h"
+#include "photo_mode.h"
 #include "port_config.h"
 
 #include <chrono>
@@ -1540,6 +1541,8 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
             else if (!was_resolved && m_scene_resolved && !UpscaleScene(*rt.texture, *rt.low))
                 Stretch(*rt.texture, Rhi::Rect{0, 0, int32_t(RenderWidth()), int32_t(RenderHeight())}, *rt.low,
                         Rhi::Rect{0, 0, int32_t(m_render_size[0]), int32_t(m_render_size[1])});
+            if (base == m_scene_colour_base && !was_resolved && m_scene_resolved)
+                PhotoDepthOfField(*rt.texture);
         }
         else
             LogOnce("Render-size resolve texture could not be created");
@@ -1554,6 +1557,8 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
             NoteSceneColourResolve(base, lx0, lx1);
             if (!was_resolved && m_scene_resolved && m_upscaler != nullptr && base == m_scene_colour_base)
                 UpscaleScene(*rt.texture, *rt.texture);
+            if (!was_resolved && m_scene_resolved && base == m_scene_colour_base)
+                PhotoDepthOfField(*rt.texture);
         }
     }
     if (m_show_draw == 0 && (m_show_resolve == 0 || base == m_show_resolve))
@@ -2014,6 +2019,129 @@ void CommandProcessor::UpdateDynamicResolution()
 
 // The scene texture is complete (its last tile resolved): export the scene buffers for this
 // frame and upscale into the scene texture. Frames without a camera (menus) are left alone.
+namespace
+{
+    // Depth of field: a 48-tap disc gather. Each pixel's blur radius is the strength (pixels
+    // at 1080 lines, the blur at infinity) times |1 - focus / depth|, capped at twice that; a
+    // tap counts where its own blur reaches this pixel, so a sharp subject does not smear onto
+    // the background behind it.
+    constexpr char kDepthOfFieldShader[] = R"HLSL(
+cbuffer Constants : register(b0)
+{
+    uint4 g_Info;   // x: scene texture index, y: linear depth texture index, zw: scene size
+    uint4 g_Depth;  // xy: linear depth size
+    float4 g_Blur;  // x: strength in pixels, y: largest radius in pixels
+};
+Texture2D<float4> g_Textures[] : register(t0, space10);
+RWTexture2D<float4> g_Output : register(u0);
+
+float Depth(float2 p) // scene pixel to linear depth (world units)
+{
+    const int2 q = clamp(int2(p * float2(g_Depth.xy) / float2(g_Info.zw)), int2(0, 0), int2(g_Depth.xy) - 1);
+    const float d = g_Textures[g_Info.y].Load(int3(q, 0)).r;
+    return d > 0.0 ? min(d, 1e6) : 1e6;
+}
+float Radius(float depth, float focus)
+{
+    return min(g_Blur.x * abs(1.0 - focus / depth), g_Blur.y);
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= g_Info.zw))
+        return;
+    const float2 centre = float2(g_Info.zw) * 0.5;
+    float focus = 1e6;
+    for (int y = -2; y <= 2; y++) // the nearest depth around the screen centre
+        for (int x = -2; x <= 2; x++)
+            focus = min(focus, Depth(centre + float2(x, y) * 4.0));
+    const float2 p = float2(id.xy) + 0.5;
+    const float r = Radius(Depth(p), focus);
+    float4 sum = float4(g_Textures[g_Info.x].Load(int3(id.xy, 0)).rgb, 1.0);
+    if (r >= 0.5)
+    {
+        const float golden = 2.39996323;
+        for (int i = 1; i < 48; i++)
+        {
+            const float d = r * sqrt(float(i) / 47.0);
+            const float a = float(i) * golden;
+            const float2 s = p + d * float2(cos(a), sin(a));
+            const int2 q = clamp(int2(s), int2(0, 0), int2(g_Info.zw) - 1);
+            const float w = saturate(Radius(Depth(s), focus) - d + 1.0);
+            sum += float4(g_Textures[g_Info.x].Load(int3(q, 0)).rgb * w, w);
+        }
+    }
+    g_Output[id.xy] = float4(sum.rgb / sum.w, 1.0);
+}
+)HLSL";
+}
+
+void CommandProcessor::PhotoDepthOfField(Rhi::Texture& scene)
+{
+    float strength = 0;
+    if (!Port::Photo::DepthOfField(strength) || m_dof_failed)
+        return;
+    // This frame's linear depth (exported once a frame; the upscaler may have done it already).
+    m_scene.Export(m_last_swap + 1, m_jittered ? m_jitter : nullptr);
+    Rhi::Texture* depth = m_scene.LinearDepth();
+    if (m_scene.Exported() != m_last_swap + 1 || depth == nullptr)
+    {
+        LogOnce("Photo Mode: no depth for this frame; depth of field skipped");
+        return;
+    }
+    const uint32_t w = scene.Width(), h = scene.Height();
+    if (m_dof_pipeline == nullptr)
+    {
+        std::string error;
+        m_dof_pipeline = m_device->CreateComputePipeline(kDepthOfFieldShader, "Photo Mode: depth of field", error);
+        if (m_dof_pipeline == nullptr)
+        {
+            LOG_GPU(ERROR, "Photo Mode: the depth of field shader did not build:\n%s", error.c_str());
+            m_dof_failed = true;
+            return;
+        }
+    }
+    if (m_dof_source == nullptr || m_dof_source->Width() != w || m_dof_source->Height() != h || m_dof_source->GetFormat() != scene.GetFormat())
+    {
+        Rhi::TextureDesc td;
+        td.width = w;
+        td.height = h;
+        td.format = scene.GetFormat();
+        td.name = "Photo Mode depth of field source";
+        m_dof_source = m_device->CreateTexture(td);
+        td.unordered_access = true;
+        td.name = "Photo Mode depth of field output";
+        m_dof_output = m_device->CreateTexture(td);
+        if (m_dof_source == nullptr || m_dof_output == nullptr)
+        {
+            LOG_GPU(ERROR, "Photo Mode: depth of field textures could not be created");
+            m_dof_source.reset(), m_dof_output.reset();
+            m_dof_failed = true;
+            return;
+        }
+    }
+    Rhi::ScopedMarker marker(*m_device, "Photo Mode: depth of field");
+    m_device->CopyTexture(*m_dof_source, 0, 0, scene, 0, 0, w, h);
+    struct
+    {
+        uint32_t info[4];
+        uint32_t depth[4];
+        float blur[4];
+    } c{};
+    c.info[0] = m_device->TextureIndex(*m_dof_source, Rhi::Swizzle{});
+    c.info[1] = m_device->TextureIndex(*depth, Rhi::Swizzle{});
+    c.info[2] = w, c.info[3] = h;
+    c.depth[0] = depth->Width(), c.depth[1] = depth->Height();
+    c.blur[0] = strength * float(h) / 1080.0f;
+    c.blur[1] = 2.0f * c.blur[0];
+    Rhi::ComputeBindings bind;
+    bind.constants = &c;
+    bind.constants_size = sizeof(c);
+    bind.output = m_dof_output.get();
+    m_device->Dispatch(*m_dof_pipeline, bind, (w + 7) / 8, (h + 7) / 8, 1);
+    m_device->CopyTexture(scene, 0, 0, *m_dof_output, 0, 0, w, h);
+}
+
 bool CommandProcessor::UpscaleScene(Rhi::Texture& scene, Rhi::Texture& input)
 {
     if (!m_jittered || !m_scene.Export(m_last_swap + 1, m_jitter))

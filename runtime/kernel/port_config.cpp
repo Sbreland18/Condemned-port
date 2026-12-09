@@ -67,6 +67,13 @@ DamageBlur = on
 Bloom = on
 Letterbox = on
 
+# Photo Mode: F9 (or a gamepad's Back + right stick click) freezes the game and frees the camera.
+# Keys: mouse to look, WASD to move, E / Q up and down, Shift faster, Ctrl slower, Z / C roll,
+# mouse wheel or - / = zoom, H HUD, B depth of field, [ / ] its strength, R reset, F9 or Escape
+# to leave. Gamepad: sticks, triggers down / up, bumpers zoom, Y HUD, X depth of field,
+# d-pad up / down its strength, B to leave.
+PhotoMode = on
+
 # Performance overlay in the top-left corner: frame rate, frame times, 1% and 0.1% lows, video
 # memory. F3 shows or hides it while playing.
 PerformanceOverlay = off
@@ -250,6 +257,8 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.bloom);
                 else if (Is(name, "Letterbox"))
                     ok = ParseBool(value, c.letterbox);
+                else if (Is(name, "PhotoMode"))
+                    ok = ParseBool(value, c.photo_mode);
                 else if (Is(name, "PerformanceOverlay"))
                     ok = ParseBool(value, c.performance_overlay);
                 else if (Is(name, "RtShadows"))

@@ -39,6 +39,7 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_xma.cpp
     kernel/port_config.cpp
     kernel/game_pause.cpp
+    kernel/photo_mode.cpp
     kernel/game_archive.cpp
     audio/xma_codec.cpp
     kernel/runner.cpp
@@ -258,6 +259,7 @@ if(CONDEMNED_RHI_D3D12)
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/mods_archive.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/frame_rate.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/focus_pause.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../patches/photo_mode.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/post_fx.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/scene_camera.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../patches/scene_lights.cpp"

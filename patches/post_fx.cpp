@@ -35,8 +35,14 @@
 //   CameraMeleeDamageDistortion     1     its screen distortion
 //   ScreenBloom                     1     the bloom pass (CBloomMgr)
 //   LetterBoxDisabled               0     1: no black bars in scripted scenes
+//
+// Photo Mode (runtime/kernel/photo_mode.h) also sets two more of the engine's variables while
+// it is on: DrawInterface (0: none of the engine's own 2D interface; Photo Mode's H key shows
+// it again) and DrawWeapon (0: no first-person arms, which would hang in front of the free
+// camera). The XUI HUD (health bar, subtitles) is hidden by patches/photo_mode.cpp.
 
 #include "log.h"
+#include "photo_mode.h"
 #include "port_config.h"
 
 #include <ppc_recomp_shared.h>
@@ -59,6 +65,8 @@ namespace
         DamageBlur,
         Bloom,
         Letterbox,
+        PhotoHud,
+        PhotoWeapon,
     };
 
     struct Override
@@ -76,6 +84,8 @@ namespace
         {"CameraMeleeDamageDistortion", Toggle::DamageBlur, 0.0f},
         {"ScreenBloom", Toggle::Bloom, 0.0f},
         {"LetterBoxDisabled", Toggle::Letterbox, 1.0f},
+        {"DrawInterface", Toggle::PhotoHud, 0.0f},
+        {"DrawWeapon", Toggle::PhotoWeapon, 0.0f},
     };
     constexpr size_t kCount = sizeof(kOverrides) / sizeof(kOverrides[0]);
 
@@ -100,6 +110,10 @@ namespace
             return c.bloom;
         case Toggle::Letterbox:
             return c.letterbox;
+        case Toggle::PhotoHud:
+            return !Port::Photo::HideHud();
+        case Toggle::PhotoWeapon:
+            return !Port::Photo::HideWeapon();
         }
         return true;
     }

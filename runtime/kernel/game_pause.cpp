@@ -13,7 +13,9 @@ namespace
     using Clock = std::chrono::steady_clock;
 
     std::mutex g_mutex;
-    bool g_paused = false;
+    bool g_paused = false;        // the clocks are stopped: g_pause_reason or g_stop_reason
+    bool g_pause_reason = false, g_stop_reason = false;
+    std::atomic<bool> g_stopped_flag{false};
     std::atomic<bool> g_paused_flag{false};
     uint64_t g_pause_tsc = 0;   // at the start of the current pause
     Clock::time_point g_pause_time;
@@ -34,9 +36,10 @@ namespace
 
 namespace Kernel
 {
-    void SetGamePaused(bool paused)
+    // Stops or restarts the clocks when the reasons change (g_mutex held).
+    static void UpdateClocks(const char* what)
     {
-        std::lock_guard lock(g_mutex);
+        const bool paused = g_pause_reason || g_stop_reason;
         if (paused == g_paused)
             return;
         const uint64_t tsc = __rdtsc();
@@ -45,17 +48,41 @@ namespace Kernel
         {
             g_pause_tsc = tsc;
             g_pause_time = now;
-            LOG_KERNEL(INFO, "Game paused (window not focused)");
+            LOG_KERNEL(INFO, "Game clocks stopped (%s)", what);
         }
         else
         {
             g_paused_tsc += tsc - g_pause_tsc;
             g_paused_time += now - g_pause_time;
-            LOG_KERNEL(INFO, "Game resumed after %.1f s paused (%.1f s in all)",
-                       std::chrono::duration<double>(now - g_pause_time).count(), std::chrono::duration<double>(g_paused_time).count());
+            LOG_KERNEL(INFO, "Game clocks restarted after %.1f s stopped (%.1f s in all; %s)",
+                       std::chrono::duration<double>(now - g_pause_time).count(), std::chrono::duration<double>(g_paused_time).count(), what);
         }
         g_paused = paused;
+    }
+
+    void SetGamePaused(bool paused)
+    {
+        std::lock_guard lock(g_mutex);
+        if (paused == g_pause_reason)
+            return;
+        g_pause_reason = paused;
+        UpdateClocks(paused ? "window not focused" : "window focused");
         g_paused_flag = paused;
+    }
+
+    void SetClocksStopped(bool stopped)
+    {
+        std::lock_guard lock(g_mutex);
+        if (stopped == g_stop_reason)
+            return;
+        g_stop_reason = stopped;
+        UpdateClocks(stopped ? "Photo Mode on" : "Photo Mode off");
+        g_stopped_flag = stopped;
+    }
+
+    bool ClocksStopped()
+    {
+        return g_stopped_flag.load();
     }
 
     bool GamePaused()

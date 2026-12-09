@@ -25,6 +25,7 @@
 
 #include "guest_memory.h"
 #include "log.h"
+#include "photo_mode_hud.h"
 #include "port_config.h"
 #include "xui_menu_input.h"
 #include "xui_pc_settings.h"
@@ -100,6 +101,8 @@ PPC_FUNC(sub_82C92B40)
         const uint64_t result = ctx.r3.u64;
         XuiMenuSceneCreated(FileName(file, base), PPC_LOAD_U32(out));
         XuiPcSettingsSceneCreated(FileName(file, base), PPC_LOAD_U32(out), ctx, base);
+        if (_strnicmp(FileName(file, base).c_str(), "HUDScene", 8) == 0)
+            PhotoModeHudScene(PPC_LOAD_U32(out));
         ctx.r3.u64 = result;
     }
     const unsigned width = Port::Config::Get().render_width;

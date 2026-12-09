@@ -620,6 +620,7 @@ FX_ROWS = [
     ('FX_DamageBlur', 'check', 'Blur when hit'),
     ('FX_Bloom', 'check', 'Bloom'),
     ('FX_Letterbox', 'check', 'Letterbox in scenes'),
+    ('FX_PhotoMode', 'check', 'Photo Mode (F9)'),
 ]
 # The Ray tracing page (PC Settings > Ray tracing, frontEnd_PCRt.xur): the ray-traced effects
 # (docs/phase5-rt.md), each applied at the next start, which the page's note says.
