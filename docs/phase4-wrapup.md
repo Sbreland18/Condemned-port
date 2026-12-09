@@ -35,6 +35,21 @@ Performance work outside the list:
   Reconstruction**:
   - Frame generation and XeSS Low Latency were not added.
   - Ray Reconstruction belongs with the Phase 5 denoising work.
+  - Why not: the upscalers, Reflex and Anti-Lag 2 came first. The pinned SDK files
+    (`tools/fetch_sdks.py`) cover upscaling only, and frame generation changes the present
+    path itself. Every Phase 4 timing was measured without it.
+  - What frame generation would take: for each vendor, its frame-generation library, pinned
+    and fetched like the others:
+    - DLSS: Streamline's DLSS-G plugin, GeForce RTX 40 series and newer only.
+    - FSR: the FidelityFX SDK's frame generation, with its replacement swap chain.
+    - XeSS: XeSS-FG.
+    - Inputs, mostly there already: the 3D scene before the HUD is drawn (kept apart for the
+      upscaler modes), depth, motion vectors, and the HUD and menus as a separate image.
+    - Frame pacing and the overlay would then be measured again with generated frames.
+  - What XeSS Low Latency would take: the XeLL library from the XeSS SDK, pinned at the same
+    release. Its sleep and markers go where Reflex's and Anti-Lag 2's already sit, in VdSwap
+    (`Presenter::OnSwapIssued`). The LowLatency setting would select it on Intel GPUs.
+    XeSS-FG requires XeLL, so XeLL comes first.
 - **Accessibility options the game gives nothing to build on:**
   - Motion blur, film grain, chromatic aberration, vignette and depth of field: the game has
     none of these effects to switch off.
@@ -54,10 +69,10 @@ Performance work outside the list:
 
 1. **Rolling backups:** add a total cap on backups? The current limit is per save (see my
    earlier report).
-2. **Test backup folders:** delete the 165 backup folders left by test runs before the
-   scratch-folder rule? I have not touched them.
-3. **Push:** main is 8 commits ahead of origin (4746273 to 1737574, and the commit of this page). I do not
-   push.
+2. **Test backup folders:** answered: you chose to keep the 165 folders. They stay, and the backup
+   limit stays per save.
+3. **Push:** main is ahead of origin by the Phase 4 commits from 4746273 on, this page included.
+   They are ready for you to push.
 
 ## Next
 
