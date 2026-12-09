@@ -588,9 +588,11 @@ PC_SCENE = 'frontEnd_PC.xur'
 FX_SCENE = 'frontEnd_PCFx.xur'
 IN_SCENE = 'frontEnd_PCIn.xur'
 ACC_SCENE = 'frontEnd_PCAcc.xur'
+RT_SCENE = 'frontEnd_PCRt.xur'
 # The rows of the PC Settings page, top to bottom. The Ids are what patches/xui_pc_settings.cpp
 # looks up; it fills the choice lists and reads every row back. A 'button' row opens the scene
-# named in its fourth field.
+# named in its fourth field; a 'button_right' row shares the line of the button above it, on
+# its right (the page has room for no more lines).
 PC_ROWS = [
     ('PC_VSync', 'check', 'Vertical sync'),
     ('PC_FrameLimit', 'list', 'Frame rate limit'),
@@ -601,6 +603,7 @@ PC_ROWS = [
     ('PC_Aspect', 'list', 'Aspect ratio (restart)'),
     ('PC_PerfOverlay', 'check', 'Performance overlay'),
     ('PC_Effects', 'button', 'Graphics', FX_SCENE),
+    ('PC_RayTracing', 'button_right', 'Ray tracing', RT_SCENE),
     ('PC_Controls', 'button', 'Controls & Audio', IN_SCENE),
 ]
 # No room for a footnote below the rows: the two settings that apply at the next start say so.
@@ -617,6 +620,11 @@ FX_ROWS = [
     ('FX_DamageBlur', 'check', 'Blur when hit'),
     ('FX_Bloom', 'check', 'Bloom'),
     ('FX_Letterbox', 'check', 'Letterbox in scenes'),
+]
+# The Ray tracing page (PC Settings > Ray tracing, frontEnd_PCRt.xur): the ray-traced effects
+# (docs/phase5-rt.md), each applied at the next start.
+RT_ROWS = [
+    ('RT_Shadows', 'check', 'Shadows (restart)'),
 ]
 
 
@@ -729,9 +737,34 @@ def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note
     y, step = 165.0, 34.0
     rows = []
     ids = [r[0] for r in row_defs]
+    kinds = [r[1] for r in row_defs]
     for n, (rid, kind, text, *target) in enumerate(row_defs):
-        up, down = ids[n - 1], ids[(n + 1) % len(ids)]
-        if kind == 'check':
+        # Up and down skip the other half of a line of two buttons; left and right join them.
+        up = ids[n - 2] if kind == 'button_right' else ids[n - 1]
+        after = n + 2 if n + 1 < len(ids) and kinds[n + 1] == 'button_right' else n + 1
+        down = ids[after % len(ids)]
+        if kinds[n - 1] == 'button_right' and kind != 'button_right':
+            up = ids[n - 2]  # the line's left button
+        if kind == 'button_right':
+            # On the line of the button before it: two half-width buttons that still turn
+            # about the full button's pivot.
+            y -= step
+            by_row = y - 22.0
+            # Placed by eye on the notepad (the text sits right of the box's middle).
+            half, x0 = 140.0, 70.0
+            left = rows[-1]
+            ed.set(left, 'Width', half)
+            ed.set(left, 'Position', (x0, by_row, bz))
+            ed.set(left, 'Pivot', (bx + bpx - x0, bpy - (by_row - by), bpz))
+            ed.set(left, 'NavRight', rid)
+            c = ed.clone(button_proto, rid)
+            ed.set(c, 'Text', text)
+            ed.set(c, 'PressPath', target[0])
+            ed.set(c, 'Width', half)
+            ed.set(c, 'Position', (x0 + half, by_row, bz))
+            ed.set(c, 'Pivot', (bx + bpx - x0 - half, bpy - (by_row - by), bpz))
+            ed.set(c, 'NavLeft', ids[n - 1])
+        elif kind == 'check':
             c = ed.clone(check_proto, rid)
             ed.set(c, 'Text', text)
             ed.set(c, 'Position', (cx, y, cz))
@@ -790,7 +823,10 @@ def build_package(archive):
     files.insert(i + 2, (FX_SCENE, fx, trailer))
     files.insert(i + 3, (IN_SCENE, inp, trailer))
     files.insert(i + 4, (ACC_SCENE, acc, trailer))
+    rt = make_pc_scene(blob, schema, 'Ray Tracing', RT_ROWS, None).serialize()
+    files.insert(i + 5, (RT_SCENE, rt, trailer))
     Scene(acc, schema)
+    Scene(rt, schema)
     # The larger-subtitle HUD scenes, each with a copy of the HUD's string tables (one per
     # language folder) under its own name.
     names = [n.lower() for n, _, _ in files]

@@ -45,6 +45,10 @@ namespace Port
         // Performance overlay (runtime/gpu/perf_overlay.h): frame rate, frame-time graph, 1% and
         // 0.1% lows, video memory. F3 shows or hides it for the session.
         bool performance_overlay = false;
+        // Ray-traced shadows (Phase 5, docs/phase5-rt.md "Milestone 3"): the shadows of the
+        // game's lights come from rays traced through the scene instead of its stencil shadow
+        // volumes. Needs DirectX Raytracing 1.1; ignored without it.
+        bool rt_shadows = false;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

@@ -167,6 +167,69 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )HLSL";
 
+    // Ray-traced shadows (TraceShadows): one ray per pixel of the query's rectangle, from the
+    // position its depth gives toward the light.
+    constexpr char kShadowShader[] = R"HLSL(
+cbuffer ShadowConstants : register(b0)
+{
+    float4 g_ClipToWorld[4]; // this frame's clip -> world relative to this frame's eye
+    float4 g_EyeShift;       // xyz: this frame's eye - the structures' eye
+    float4 g_Light;          // xyz: light position relative to the structures' eye, w: 1 / radius
+    uint4 g_Rect;            // left, top, right, bottom (pixels)
+    uint4 g_Info;            // x: depth texture index, y: width, z: height
+};
+RaytracingAccelerationStructure g_Scene : register(t0);
+Texture2D<float4> g_Textures[] : register(t0, space10);
+RWTexture2D<float4> g_Output : register(u0);
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 p = g_Rect.xy + id.xy;
+    if (p.x >= g_Rect.z || p.y >= g_Rect.w)
+        return;
+    float blocked = 0.0;
+    const float d = g_Textures[g_Info.x].Load(int3(p, 0)).r;
+    if (d < 1.0)
+    {
+        const float2 ndc = (float2(p) + 0.5) / float2(g_Info.yz) * float2(2.0, -2.0) + float2(-1.0, 1.0);
+        const float4 c = float4(ndc, d, 1.0);
+        const float4 h = float4(dot(g_ClipToWorld[0], c), dot(g_ClipToWorld[1], c), dot(g_ClipToWorld[2], c), dot(g_ClipToWorld[3], c));
+        const float3 view = h.xyz / h.w;
+        const float3 pos = view + g_EyeShift.xyz;
+        const float3 to = g_Light.xyz - pos;
+        const float dist = length(to);
+        // Every pixel is traced: the game's light draws reach past 1 / inv_radius (a cut there
+        // let the light through shadowed walls).
+        if (h.w > 0.0)
+        {
+            // Start off the surface (depth and the captured triangles differ slightly) and stop
+            // short of the light (its own fixture surrounds it).
+            const float bias = 1.0 + 0.002 * length(view);
+            RayDesc ray;
+            ray.Origin = pos;
+            ray.Direction = to / dist;
+            ray.TMin = bias;
+            ray.TMax = max(dist - 12.0, bias);
+            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+            q.TraceRayInline(g_Scene, RAY_FLAG_NONE, 0xFF, ray);
+            q.Proceed();
+            blocked = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1.0 : 0.0;
+        }
+    }
+    g_Output[p] = float4(blocked, 0.0, 0.0, 1.0);
+}
+)HLSL";
+
+    struct ShadowConstants
+    {
+        float clip_to_world[16];
+        float eye_shift[4];
+        float light[4];
+        uint32_t rect[4];
+        uint32_t info[4];
+    };
+
     struct ViewConstants
     {
         float clip_to_world[16];
@@ -224,7 +287,13 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
     Rhi::RayInstance instance;
     instance.blas = m_blas.get();
     if (!m_device.BuildTopLevel(*m_tlas, {instance}))
+    {
+        m_built = false;
         return nullptr;
+    }
+    m_built = true;
+    for (int i = 0; i < 3; i++)
+        m_built_eye[i] = scene.camera.eye[i];
     if ((m_frames++ % 600) == 0)
     {
         LOG_RT(INFO, "Ray tracing: frame %llu, BLAS of %u triangles from %zu draws, TLAS of 1 instance, %zu lights",
@@ -343,4 +412,70 @@ Rhi::Texture* RtScene::DrawDebugView(const CapturedScene& scene)
         m_device.Dispatch(*m_view_pipeline, bind, (scene.width + 7) / 8, (scene.height + 7) / 8, 1);
     }
     return m_output.get();
+}
+
+Rhi::Texture* RtScene::TraceShadows(const ShadowQuery& query)
+{
+    if (!m_built || m_shadow_failed || query.depth == nullptr || query.rect.right <= query.rect.left ||
+        query.rect.bottom <= query.rect.top || query.light.inv_radius <= 0.0f)
+        return nullptr;
+    if (m_shadow_pipeline == nullptr)
+    {
+        std::string error;
+        m_shadow_pipeline = m_device.CreateComputePipeline(kShadowShader, "ray-traced shadows", error);
+        if (m_shadow_pipeline == nullptr)
+        {
+            LOG_RT(ERROR, "Ray-traced shadows: the compute shader did not build:\n%s", error.c_str());
+            m_shadow_failed = true;
+            return nullptr;
+        }
+    }
+    const uint32_t width = query.depth->Width(), height = query.depth->Height();
+    if (m_shadow_mask == nullptr || m_shadow_mask->Width() != width || m_shadow_mask->Height() != height)
+    {
+        Rhi::TextureDesc td;
+        td.width = width;
+        td.height = height;
+        td.format = Rhi::Format::R8G8B8A8_UNORM;
+        td.unordered_access = true;
+        td.name = "ray-traced shadow mask";
+        m_shadow_mask = m_device.CreateTexture(td);
+        if (m_shadow_mask == nullptr)
+        {
+            m_shadow_failed = true;
+            return nullptr;
+        }
+    }
+    ShadowConstants c{};
+    std::memcpy(c.clip_to_world, query.clip_to_world, sizeof(c.clip_to_world));
+    for (int i = 0; i < 3; i++)
+    {
+        c.eye_shift[i] = float(double(query.camera.eye[i]) - m_built_eye[i]);
+        c.light[i] = float(double(query.light.position[i]) - m_built_eye[i]);
+    }
+    c.light[3] = query.light.inv_radius;
+    const uint32_t right = std::min(uint32_t(query.rect.right), width), bottom = std::min(uint32_t(query.rect.bottom), height);
+    c.rect[0] = uint32_t(std::max(query.rect.left, 0));
+    c.rect[1] = uint32_t(std::max(query.rect.top, 0));
+    c.rect[2] = right;
+    c.rect[3] = bottom;
+    if (c.rect[2] <= c.rect[0] || c.rect[3] <= c.rect[1])
+        return nullptr;
+    c.info[0] = m_device.TextureIndex(*query.depth, Rhi::Swizzle{});
+    c.info[1] = width;
+    c.info[2] = height;
+    Rhi::ComputeBindings bind;
+    bind.constants = &c;
+    bind.constants_size = sizeof(c);
+    bind.scene = m_tlas.get();
+    bind.output = m_shadow_mask.get();
+    {
+        Rhi::ScopedMarker marker(m_device, "Ray-traced shadows");
+        m_device.Dispatch(*m_shadow_pipeline, bind, (c.rect[2] - c.rect[0] + 7) / 8, (c.rect[3] - c.rect[1] + 7) / 8, 1);
+    }
+    if ((m_shadow_queries++ % 3000) == 0)
+        LOG_RT(INFO, "Ray-traced shadows: query %llu, light at (%.1f, %.1f, %.1f), rectangle %u,%u-%u,%u of %ux%u",
+               static_cast<unsigned long long>(m_shadow_queries), query.light.position[0], query.light.position[1],
+               query.light.position[2], c.rect[0], c.rect[1], c.rect[2], c.rect[3], width, height);
+    return m_shadow_mask.get();
 }

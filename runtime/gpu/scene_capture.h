@@ -41,10 +41,29 @@ struct CapturedScene
     std::vector<Video::SceneLight> lights; // the frame's lights (Video::GetSceneLights)
 };
 
+// Ray-traced shadows (docs/phase5-rt.md "Milestone 3"). The game shadows each light with
+// stencil shadow volumes: a quad sets the light's screen rectangle to a reference value, the
+// volumes change it where a pixel is in shadow, and the light's draws test for the reference
+// value. With ray-traced shadows the renderer skips the volumes and asks the observer which
+// pixels of the rectangle the light does not reach; it then writes a different stencil value
+// there itself.
+struct ShadowQuery
+{
+    Video::SceneLight light;
+    Rhi::Texture* depth = nullptr;  // R32_FLOAT copy of the scene's device depth so far
+    Rhi::Rect rect;                 // the pixels to trace, in depth's pixels
+    Video::SceneCamera camera;      // this frame's
+    float clip_to_world[16] = {};   // this frame's clip to eye-relative world
+};
+
 class SceneObserver
 {
 public:
     virtual ~SceneObserver() = default;
+    // GPU thread, while the frame is drawn: a texture the size of query.depth whose red channel
+    // is 1 where the light is blocked, in query.rect; nullptr if it cannot tell (the renderer
+    // then draws the game's shadow volumes).
+    virtual Rhi::Texture* TraceShadows(const ShadowQuery& query) { (void)query; return nullptr; }
     // GPU thread, at the frame's swap, while its commands are still being recorded. Returns a
     // texture to present instead of the frame (a debug view), or nullptr.
     virtual Rhi::Texture* OnSceneCaptured(const CapturedScene& scene) = 0;

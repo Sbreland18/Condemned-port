@@ -57,6 +57,9 @@ public:
     // Ray tracing (scene_capture.h): the observer gets each frame's scene geometry; nullptr
     // (the default) captures nothing.
     void SetSceneObserver(SceneObserver* observer) { m_observer = observer; }
+    // Ray-traced shadows in place of the game's stencil shadow volumes (needs an observer;
+    // Config::rt_shadows, docs/phase5-rt.md "Milestone 3").
+    void SetRtShadows(bool on) { m_rt_shadows = on; }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
     void IndexImageShaders();
@@ -385,4 +388,24 @@ private:
     bool m_capture_camera = false;  // and it is usable
     uint32_t m_capture_skipped = 0; // this frame: draws left out (buffer full)
     uint64_t m_capture_frames = 0;
+
+    // Ray-traced shadows (scene_capture.h, ShadowQuery). A light's shadow group: the stencil
+    // quad that sets its rectangle to the reference value, the shadow volumes, then its draws.
+    // RtShadowDraw is called for every draw: true when the draw is a shadow volume that the
+    // traced stencil has replaced (not drawn).
+    bool RtShadowDraw(const Rhi::PipelineDesc& desc, uint32_t depth_control, uint8_t stencil_ref,
+                      const uint32_t* vs_constants, const Rhi::Rect& scissor, float width, float height);
+    bool TraceShadowStencil(const Video::SceneLight& light, const Rhi::Rect& scissor, uint8_t value, float width,
+                            float height);
+    bool m_rt_shadows = false;
+    struct ShadowGroup
+    {
+        bool active = false, decided = false, traced = false;
+        uint8_t ref = 0;
+    } m_shadow_group;
+    uint64_t m_shadow_lights_frame = 0;
+    std::vector<Video::SceneLight> m_shadow_lights;
+    std::unique_ptr<Rhi::Pipeline> m_shadow_stencil;
+    bool m_shadow_stencil_failed = false;
+    uint64_t m_shadow_traced = 0, m_shadow_kept = 0; // groups, for the log
 };

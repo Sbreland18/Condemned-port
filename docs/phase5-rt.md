@@ -216,3 +216,92 @@ Fixes (`d3d12_device.cpp`):
   first use, and only while ray tracing is on.
 - **One-time cache rebuild.** The root signature now allows stream output (version 3), so
   pipelines cached by earlier builds are rebuilt once, on the first run after this change.
+
+## Milestone 3: ray-traced shadows (`RtShadows`)
+
+### How the game shadows its lights (traced on the GPU)
+
+Condemned uses stencil shadow volumes. I confirmed this by skipping the volume draws: the
+lamp's shadow on the wall beside the door disappeared. With predicated tiling, each shadowed
+light is drawn as a group in each of the three tiles, all within the light's screen rectangle
+(the scissor):
+
+1. **Stencil quad.** A quad with colour writes off and no depth test sets the rectangle's
+   stencil to the reference value: stencil ALWAYS / REPLACE, `RB_DEPTHCONTROL` 0x00008701.
+2. **Shadow volumes.** Colour writes off, two-sided stencil (`backface_enable`), 0xE07C0793 or
+   0x1871C793. They change the stencil where a pixel is in shadow.
+3. **The light's draws.** Additive blend 0x01060106, drawn where the stencil equals the
+   reference: stencil EQUAL, z EQUAL, 0x00700223.
+
+**Finding which light a group belongs to.** I logged, draw by draw, which light's world
+position (Milestone 2) appears bit for bit in the draw's constants:
+
+- the world-geometry volumes hold it in vertex constant c4;
+- the world-geometry light draws hold it in c0.
+
+So at a group's first volume, c4 names the light.
+
+### What `RtShadows = on` does
+
+The code is in `runtime/gpu/command_processor_draw.cpp` (`RtShadowDraw`,
+`TraceShadowStencil`) and `runtime/rt/rt_scene.cpp` (`TraceShadows`).
+
+1. **Find the group's light.** At the first volume of a group, the light whose position equals
+   c4 is looked up in this frame's light list (directional lights excepted).
+2. **If found:**
+   - The depth drawn so far is copied in the rectangle (PIX: "Ray-traced shadows: depth
+     copy").
+   - A compute pass traces one inline ray (DXR 1.1 `RayQuery`) per pixel toward the light,
+     through the last built BVH (PIX: "Ray-traced shadows").
+   - A full-screen pass writes reference + 1 to the stencil where a ray was blocked (PIX:
+     "Ray-traced shadows: stencil").
+   - That group's volumes are then skipped.
+3. **If not found:** the group keeps the game's volumes. This covers volumes of objects whose
+   c4 is not a world position, and lights not in the list.
+
+The ray starts 1 unit plus 0.2% of the view distance off the surface, and stops 12 units short
+of the light, so the light's own fixture does not shadow it.
+
+**Settings.** `graphics.ini RtShadows = on|off` (default off), or PC Settings > Ray tracing >
+Shadows. The Ray tracing page is new, and its button shares a line with Graphics because the
+PC Settings page has no free line. The setting is read at start-up and needs DXR 1.1; without
+it a warning is logged and the game's volumes are kept. With RT shadows off, the rasterizer
+behaves as before.
+
+### Verification
+
+Level 1 alley (the lamp over the door and the flashing police light), scripted runs at 170,
+172, 174, 176 and 178 s, RT on vs off on the same build:
+
+- **Image.** The shadows match: the lamp's wall shadow, the dark left wall and floor, and the
+  police light's blue at the far end. One small difference remains: a little more blue on the
+  far left wall with RT on.
+- **Bug found on the way.** At first I only traced pixels within 1 / `inv_radius` of the light.
+  That let the police light through the left wall and onto the floor, because the game's light
+  draws reach past that radius. I found it by temporarily tinting blocked pixels red. Every
+  pixel in the rectangle is now traced.
+- **Coverage.** About 1/3 of the light groups are traced (log: `Ray-traced shadows: N light
+  groups traced, M kept the game's shadow volumes`).
+- **Cost.** RTX 3080 Ti, VSync off, the same spot: 81 fps / 12.39 ms with RT shadows, against
+  83 fps / 12.05 ms without (1% lows 69 against 72). VRAM rises from 249 to 399 MB, mostly the
+  geometry capture buffer and the BVH.
+- **Debug layer.** `--d3d12-debug --gpu-validation` with RT shadows on shows no errors. The
+  only warnings are the five known ID 820 clear-value warnings.
+- **Menu.** The page opens; the row reads and saves `RtShadows`
+  (`PC Settings: RT_Shadows -> on`). Tested with scripted keys: Down from Performance overlay
+  reaches Graphics, Right moves to Ray tracing, Enter opens the page, Back returns, and Down
+  then reaches Controls & Audio, which opens.
+
+### Limits
+
+- **One frame late.** The BVH is the previous frame's, built at its swap, so shadows of moving
+  objects trail by one frame.
+- **Only on-screen occluders.** The BVH only holds geometry the camera drew. An occluder
+  outside the view casts no traced shadow, while its game volume would. In the alley this did
+  not show.
+- **Hard shadows.** Shadows are hard-edged, like the volumes. Soft shadows (several rays, light
+  size) and denoising come with the denoiser milestone.
+- **Object volumes.** Groups whose first volume is an object's (not world geometry) keep the
+  game's volumes. Finding their light through the object's transform is a later step.
+- **Pipeline cache.** The three new pipelines are created on first use and are not in the
+  pipeline cache yet.

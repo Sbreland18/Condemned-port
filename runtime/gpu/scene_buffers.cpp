@@ -380,6 +380,28 @@ void SceneBuffers::CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect, uint
     }
 }
 
+Rhi::Texture* SceneBuffers::CopyDepthForShadows(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height)
+{
+    if (m_shadow_depth == nullptr || m_shadow_depth->Width() != width || m_shadow_depth->Height() != height)
+    {
+        Rhi::TextureDesc td;
+        td.width = width;
+        td.height = height;
+        td.format = Rhi::Format::R32_FLOAT;
+        td.render_target = true;
+        td.name = "scene depth (copy for ray-traced shadows)";
+        m_shadow_depth = m_device->CreateTexture(td);
+        if (m_shadow_depth == nullptr)
+            return nullptr;
+    }
+    Rhi::ScopedMarker marker(*m_device, "Ray-traced shadows: depth copy");
+    PassConstants c = {};
+    SetSize(c, *m_shadow_depth);
+    const uint32_t indices[kIndexCount] = {m_device->TextureIndex(depth, Rhi::Swizzle{})};
+    RunPass(kCopyDepth, *m_shadow_depth, &c, sizeof(c), indices, &rect);
+    return m_shadow_depth.get();
+}
+
 bool SceneBuffers::Export(uint64_t frame, const float* jitter)
 {
     if (m_export_tried)

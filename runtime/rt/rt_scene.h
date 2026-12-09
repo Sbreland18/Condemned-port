@@ -35,6 +35,10 @@ public:
     void SetDebugView(DebugView view) { m_view = view; }
 
     Rhi::Texture* OnSceneCaptured(const CapturedScene& scene) override;
+    // Ray-traced shadows: rays from each pixel of the rectangle to the light, through the last
+    // frame's acceleration structures (this frame's are built at its swap, after its lights
+    // are drawn), so moving objects' shadows are one frame late.
+    Rhi::Texture* TraceShadows(const ShadowQuery& query) override;
 
 private:
     Rhi::Texture* DrawDebugView(const CapturedScene& scene);
@@ -47,4 +51,12 @@ private:
     bool m_view_failed = false;
     std::unique_ptr<Rhi::Texture> m_output;
     uint64_t m_frames = 0;
+    // The last built structures: whether there are any, and the eye their positions are
+    // relative to.
+    bool m_built = false;
+    double m_built_eye[3] = {};
+    std::unique_ptr<Rhi::ComputePipeline> m_shadow_pipeline;
+    bool m_shadow_failed = false;
+    std::unique_ptr<Rhi::Texture> m_shadow_mask;
+    uint64_t m_shadow_queries = 0;
 };

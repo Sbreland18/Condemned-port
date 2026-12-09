@@ -1116,6 +1116,9 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
              static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
     Rhi::ScopedMarker marker(*m_device, name);
     const Rhi::Rect scissor = scaled ? ScaleRect({left, top, right, bottom}) : Rhi::Rect{left, top, right, bottom};
+    // Ray-traced shadows: shadow volumes whose stencil the traced pass has written are not drawn.
+    if (m_rt_shadows && m_observer != nullptr && RtShadowDraw(desc, depth_control, stencil_ref, vs_constants, scissor, RW, RH))
+        return; // VERIFIED_NOOP: the traced stencil pass wrote what this shadow volume would have.
     if (motion)
     {
         m_device->SetRenderTargets(*m_rt, *m_object_motion_rt, m_depth.get());
@@ -2233,5 +2236,141 @@ bool CommandProcessor::EnsureTargets()
         }
     }
     m_device->ClearDepth(*m_depth, 1.0f, 0);
+    return true;
+}
+
+// Ray-traced shadows (scene_capture.h, ShadowQuery; docs/phase5-rt.md "Milestone 3"). Each light
+// of the game that casts shadows is drawn as a group, all in the light's screen rectangle:
+//   1. a quad with colour writes off, no depth test and stencil ALWAYS / REPLACE: the
+//      rectangle's stencil becomes the reference value (RB_DEPTHCONTROL 0x00008701);
+//   2. the shadow volumes: colour writes off, two-sided stencil (backface_enable) that
+//      changes the stencil where a pixel is in shadow (0xE07C0793, 0x1871C793);
+//   3. the light's draws, additive, where the stencil equals the reference (0x00700223).
+// The volumes of world geometry carry the light's world position in vertex constant 4 (c0
+// of the light's draws of world geometry), bit for bit the position in its parameter block
+// (patches/scene_lights.cpp), which identifies the light. At the group's first volume, if its
+// light is known, the volumes are replaced: the observer traces the rectangle's pixels toward
+// the light and this writes reference + 1 to the stencil of those it does not reach. A group
+// whose light is not found keeps the game's volumes.
+bool CommandProcessor::RtShadowDraw(const Rhi::PipelineDesc& desc, uint32_t depth_control, uint8_t stencil_ref,
+                                    const uint32_t* vs_constants, const Rhi::Rect& scissor, float width, float height)
+{
+    const bool colourless = desc.write_mask == 0 && desc.stencil_test;
+    const bool backface = (depth_control & 0x80) != 0;
+    if (colourless && !backface && !desc.depth_test && desc.front.func == Rhi::CompareFunc::Always &&
+        desc.front.pass == Rhi::StencilOp::Replace)
+    {
+        m_shadow_group = {};
+        m_shadow_group.active = true;
+        m_shadow_group.ref = stencil_ref;
+        return false;
+    }
+    if (!(colourless && backface))
+    {
+        m_shadow_group.active = false; // the volumes are over (or this is no shadow group)
+        return false;
+    }
+    if (!m_shadow_group.active)
+        return false;
+    if (m_shadow_group.decided)
+        return m_shadow_group.traced;
+    m_shadow_group.decided = true;
+    const uint64_t frame = m_last_swap + 1;
+    if (m_shadow_lights_frame != frame)
+    {
+        m_shadow_lights_frame = frame;
+        Video::GetSceneLights(frame, m_shadow_lights);
+    }
+    const Video::SceneLight* light = nullptr;
+    for (const Video::SceneLight& l : m_shadow_lights)
+        if (l.type != Video::SceneLight::Type::Directional && l.inv_radius > 0.0f &&
+            memcmp(&vs_constants[4 * 4], l.position, sizeof(l.position)) == 0)
+        {
+            light = &l;
+            break;
+        }
+    m_shadow_group.traced = light != nullptr && TraceShadowStencil(*light, scissor, uint8_t(m_shadow_group.ref + 1), width, height);
+    (m_shadow_group.traced ? m_shadow_traced : m_shadow_kept)++;
+    if (((m_shadow_traced + m_shadow_kept) % 3000) == 1)
+        LOG_GPU(INFO, "Ray-traced shadows: %llu light groups traced, %llu kept the game's shadow volumes (light %s)",
+                static_cast<unsigned long long>(m_shadow_traced), static_cast<unsigned long long>(m_shadow_kept),
+                light != nullptr ? "found" : "not found");
+    return m_shadow_group.traced;
+}
+
+bool CommandProcessor::TraceShadowStencil(const Video::SceneLight& light, const Rhi::Rect& scissor, uint8_t value, float width,
+                                          float height)
+{
+    if (m_shadow_stencil_failed || m_depth == nullptr || m_rt == nullptr)
+        return false;
+    if (m_shadow_stencil == nullptr)
+    {
+        // Full-screen triangle; pixels the mask marks as blocked keep their fragment, the rest
+        // are discarded. No colour; the stencil becomes the reference where a fragment passes.
+        static const char kVertex[] = R"HLSL(
+float4 main(uint id : SV_VertexID) : SV_Position
+{
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+)HLSL";
+        static const char kPixel[] = R"HLSL(
+cbuffer SharedConstants : register(b2, space4)
+{
+    uint g_Mask;
+};
+Texture2D<float4> g_Textures[] : register(t0, space0);
+float4 main(float4 pos : SV_Position) : SV_Target
+{
+    if (g_Textures[g_Mask].Load(int3(pos.xy, 0)).r < 0.5)
+        discard;
+    return 0;
+}
+)HLSL";
+        static std::vector<uint8_t> s_vs, s_ps; // the pipeline's bytecode (one pipeline per process)
+        std::string error;
+        if (!m_device->CompileShader(kVertex, false, s_vs, error) || !m_device->CompileShader(kPixel, true, s_ps, error))
+        {
+            LOG_GPU(ERROR, "Ray-traced shadows: stencil pass shader compilation failed:\n%s", error.c_str());
+            m_shadow_stencil_failed = true;
+            return false;
+        }
+        Rhi::PipelineDesc desc;
+        desc.vertex_shader = &s_vs;
+        desc.pixel_shader = &s_ps;
+        desc.color_format = Rhi::Format::R8G8B8A8_UNORM;
+        desc.write_mask = 0;
+        desc.depth_format = Rhi::Format::D32_FLOAT_S8;
+        desc.stencil_test = true;
+        desc.front = desc.back = Rhi::StencilFace{Rhi::CompareFunc::Always, Rhi::StencilOp::Keep, Rhi::StencilOp::Keep,
+                                                  Rhi::StencilOp::Replace};
+        m_shadow_stencil = m_device->CreatePipeline(desc);
+        if (m_shadow_stencil == nullptr)
+        {
+            m_shadow_stencil_failed = true;
+            return false;
+        }
+    }
+    ShadowQuery query;
+    query.light = light;
+    query.rect = scissor;
+    if (!Video::GetSceneCamera(m_last_swap + 1, query.camera) ||
+        !SceneBuffers::ClipToEyeRelativeWorld(query.camera, query.clip_to_world))
+        return false;
+    query.depth = m_scene.CopyDepthForShadows(*m_depth, scissor, uint32_t(width), uint32_t(height));
+    if (query.depth == nullptr)
+        return false;
+    Rhi::Texture* mask = m_observer->TraceShadows(query);
+    if (mask == nullptr)
+        return false;
+    Rhi::ScopedMarker marker(*m_device, "Ray-traced shadows: stencil");
+    const uint32_t shared[4] = {m_device->TextureIndex(*mask, Rhi::Swizzle{}), 0, 0, 0};
+    m_device->SetRenderTarget(*m_rt, m_depth.get());
+    m_device->SetViewport(0.0f, 0.0f, width, height);
+    m_device->SetScissor(scissor.left, scissor.top, scissor.right, scissor.bottom);
+    m_device->SetPipeline(*m_shadow_stencil);
+    m_device->SetStencilRef(value);
+    m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
+    m_device->Draw(3);
     return true;
 }

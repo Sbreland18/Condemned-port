@@ -70,6 +70,9 @@ public:
     // over the same rectangle; nullptr without per-object motion.
     void CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height,
                       Rhi::Texture* object_motion = nullptr);
+    // The same copy into a texture of its own, for ray-traced shadows while the scene is still
+    // being drawn (it does not count as the frame's scene depth). Null on failure (logged).
+    Rhi::Texture* CopyDepthForShadows(Rhi::Texture& depth, const Rhi::Rect& rect, uint32_t width, uint32_t height);
 
     // Export the buffers when the frame has scene depth and a camera: once the scene is drawn
     // (for an upscaler, before post-processing), else at the swap. Once per frame; true if
@@ -107,6 +110,7 @@ private:
     std::unique_ptr<Rhi::Pipeline> m_pipelines[kPassCount];
     bool m_pipeline_failed[kPassCount] = {};
     std::unique_ptr<Rhi::Texture> m_depth, m_linear, m_normals, m_motion, m_debug, m_previous_front;
+    std::unique_ptr<Rhi::Texture> m_shadow_depth; // CopyDepthForShadows
     std::unique_ptr<Rhi::Texture> m_object_motion; // copy of the per-object motion target
     bool m_depth_captured = false; // this frame
     bool m_object_captured = false; // this frame

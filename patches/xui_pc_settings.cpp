@@ -8,7 +8,8 @@
 // mouse and gamepad options of bindings.ini and the audio.ini settings, which go through
 // their owners (Port::SetOwnedSetting: runtime/input/host_input.h, runtime/audio/host_audio.h)
 // instead of graphics.ini. Controls & Audio's last row opens Accessibility
-// (frontEnd_PCAcc.xur: colour filter, subtitle size). All pages work the same way.
+// (frontEnd_PCAcc.xur: colour filter, subtitle size). PC Settings also opens Ray Tracing
+// (frontEnd_PCRt.xur: the ray-traced effects, docs/phase5-rt.md). All pages work the same way.
 // Its rows are plain XUI checkboxes and choice lists with the Ids below and no class override
 // (the game's own option classes would write its profile settings). This file gives them
 // their values and applies what the player picks:
@@ -73,9 +74,11 @@ namespace
         kEffectsPage,
         kInputPage, // its settings are Port::SetOwnedSetting's, not graphics.ini's
         kAccessPage,
+        kRtPage,
         kPageCount
     };
-    constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur", "frontEnd_PCIn.xur", "frontEnd_PCAcc.xur"};
+    constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur", "frontEnd_PCIn.xur", "frontEnd_PCAcc.xur",
+                                                    "frontEnd_PCRt.xur"};
 
     struct Row
     {
@@ -90,7 +93,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 27> g_rows = {{
+    std::array<Row, 28> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -118,6 +121,7 @@ namespace
         {kInputPage, "IN_MuteUnfocused", "MuteOnFocusLoss", false, {}},
         {kAccessPage, "ACC_ColorFilter", "ColorFilter", true, {}},
         {kAccessPage, "ACC_SubtitleSize", "SubtitleSize", true, {}},
+        {kRtPage, "RT_Shadows", "RtShadows", false, {}}, // applied at the next start (condemned_main.cpp)
     }};
     // Each page's scene while it is (or was last) open: the Effects page opens on top of the
     // PC Settings page, which stays and is used again after Back.
@@ -263,6 +267,8 @@ namespace
             return c.letterbox;
         if (strcmp(row.setting, "PerformanceOverlay") == 0)
             return c.performance_overlay;
+        if (strcmp(row.setting, "RtShadows") == 0)
+            return c.rt_shadows;
         return c.hdr;
     }
 

@@ -1616,6 +1616,9 @@ float4 main(V i) : SV_Target
         {
             if (m_compute_root == nullptr || !EnsureOpen())
                 return;
+            // No render targets in a dispatch: textures the last draws rendered to can be read
+            // (TransitionPending leaves bound targets alone); the next draw binds its own.
+            m_current_rt = m_current_rt2 = m_current_depth = nullptr;
             TransitionPending();
             m_list->SetComputeRootSignature(m_compute_root.Get());
             if (bindings.constants_size != 0)
