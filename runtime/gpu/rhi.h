@@ -167,6 +167,7 @@ namespace Rhi
     {
         Fsr,  // AMD FSR (FSR SDK / FidelityFX API): FSR 4 on the GPUs that run it, FSR 3.1 elsewhere
         Xess, // Intel XeSS Super Resolution: XMX on Intel Arc, DP4a elsewhere
+        Dlss, // NVIDIA DLSS Super Resolution through Streamline: GeForce RTX
     };
     struct UpscalerDesc
     {
@@ -176,6 +177,17 @@ namespace Rhi
     };
     // One frame's inputs, at render resolution unless noted. Textures are sampled, except
     // output, which needs unordered_access.
+    // The scene camera of the frame, without jitter, for upscalers that take its matrices
+    // (DLSS). Column vectors (clip = M * v), stored row by row.
+    struct UpscaleCamera
+    {
+        float view_to_clip[16] = {};
+        float clip_to_view[16] = {};
+        float clip_to_prev_clip[16] = {}; // identity without history
+        float prev_clip_to_clip[16] = {};
+        float position[3] = {};           // world space
+        float right[3] = {}, up[3] = {}, forward[3] = {}; // unit view axes in world space
+    };
     struct UpscaleParams
     {
         Texture* colour = nullptr; // the scene before post-processing and the HUD (LDR)
@@ -190,6 +202,7 @@ namespace Rhi
         float fov_y = 1.0f;        // radians
         float sharpness = 0.0f;    // 0 = no extra sharpening, up to 1
         bool reset = false;        // no history: first frame, cut, or the inputs changed
+        const UpscaleCamera* camera = nullptr;
     };
     class Upscaler
     {
@@ -320,6 +333,7 @@ namespace Rhi
         NativeWindow window;
         uint32_t width = 0, height = 0;
         bool validation = false; // backend debug/validation layer (D3D12 debug layer)
+        bool streamline = true;  // NVIDIA Streamline (DLSS) on NVIDIA GPUs, when the build has it
         // Folder for the backend's on-disk shader and pipeline caches (created if missing);
         // empty: no disk cache.
         std::string cache_dir;

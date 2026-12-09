@@ -3,6 +3,7 @@
 // translated Xenos shaders, textures, samplers, pipelines, and PIX-compatible debug markers.
 
 #include "d3d12_backend.h"
+#include "d3d12_streamline.h"
 #include "d3d12_upscalers.h"
 #include "log.h"
 
@@ -343,9 +344,20 @@ float4 main(V i) : SV_Target
             SavePipelineLibrary();
             if (m_fence_event != nullptr)
                 CloseHandle(m_fence_event);
+            if (m_streamline != nullptr)
+            {
+                // Streamline's proxies go before slShutdown, the native objects after it.
+                for (auto& b : m_back_buffers)
+                    b.Reset();
+                m_swap_chain.Reset();
+                m_factory.Reset();
+                m_adapter3.Reset();
+                m_sl_device.Reset();
+                m_streamline.reset();
+            }
         }
 
-        bool Init(const Rhi::NativeWindow& window, uint32_t width, uint32_t height, bool debug_layer)
+        bool Init(const Rhi::NativeWindow& window, uint32_t width, uint32_t height, bool debug_layer, bool streamline)
         {
             m_hwnd = static_cast<HWND>(window.hwnd);
             UINT factory_flags = 0;
@@ -365,6 +377,7 @@ float4 main(V i) : SV_Target
                 return false;
 
             // First hardware adapter, by GPU preference, that supports feature level 12.0.
+            DXGI_ADAPTER_DESC1 adapter_desc{};
             for (UINT i = 0;; i++)
             {
                 ComPtr<IDXGIAdapter1> adapter;
@@ -378,6 +391,7 @@ float4 main(V i) : SV_Target
                 if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&m_device))))
                 {
                     m_adapter_name = Narrow(desc.Description);
+                    adapter_desc = desc;
                     break;
                 }
             }
@@ -389,9 +403,29 @@ float4 main(V i) : SV_Target
             if (debug_layer)
                 m_device.As(&m_info_queue); // debug layer messages, logged by DrainDebugMessages
 
+            // NVIDIA Streamline (DLSS; d3d12_streamline.h), manual hooking: the queue comes from
+            // its proxy of the device and the swap chain from its proxy of the factory.
+            if (streamline)
+                m_streamline = Rhi::D3D12::Streamline::Create(m_device.Get(), adapter_desc.VendorId, adapter_desc.AdapterLuid);
+            else
+                LOG_GPU(INFO, "Streamline: off (--no-streamline)");
+            if (m_streamline != nullptr)
+            {
+                ID3D12Device* device = m_device.Get();
+                device->AddRef();
+                if (m_streamline->Upgrade(reinterpret_cast<void**>(&device)))
+                    m_sl_device.Attach(device);
+                else
+                    device->Release();
+                IDXGIFactory6* factory = m_factory.Detach();
+                m_streamline->Upgrade(reinterpret_cast<void**>(&factory)); // unchanged on failure
+                m_factory.Attach(factory);
+            }
+
             D3D12_COMMAND_QUEUE_DESC queue_desc{};
             queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            if (!Check(m_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&m_queue)), "CreateCommandQueue"))
+            ID3D12Device* queue_device = m_sl_device != nullptr ? m_sl_device.Get() : m_device.Get();
+            if (!Check(queue_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&m_queue)), "CreateCommandQueue"))
                 return false;
             m_queue->SetName(L"Condemned direct queue");
 
@@ -533,6 +567,9 @@ float4 main(V i) : SV_Target
             case Rhi::UpscalerKind::Xess:
                 backend = Rhi::D3D12::CreateXessUpscaler(m_device.Get(), desc);
                 break;
+            case Rhi::UpscalerKind::Dlss:
+                backend = Rhi::D3D12::CreateDlssUpscaler(m_streamline.get(), desc);
+                break;
             }
             if (backend == nullptr)
                 return nullptr;
@@ -554,7 +591,8 @@ float4 main(V i) : SV_Target
             Use(depth, read);
             Use(motion, read);
             Use(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            const bool ok = backend.Dispatch(m_list.Get(), {colour.resource.Get(), depth.resource.Get(), motion.resource.Get(), output.resource.Get()}, p);
+            const bool ok = backend.Dispatch(
+                m_list.Get(), {colour.resource.Get(), depth.resource.Get(), motion.resource.Get(), output.resource.Get(), m_present_index}, p);
             BindRootState();
             return ok;
         }
@@ -625,6 +663,7 @@ float4 main(V i) : SV_Target
             m_queue->ExecuteCommandLists(1, lists);
             const HRESULT result =
                 m_swap_chain->Present(sync_interval, sync_interval == 0 && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            ++m_present_index;
             Frame& f = m_frames[m_frame_slot];
             f.fence_value = ++m_fence_counter;
             m_queue->Signal(m_fence.Get(), f.fence_value);
@@ -2193,6 +2232,11 @@ float4 main(V i) : SV_Target
         std::unique_ptr<Rhi::Texture> m_overlay_target;
         ComPtr<ID3D12PipelineState> m_overlay_blit;
         ComPtr<IDXGIAdapter3> m_adapter3; // video memory queries
+        uint32_t m_present_index = 0;
+        // NVIDIA Streamline, when loaded (declared last: destroyed explicitly in ~D3D12Device);
+        // m_sl_device is its proxy of m_device, used only to create m_queue.
+        ComPtr<ID3D12Device> m_sl_device;
+        std::unique_ptr<Rhi::D3D12::Streamline> m_streamline;
     };
 }
 
@@ -2200,7 +2244,7 @@ std::unique_ptr<Rhi::Device> Rhi::CreateD3D12Device(const DeviceDesc& desc)
 {
     auto device = std::make_unique<D3D12Device>();
     device->RequestHdr(desc.hdr, desc.peak_nits, desc.paper_white_nits);
-    if (!device->Init(desc.window, desc.width, desc.height, desc.validation))
+    if (!device->Init(desc.window, desc.width, desc.height, desc.validation, desc.streamline))
         return nullptr;
     device->OpenDiskCache(desc.cache_dir);
     return device;

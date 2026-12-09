@@ -24,7 +24,8 @@ public:
 
     // Create the window and the device. Call on the host main thread. False on failure (logged).
     // gpu_validation: the backend's debug/validation layer.
-    bool Init(uint32_t width, uint32_t height, bool gpu_validation);
+    // streamline: load NVIDIA Streamline (DLSS) on NVIDIA GPUs (off: --no-streamline).
+    bool Init(uint32_t width, uint32_t height, bool gpu_validation, bool streamline = true);
 
     // Process window events; call regularly on the host main thread. Returns false once the
     // user has closed the window. Every event is also passed to on_event (input), if set.

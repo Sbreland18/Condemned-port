@@ -135,8 +135,11 @@ namespace
         {
             // Offered whether or not this build has the SDK; without it the game logs so and
             // draws the scene as before.
-            ch = {{"Off", "off"}, {"AMD FSR", "fsr"}, {"Intel XeSS", "xess"}};
-            current = c.upscaler == Port::Config::Upscaler::Fsr ? "fsr" : c.upscaler == Port::Config::Upscaler::Xess ? "xess" : "off";
+            ch = {{"Off", "off"}, {"AMD FSR", "fsr"}, {"Intel XeSS", "xess"}, {"NVIDIA DLSS", "dlss"}};
+            current = c.upscaler == Port::Config::Upscaler::Fsr    ? "fsr"
+                      : c.upscaler == Port::Config::Upscaler::Xess ? "xess"
+                      : c.upscaler == Port::Config::Upscaler::Dlss ? "dlss"
+                                                                   : "off";
         }
         else
         {

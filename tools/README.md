@@ -9,7 +9,8 @@
   docs/phase2-render.md.
 - `fetch_sdks.py`: downloads the pinned upscaler SDK files (headers, signed DLLs) into
   git-ignored folders under `runtime/thirdparty/`, checking each file's SHA-256
-  (`py tools/fetch_sdks.py`; `--check` only reports). Versions and licences:
+  (`py tools/fetch_sdks.py`; `--check` only reports). NVIDIA Streamline's files come from
+  its 276 MB release archive, downloaded once, checked, and deleted afterwards. Versions and licences:
   `docs/third-party-licenses.md`.
 - `config.toml`: XenonRecomp config for default_unpacked.xex.
 - `switch_tables.toml`: jump tables found by XenonAnalyse (addresses only).

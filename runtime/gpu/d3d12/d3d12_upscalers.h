@@ -22,6 +22,7 @@ namespace Rhi::D3D12
         ID3D12Resource* depth = nullptr;
         ID3D12Resource* motion = nullptr;
         ID3D12Resource* output = nullptr;
+        uint32_t frame_index = 0; // the device's present count (Streamline's frame token)
     };
 
     class UpscalerBackend

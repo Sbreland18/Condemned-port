@@ -383,6 +383,34 @@ bool SceneBuffers::Export(uint64_t frame, const float* jitter)
     m_near_plane = c.params[1];
     // view_to_clip row 1 is (0, cot(fov_y / 2), 0, 0).
     m_fov_y = camera.view_to_clip[5] > 0.0f ? 2.0f * std::atan(1.0f / camera.view_to_clip[5]) : 1.0f;
+    // For upscalers that take matrices (DLSS): view <-> clip, clip <-> the previous clip, and
+    // the view axes (rows 0-2 of world_to_view = clip_to_view * world_to_clip: right, up and
+    // forward, the projection's w being view z).
+    {
+        const Matrix identity = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        Matrix view_to_clip, clip_to_view, world_to_view, back;
+        Load(camera.view_to_clip, view_to_clip);
+        const bool view_ok = Invert(view_to_clip, clip_to_view);
+        if (!view_ok)
+            std::memcpy(clip_to_view, identity, sizeof(identity));
+        if (!Invert(reproject, back))
+            std::memcpy(back, identity, sizeof(identity));
+        Store(view_to_clip, m_camera.view_to_clip);
+        Store(clip_to_view, m_camera.clip_to_view);
+        Store(reproject, m_camera.clip_to_prev_clip);
+        Store(back, m_camera.prev_clip_to_clip);
+        Multiply(clip_to_view, world_to_clip, world_to_view);
+        float* axes[3] = {m_camera.right, m_camera.up, m_camera.forward};
+        for (int r = 0; r < 3; ++r)
+        {
+            const double* row = &world_to_view[r * 4];
+            const double length = std::sqrt(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]);
+            for (int k = 0; k < 3; ++k)
+                axes[r][k] = view_ok && length > 0 ? float(row[k] / length) : (r == k ? 1.0f : 0.0f);
+        }
+        for (int k = 0; k < 3; ++k)
+            m_camera.position[k] = camera.eye[k];
+    }
     m_exported_now = true;
     return true;
 }

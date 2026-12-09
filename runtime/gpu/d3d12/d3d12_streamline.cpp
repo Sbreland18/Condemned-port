@@ -1,0 +1,403 @@
+// NVIDIA Streamline in the D3D12 backend: loading, manual hooking and DLSS Super Resolution
+// (d3d12_streamline.h).
+
+#include "d3d12_streamline.h"
+#include "log.h"
+
+#if CONDEMNED_HAS_STREAMLINE
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d12.h>
+#ifdef ERROR
+#undef ERROR // wingdi.h's, collides with LogSeverity::ERROR
+#endif
+
+#include <sl.h>
+#include <sl_dlss.h>
+#include <sl_security.h> // sl::security::verifyEmbeddedSignature (defined in the header: this file only)
+
+#include <atomic>
+#include <cstdio>
+#include <string>
+
+namespace
+{
+    // Streamline's messages (from any thread), into the GPU log. Its info messages are left
+    // out: they are many, and the summary below is logged instead. At most 64 are logged, as a
+    // problem repeats every frame.
+    std::atomic<uint32_t> g_messages{0};
+
+    void Message(sl::LogType type, const char* message)
+    {
+        if (type == sl::LogType::eInfo || g_messages.fetch_add(1) >= 64)
+            return;
+        std::string text = message != nullptr ? message : "";
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+            text.pop_back();
+        if (type == sl::LogType::eError)
+            LOG_GPU(ERROR, "Streamline: %s", text.c_str());
+        else if (type == sl::LogType::eWarn)
+            LOG_GPU(WARN, "Streamline: %s", text.c_str());
+    }
+
+    std::wstring ExecutableFolder()
+    {
+        wchar_t path[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        if (n == 0 || n == MAX_PATH)
+            return {};
+        std::wstring folder(path, n);
+        return folder.substr(0, folder.find_last_of(L"\\/") + 1);
+    }
+
+    const char* ResultName(sl::Result r)
+    {
+        switch (r)
+        {
+        case sl::Result::eOk: return "ok";
+        case sl::Result::eErrorIO: return "eErrorIO";
+        case sl::Result::eErrorDriverOutOfDate: return "eErrorDriverOutOfDate";
+        case sl::Result::eErrorOSOutOfDate: return "eErrorOSOutOfDate";
+        case sl::Result::eErrorOSDisabledHWS: return "eErrorOSDisabledHWS (hardware-accelerated GPU scheduling is off)";
+        case sl::Result::eErrorDeviceNotCreated: return "eErrorDeviceNotCreated";
+        case sl::Result::eErrorNoSupportedAdapterFound: return "eErrorNoSupportedAdapterFound";
+        case sl::Result::eErrorAdapterNotSupported: return "eErrorAdapterNotSupported";
+        case sl::Result::eErrorNoPlugins: return "eErrorNoPlugins";
+        case sl::Result::eErrorFeatureMissing: return "eErrorFeatureMissing";
+        case sl::Result::eErrorFeatureNotSupported: return "eErrorFeatureNotSupported";
+        case sl::Result::eErrorMissingInputParameter: return "eErrorMissingInputParameter";
+        case sl::Result::eErrorNotInitialized: return "eErrorNotInitialized";
+        case sl::Result::eErrorInvalidParameter: return "eErrorInvalidParameter";
+        default: return "error";
+        }
+    }
+
+    // Our matrices are for column vectors (clip = M * v); Streamline's for row vectors.
+    void Transpose(const float (&in)[16], sl::float4x4& out)
+    {
+        for (int r = 0; r < 4; ++r)
+            out[r] = sl::float4(in[0 * 4 + r], in[1 * 4 + r], in[2 * 4 + r], in[3 * 4 + r]);
+    }
+}
+
+struct Rhi::D3D12::Streamline::State
+{
+    HMODULE module = nullptr;
+    bool initialised = false;
+    std::wstring folder;
+    PFun_slInit* init = nullptr;
+    PFun_slShutdown* shutdown = nullptr;
+    PFun_slIsFeatureSupported* is_supported = nullptr;
+    PFun_slSetD3DDevice* set_device = nullptr;
+    PFun_slUpgradeInterface* upgrade = nullptr;
+    PFun_slGetFeatureFunction* feature_function = nullptr;
+    PFun_slGetFeatureVersion* feature_version = nullptr;
+    PFun_slGetNewFrameToken* frame_token = nullptr;
+    PFun_slSetTagForFrame* set_tags = nullptr;
+    PFun_slSetConstants* set_constants = nullptr;
+    PFun_slEvaluateFeature* evaluate = nullptr;
+    PFun_slFreeResources* free_resources = nullptr;
+
+    template <typename F> bool Get(F*& out, const char* name)
+    {
+        out = reinterpret_cast<F*>(reinterpret_cast<void*>(GetProcAddress(module, name)));
+        return out != nullptr;
+    }
+};
+
+std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Device* device, uint32_t vendor_id, const _LUID& adapter)
+{
+    if (vendor_id != 0x10DE)
+    {
+        LOG_GPU(INFO, "Streamline: not an NVIDIA GPU (vendor 0x%04X); DLSS and Reflex are unavailable", vendor_id);
+        return nullptr;
+    }
+    auto sl = std::unique_ptr<Streamline>(new Streamline());
+    sl->m_state = std::make_unique<State>();
+    State& s = *sl->m_state;
+    s.folder = ExecutableFolder();
+    const std::wstring interposer = s.folder + L"sl.interposer.dll";
+    if (GetFileAttributesW(interposer.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        LOG_GPU(WARN, "Streamline: sl.interposer.dll not found next to the executable; run tools/fetch_sdks.py and rebuild");
+        return nullptr;
+    }
+    // Streamline's guide: verify the interposer's signatures (Windows' and NVIDIA's) by full
+    // path before loading it; it verifies its plugins the same way.
+    if (!sl::security::verifyEmbeddedSignature(interposer.c_str()))
+    {
+        LOG_GPU(ERROR, "Streamline: sl.interposer.dll is not signed by NVIDIA; not loaded");
+        return nullptr;
+    }
+    s.module = LoadLibraryExW(interposer.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (s.module == nullptr)
+    {
+        LOG_GPU(ERROR, "Streamline: loading sl.interposer.dll failed (error %lu)", GetLastError());
+        return nullptr;
+    }
+    if (!s.Get(s.init, "slInit") || !s.Get(s.shutdown, "slShutdown") || !s.Get(s.is_supported, "slIsFeatureSupported") ||
+        !s.Get(s.set_device, "slSetD3DDevice") || !s.Get(s.upgrade, "slUpgradeInterface") ||
+        !s.Get(s.feature_function, "slGetFeatureFunction") || !s.Get(s.feature_version, "slGetFeatureVersion") ||
+        !s.Get(s.frame_token, "slGetNewFrameToken") || !s.Get(s.set_tags, "slSetTagForFrame") ||
+        !s.Get(s.set_constants, "slSetConstants") || !s.Get(s.evaluate, "slEvaluateFeature") ||
+        !s.Get(s.free_resources, "slFreeResources"))
+    {
+        LOG_GPU(ERROR, "Streamline: sl.interposer.dll lacks its exports");
+        return nullptr;
+    }
+
+    static const sl::Feature features[] = {sl::kFeatureDLSS};
+    const wchar_t* plugin_paths[] = {s.folder.c_str()};
+    sl::Preferences pref{};
+    pref.showConsole = false;
+    pref.logLevel = sl::LogLevel::eDefault;
+    pref.pathsToPlugins = plugin_paths;
+    pref.numPathsToPlugins = 1;
+    pref.logMessageCallback = Message;
+    // Manual hooking; no over-the-air updates (only the pinned DLLs run). Command list state
+    // is restored by the backend after each evaluation (BindRootState).
+    // Tags are given per frame token (slSetTagForFrame).
+    pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking |
+                 sl::PreferenceFlags::eUseFrameBasedResourceTagging;
+    pref.featuresToLoad = features;
+    pref.numFeaturesToLoad = uint32_t(std::size(features));
+    pref.engine = sl::EngineType::eCustom;
+    pref.engineVersion = "1.0";
+    pref.projectId = "5f0f2a6e-8d3c-4b8e-9b1e-2c7d4a1e6f30"; // this port's own id (any GUID)
+    pref.renderAPI = sl::RenderAPI::eD3D12;
+    if (const sl::Result r = s.init(pref, sl::kSDKVersion); r != sl::Result::eOk)
+    {
+        LOG_GPU(ERROR, "Streamline: slInit failed (%s)", ResultName(r));
+        return nullptr;
+    }
+    s.initialised = true;
+    if (const sl::Result r = s.set_device(device); r != sl::Result::eOk)
+    {
+        LOG_GPU(ERROR, "Streamline: slSetD3DDevice failed (%s)", ResultName(r));
+        return nullptr;
+    }
+    LUID luid = adapter;
+    sl::AdapterInfo info{};
+    info.deviceLUID = reinterpret_cast<uint8_t*>(&luid);
+    info.deviceLUIDSizeInBytes = sizeof(luid);
+    const sl::Result dlss = s.is_supported(sl::kFeatureDLSS, info);
+    sl->m_dlss = dlss == sl::Result::eOk;
+    sl::FeatureVersion version{};
+    if (sl->m_dlss && s.feature_version(sl::kFeatureDLSS, version) == sl::Result::eOk)
+        LOG_GPU(INFO, "Streamline %u.%u.%u: DLSS Super Resolution %u.%u.%u available", version.versionSL.major,
+                version.versionSL.minor, version.versionSL.build, version.versionNGX.major, version.versionNGX.minor,
+                version.versionNGX.build);
+    else
+        LOG_GPU(INFO, "Streamline: DLSS Super Resolution unavailable on this GPU (%s)", ResultName(dlss));
+    return sl;
+}
+
+Rhi::D3D12::Streamline::~Streamline()
+{
+    if (m_state != nullptr && m_state->initialised)
+    {
+        if (const sl::Result r = m_state->shutdown(); r != sl::Result::eOk)
+            LOG_GPU(WARN, "Streamline: slShutdown failed (%s)", ResultName(r));
+    }
+    // VERIFIED_NOOP: sl.interposer.dll stays loaded until the process exits; Streamline's own
+    // threads and plugin DLLs may outlive slShutdown's return.
+}
+
+bool Rhi::D3D12::Streamline::Upgrade(void** object)
+{
+    void* original = *object;
+    const sl::Result r = m_state->upgrade(object);
+    if (r != sl::Result::eOk)
+    {
+        *object = original;
+        LOG_GPU(ERROR, "Streamline: slUpgradeInterface failed (%s)", ResultName(r));
+        return false;
+    }
+    return true;
+}
+
+namespace
+{
+    class DlssUpscaler final : public Rhi::D3D12::UpscalerBackend
+    {
+    public:
+        explicit DlssUpscaler(Rhi::D3D12::Streamline::State& s) : m_s(s) {}
+
+        ~DlssUpscaler() override
+        {
+            // The owner waited for the GPU before destroying this.
+            if (m_allocated)
+                m_s.free_resources(sl::kFeatureDLSS, m_viewport);
+        }
+
+        bool Init(const Rhi::UpscalerDesc& desc)
+        {
+            void* fn = nullptr;
+            if (m_s.feature_function(sl::kFeatureDLSS, "slDLSSSetOptions", fn) != sl::Result::eOk || fn == nullptr)
+            {
+                LOG_GPU(ERROR, "DLSS: slDLSSSetOptions unavailable");
+                return false;
+            }
+            auto set_options = reinterpret_cast<PFun_slDLSSSetOptions*>(fn);
+            sl::DLSSOptions options{};
+            // Equal sizes: DLAA (native anti-aliasing); other ratios come with render scaling.
+            options.mode = desc.render_width == desc.display_width && desc.render_height == desc.display_height
+                               ? sl::DLSSMode::eDLAA
+                               : sl::DLSSMode::eMaxQuality;
+            options.outputWidth = desc.display_width;
+            options.outputHeight = desc.display_height;
+            options.colorBuffersHDR = sl::Boolean::eFalse; // the title's 8-bit picture
+            options.useAutoExposure = sl::Boolean::eFalse;
+            if (const sl::Result r = set_options(m_viewport, options); r != sl::Result::eOk)
+            {
+                LOG_GPU(ERROR, "DLSS: slDLSSSetOptions failed (%s)", ResultName(r));
+                return false;
+            }
+            sl::FeatureVersion version{};
+            char name[48];
+            if (m_s.feature_version(sl::kFeatureDLSS, version) == sl::Result::eOk)
+                snprintf(name, sizeof(name), "NVIDIA DLSS %u.%u.%u", version.versionNGX.major, version.versionNGX.minor,
+                         version.versionNGX.build);
+            else
+                snprintf(name, sizeof(name), "NVIDIA DLSS");
+            m_name = name;
+            LOG_GPU(INFO, "DLSS: %s (%s), render %ux%u, output %ux%u", m_name.c_str(),
+                    options.mode == sl::DLSSMode::eDLAA ? "DLAA" : "Quality", desc.render_width, desc.render_height,
+                    desc.display_width, desc.display_height);
+            return true;
+        }
+
+        const std::string& Name() const override { return m_name; }
+
+        bool Dispatch(ID3D12GraphicsCommandList* list, const Rhi::D3D12::UpscaleResources& r, const Rhi::UpscaleParams& p) override
+        {
+            sl::FrameToken* token = nullptr;
+            const uint32_t index = r.frame_index;
+            if (m_s.frame_token(token, &index) != sl::Result::eOk || token == nullptr)
+                return Fail("slGetNewFrameToken failed");
+
+            static const Rhi::UpscaleCamera kNoCamera = []
+            {
+                Rhi::UpscaleCamera c;
+                for (int i = 0; i < 4; ++i)
+                    c.view_to_clip[i * 5] = c.clip_to_view[i * 5] = c.clip_to_prev_clip[i * 5] = c.prev_clip_to_clip[i * 5] = 1.0f;
+                c.right[0] = c.up[1] = c.forward[2] = 1.0f;
+                return c;
+            }();
+            const Rhi::UpscaleCamera& cam = p.camera != nullptr ? *p.camera : kNoCamera;
+            sl::Constants c{};
+            Transpose(cam.view_to_clip, c.cameraViewToClip);
+            Transpose(cam.clip_to_view, c.clipToCameraView);
+            Transpose(kNoCamera.view_to_clip, c.clipToLensClip); // no lens distortion: identity
+            Transpose(cam.clip_to_prev_clip, c.clipToPrevClip);
+            Transpose(cam.prev_clip_to_clip, c.prevClipToClip);
+            // The offset the projection moves the picture by, in pixels (+x right, +y down),
+            // as for FSR and XeSS.
+            c.jitterOffset = sl::float2(p.jitter[0], p.jitter[1]);
+            // Pixel motion vectors, previous - current: normalised by the render size.
+            c.mvecScale = sl::float2(1.0f / float(p.render_width), 1.0f / float(p.render_height));
+            c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
+            c.cameraPos = sl::float3(cam.position[0], cam.position[1], cam.position[2]);
+            c.cameraUp = sl::float3(cam.up[0], cam.up[1], cam.up[2]);
+            c.cameraRight = sl::float3(cam.right[0], cam.right[1], cam.right[2]);
+            c.cameraFwd = sl::float3(cam.forward[0], cam.forward[1], cam.forward[2]);
+            c.cameraNear = p.near_plane;
+            c.cameraFar = 100000.0f; // the projection's far plane is at infinity
+            c.cameraFOV = p.fov_y;
+            c.cameraAspectRatio = float(p.render_width) / float(p.render_height);
+            c.depthInverted = sl::Boolean::eFalse;
+            c.cameraMotionIncluded = sl::Boolean::eTrue;
+            c.motionVectors3D = sl::Boolean::eFalse;
+            c.reset = p.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+            c.orthographicProjection = sl::Boolean::eFalse;
+            c.motionVectorsDilated = sl::Boolean::eFalse;
+            c.motionVectorsJittered = sl::Boolean::eFalse;
+            if (const sl::Result rc = m_s.set_constants(c, *token, m_viewport); rc != sl::Result::eOk)
+                return Fail("slSetConstants failed", rc);
+
+            constexpr uint32_t read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            sl::Resource colour(sl::ResourceType::eTex2d, r.colour, read);
+            sl::Resource depth(sl::ResourceType::eTex2d, r.depth, read);
+            sl::Resource motion(sl::ResourceType::eTex2d, r.motion, read);
+            sl::Resource output(sl::ResourceType::eTex2d, r.output, uint32_t(D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            // Evaluated right after tagging, on the same command list: no copies needed.
+            constexpr auto valid = sl::ResourceLifecycle::eValidUntilEvaluate;
+            const sl::ResourceTag tags[] = {
+                sl::ResourceTag(&colour, sl::kBufferTypeScalingInputColor, valid),
+                sl::ResourceTag(&depth, sl::kBufferTypeDepth, valid),
+                sl::ResourceTag(&motion, sl::kBufferTypeMotionVectors, valid),
+                sl::ResourceTag(&output, sl::kBufferTypeScalingOutputColor, valid),
+            };
+            auto* command_buffer = reinterpret_cast<sl::CommandBuffer*>(list);
+            if (const sl::Result rc = m_s.set_tags(*token, m_viewport, tags, uint32_t(std::size(tags)), command_buffer);
+                rc != sl::Result::eOk)
+                return Fail("slSetTagForFrame failed", rc);
+            const sl::BaseStructure* inputs[] = {&m_viewport};
+            if (const sl::Result rc = m_s.evaluate(sl::kFeatureDLSS, *token, inputs, uint32_t(std::size(inputs)), command_buffer);
+                rc != sl::Result::eOk)
+                return Fail("slEvaluateFeature failed", rc);
+            m_allocated = true;
+            return true;
+        }
+
+    private:
+        bool Fail(const char* what, sl::Result r = sl::Result::eErrorInvalidParameter)
+        {
+            if (m_failures++ < 8)
+                LOG_GPU(ERROR, "DLSS: %s (%s)", what, ResultName(r));
+            return false;
+        }
+
+        Rhi::D3D12::Streamline::State& m_s;
+        sl::ViewportHandle m_viewport{uint32_t(0)};
+        std::string m_name;
+        bool m_allocated = false;
+        uint32_t m_failures = 0;
+    };
+}
+
+std::unique_ptr<Rhi::D3D12::UpscalerBackend> Rhi::D3D12::CreateDlssUpscaler(Streamline* streamline, const UpscalerDesc& desc)
+{
+    if (streamline == nullptr || !streamline->DlssSupported())
+    {
+        LOG_GPU(WARN, "DLSS: unavailable (needs a GeForce RTX GPU and Streamline; see the Streamline lines above)");
+        return nullptr;
+    }
+    auto upscaler = std::make_unique<DlssUpscaler>(*streamline->m_state);
+    if (!upscaler->Init(desc))
+        return nullptr;
+    return upscaler;
+}
+
+#else
+
+struct Rhi::D3D12::Streamline::State
+{
+};
+
+std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Device* device, uint32_t vendor_id, const _LUID& adapter)
+{
+    (void)device, (void)adapter;
+    if (vendor_id == 0x10DE)
+        LOG_GPU(INFO, "Streamline: this build has no Streamline SDK (run tools/fetch_sdks.py, then reconfigure and rebuild)");
+    return nullptr;
+}
+
+Rhi::D3D12::Streamline::~Streamline() = default;
+
+bool Rhi::D3D12::Streamline::Upgrade(void** object)
+{
+    (void)object;
+    return false;
+}
+
+std::unique_ptr<Rhi::D3D12::UpscalerBackend> Rhi::D3D12::CreateDlssUpscaler(Streamline* streamline, const UpscalerDesc& desc)
+{
+    (void)streamline, (void)desc;
+    LOG_GPU(WARN, "DLSS: this build has no Streamline SDK (run tools/fetch_sdks.py, then reconfigure and rebuild)");
+    return nullptr;
+}
+
+#endif

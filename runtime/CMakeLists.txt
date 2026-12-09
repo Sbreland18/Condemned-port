@@ -107,6 +107,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_shader_compiler.cpp
         gpu/d3d12/d3d12_upscaler_fsr.cpp
         gpu/d3d12/d3d12_upscaler_xess.cpp
+        gpu/d3d12/d3d12_streamline.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     # Upscaler SDKs (tools/fetch_sdks.py fetches the pinned files into git-ignored folders;
@@ -130,6 +131,18 @@ if(CONDEMNED_RHI_D3D12)
     else()
         set(CONDEMNED_HAS_XESS OFF)
         message(STATUS "Intel XeSS SDK: not found, XeSS is left out (run tools/fetch_sdks.py)")
+    endif()
+    set(STREAMLINE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/streamline")
+    set(STREAMLINE_DLLS sl.interposer.dll sl.common.dll sl.dlss.dll nvngx_dlss.dll)
+    if(EXISTS "${STREAMLINE_SDK_DIR}/include/sl.h" AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.dll")
+        set(CONDEMNED_HAS_STREAMLINE ON)
+        target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_STREAMLINE=1)
+        target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${STREAMLINE_SDK_DIR}/include")
+        target_link_libraries(CondemnedGpuD3D12 PRIVATE wintrust crypt32) # sl::security signature checks
+        message(STATUS "NVIDIA Streamline SDK: found (${STREAMLINE_SDK_DIR})")
+    else()
+        set(CONDEMNED_HAS_STREAMLINE OFF)
+        message(STATUS "NVIDIA Streamline SDK: not found, DLSS is left out (run tools/fetch_sdks.py)")
     endif()
     target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
@@ -197,6 +210,12 @@ if(CONDEMNED_RHI_D3D12)
         # Intel-signed XeSS DLL, loaded at run time from the executable's folder.
         add_custom_command(TARGET Condemned POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${XESS_SDK_DIR}/bin/libxess.dll" "$<TARGET_FILE_DIR:Condemned>")
+    endif()
+    if(CONDEMNED_HAS_STREAMLINE)
+        # NVIDIA-signed Streamline interposer, plugins and DLSS, loaded from the executable's folder.
+        list(TRANSFORM STREAMLINE_DLLS PREPEND "${STREAMLINE_SDK_DIR}/bin/x64/" OUTPUT_VARIABLE STREAMLINE_DLL_PATHS)
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${STREAMLINE_DLL_PATHS} "$<TARGET_FILE_DIR:Condemned>")
     endif()
 
     # Present-pass shaders (SDR and HDR10) compile; uses the dxcompiler.dll copied above.

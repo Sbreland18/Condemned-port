@@ -840,3 +840,70 @@ frame as FSR. It runs at native resolution (`XESS_QUALITY_SETTING_AA`).
 - **Walking forward (W held for 4 s).** The chain-link fence, the gate and the bin bags are
   stable, with no trails. The HUD is sharp.
 - **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.
+
+## NVIDIA DLSS (Streamline SDK v2.14.16)
+
+The third upscaler, behind the same `Rhi::Upscaler` interface and at the same point in the
+frame. At native resolution it runs DLAA.
+
+- **SDK.** NVIDIA Streamline v2.14.16, fetched by `tools/fetch_sdks.py` from the GitHub
+  release archive. The archive and every file kept from it are checked against pinned
+  SHA-256s.
+  - Files kept: the headers, the NVIDIA-signed `sl.interposer.dll`, `sl.common.dll` and
+    `sl.dlss.dll`, `nvngx_dlss.dll` (DLSS 310.9.16), and the licence files.
+  - The Reflex DLLs are fetched for the next step.
+  - They go into the git-ignored `runtime/thirdparty/streamline/`. Spencer accepted the
+    NVIDIA RTX SDKs License before the download; see `docs/third-party-licenses.md`.
+- **Loading (`d3d12_streamline.cpp`).** Streamline loads only on an NVIDIA adapter (vendor
+  0x10DE), and only when the build has the SDK (`NVIDIA Streamline SDK: found`).
+  - The interposer's signatures are checked by full path (`sl::security::verifyEmbeddedSignature`)
+    before it is loaded from the executable's folder.
+  - `slInit` uses manual hooking, frame-based tagging and no over-the-air updates. The
+    plugins load from the executable's folder; only DLSS is requested for now.
+  - `slSetD3DDevice` is given the native device.
+  - On anything else, or with `--no-streamline`, the backend runs as before, and the log says
+    why.
+- **Manual hooking.** The backend keeps its native device for everything except creating
+  the command queue, which goes through Streamline's proxy of the device.
+  - The swap chain is created through Streamline's proxy of the factory. Presents, buffer
+    fetches and resizes therefore pass through Streamline's swap-chain proxy, as its guide
+    requires.
+  - At shutdown the proxies are released, then `slShutdown` runs, then the native objects
+    go.
+- **Each frame.** DLSS gets:
+  - `slSetConstants`:
+    - the camera from the scene-buffer export (`SceneBuffers::Camera()`): view-to-clip,
+      clip-to-view, and clip to and from the previous clip, transposed to Streamline's
+      row-vector form; also the eye and view axes;
+    - jitter as drawn;
+    - pixel motion vectors scaled by 1 / render size, camera motion included, not jittered;
+    - depth not inverted;
+    - near plane, FOV, aspect, and reset.
+  - `slSetTagForFrame`: colour, depth, motion vectors and output, with their current states,
+    valid until the evaluation. Streamline therefore makes no copies.
+  - `slEvaluateFeature` on the backend's command list. Its root state is restored afterwards.
+  - The frame token is the device's present count. `DLSSOptions`: DLAA when render and
+    display sizes match; LDR colour; no auto-exposure.
+- **Setting.** `graphics.ini` `Upscaler = dlss`, or "NVIDIA DLSS" in the Upscaler list on
+  PC Settings > Graphics. On a GPU without DLSS, the log says so and no upscaler runs.
+
+### Verification
+
+- **Startup with `Upscaler = dlss`** on the RTX 3080 Ti. The log has `Streamline 2.14.16:
+  DLSS Super Resolution 310.9.16 available`, `DLSS: NVIDIA DLSS 310.9.16 (DLAA), render
+  1728x720, output 1728x720` and `Upscaler: first upscaled frame`. There are no Streamline
+  warnings or errors.
+  - The first try used per-frame tags without `eUseFrameBasedResourceTagging`, and
+    Streamline refused them; the flag fixed it.
+  - Volatile (`eOnlyValidNow`) tags made Streamline copy the inputs; `eValidUntilEvaluate`
+    removed the copies.
+- **Standing still, 175 s after the load screen.** The 4x crop matches the FSR and XeSS
+  ones: smooth edges, and sharper than XeSS.
+- **Jitter sign, A/B.** I ran a temporary build with the jitter negated. The chain-link fence
+  and graffiti went visibly blurry; with the sign as drawn they are crisp. The temporary
+  code was removed.
+- **Walking forward (W held for 4 s).** Stable, with no trails.
+- **Menu.** In PC Settings > Graphics, the Upscaler list went from Off through AMD FSR and
+  Intel XeSS to NVIDIA DLSS. Each change was saved and switched the upscaler live; the log
+  shows each one created in turn.
+- **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.

@@ -67,6 +67,47 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - Used by `runtime/gpu/d3d12/d3d12_upscaler_xess.cpp` (see `docs/phase4-modern.md`, Intel
   XeSS).
 
+## NVIDIA Streamline SDK: DLSS Super Resolution (and Reflex)
+
+- **Source.** <https://github.com/NVIDIA-RTX/Streamline>, release `v2.14.16`, tag commit
+  625db07d4bca5abc67d781c42af7e7fb0761f1b6.
+  - The archive comes from that release's GitHub page: `streamline-sdk-v2.14.16.zip`,
+    276 MB, SHA-256 32041e51….
+  - `tools/fetch_sdks.py` downloads it and checks it. It then keeps only the files below,
+    each checked against a pinned SHA-256, in the git-ignored `runtime/thirdparty/streamline/`.
+  - No sign-in is needed. The NVIDIA RTX SDKs License is accepted by use, which Spencer
+    approved before the download.
+- **Files.**
+  - Headers: the `include/sl*.h` that the integration uses.
+  - NVIDIA-signed DLLs from `bin/x64/`: `sl.interposer.dll`, `sl.common.dll`,
+    `sl.dlss.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlss.dll`. The build copies those
+    in use next to the executable.
+  - Licence files: `license.txt`, `3rd-party-licenses.md`,
+    `bin/x64/nvngx_dlss.license.txt` and `bin/x64/reflex.license.txt`.
+- **Licences.**
+  - Streamline (the headers, the interposer and common plugin) is under the MIT licence,
+    `license.txt`.
+  - The DLSS runtime (`nvngx_dlss.dll`) and the DLSS / Reflex features are under the
+    **NVIDIA RTX SDKs License** (`bin/x64/nvngx_dlss.license.txt`, `reflex.license.txt`).
+    It is accepted by use, which affirms legal age and compliance with US export law. In
+    brief:
+    - Distribution: the SDK's runtime files may be redistributed in binary form, inside
+      an application, unmodified.
+    - Its security mechanisms must not be bypassed; the port checks the signatures and
+      leaves them intact.
+    - Open-source licensing: the SDK must not be used in a way that would make it subject
+      to an open-source licence (this repository has none; the binaries are never
+      committed).
+    - Notification: NVIDIA must be told before a commercial release that uses DLSS
+      (<https://developer.nvidia.com/sw-notification>).
+    - Image quality: NVIDIA may ask for a public DLSS integration with quality problems to
+      be fixed.
+    - Trademarks: NVIDIA's marks may not be used without its approval.
+- **Runtime behaviour.** Over-the-air updates are off (no `eAllowOTA`), so only these
+  pinned DLLs run.
+- **Used by.** `runtime/gpu/d3d12/d3d12_streamline.cpp`; see `docs/phase4-modern.md`,
+  NVIDIA DLSS.
+
 ## Other submodules
 
 SDL3 (`runtime/thirdparty/SDL`, zlib license), XenonRecomp and XenosRecomp (`tools/`, MIT,

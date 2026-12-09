@@ -70,9 +70,9 @@ Letterbox = on
 # memory. F3 shows or hides it while playing.
 PerformanceOverlay = off
 
-# Anti-aliasing by a temporal upscaler, at the game's resolution: off, fsr (AMD FSR) or xess
-# (Intel XeSS); both run on any DirectX 12 GPU. It replaces the jagged edges of the original
-# picture.
+# Anti-aliasing by a temporal upscaler, at the game's resolution: off, fsr (AMD FSR), xess
+# (Intel XeSS), both on any DirectX 12 GPU, or dlss (NVIDIA DLSS, GeForce RTX only). It replaces
+# the jagged edges of the original picture.
 Upscaler = off
 )";
 
@@ -215,6 +215,8 @@ Upscaler = off
                         c.upscaler = Config::Upscaler::Fsr;
                     else if (Is(value, "xess"))
                         c.upscaler = Config::Upscaler::Xess;
+                    else if (Is(value, "dlss"))
+                        c.upscaler = Config::Upscaler::Dlss;
                     else
                         ok = false;
                 }

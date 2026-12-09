@@ -1472,7 +1472,9 @@ void CommandProcessor::UpdateUpscaler()
         return;
     }
     Rhi::UpscalerDesc desc;
-    desc.kind = setting == Port::Config::Upscaler::Xess ? Rhi::UpscalerKind::Xess : Rhi::UpscalerKind::Fsr;
+    desc.kind = setting == Port::Config::Upscaler::Xess   ? Rhi::UpscalerKind::Xess
+                : setting == Port::Config::Upscaler::Dlss ? Rhi::UpscalerKind::Dlss
+                                                           : Rhi::UpscalerKind::Fsr;
     desc.render_width = desc.display_width = w;
     desc.render_height = desc.display_height = h;
     m_upscaler = m_device->CreateUpscaler(desc);
@@ -1516,6 +1518,7 @@ void CommandProcessor::UpscaleScene(Rhi::Texture& scene)
     p.near_plane = m_scene.NearPlane();
     p.fov_y = m_scene.FovY();
     p.reset = m_upscaler_reset || !m_scene.HasHistory();
+    p.camera = &m_scene.Camera();
     m_last_upscale = now;
     if (!m_upscaler->Dispatch(p))
         return;

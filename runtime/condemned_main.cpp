@@ -9,6 +9,7 @@
 //   --show-draw N      present the logical render target as it is after draw N of each frame
 //   --scene-view V     present a scene buffer instead of the frame (runtime/gpu/scene_buffers.h):
 //                      depth, normals, motion or reprojection
+//   --no-streamline    do not load NVIDIA Streamline (DLSS) on an NVIDIA GPU
 //   --jitter           jitter the 3D scene as for a temporal upscaler, without one (to check the
 //                      jitter's cancellation with --scene-view reprojection)
 //   --check-frame N    at VdSwap N read back the presented frame and exit: 0 if it looks rendered
@@ -83,6 +84,7 @@ int main(int argc, char** argv)
 {
     // Options of the windowed runner only: removed before Runner::Load parses the rest.
     bool gpu_validation = false;
+    bool streamline = true;
     uint32_t trace_draw_frames = 0, trace_draw_first = 0;
     const char* shader_dump_dir = "";
     uint32_t show_resolve = 0, show_draw = 0;
@@ -111,6 +113,8 @@ int main(int argc, char** argv)
             show_resolve = uint32_t(strtoul(argv[i + 1], nullptr, 16)), consumed = 2;
         else if (strcmp(argv[i], "--show-draw") == 0 && i + 1 < argc)
             show_draw = uint32_t(strtoul(argv[i + 1], nullptr, 10)), consumed = 2;
+        else if (strcmp(argv[i], "--no-streamline") == 0)
+            streamline = false, consumed = 1;
         else if (strcmp(argv[i], "--jitter") == 0)
             jitter = true, consumed = 1;
         else if (strcmp(argv[i], "--scene-view") == 0 && i + 1 < argc)
@@ -178,7 +182,7 @@ int main(int argc, char** argv)
         Port::ResolveRenderSize(display_w, display_h);
     }
     Presenter presenter;
-    if (!presenter.Init(Port::Config::Get().render_width, Port::Config::Get().render_height, gpu_validation))
+    if (!presenter.Init(Port::Config::Get().render_width, Port::Config::Get().render_height, gpu_validation, streamline))
         return 5;
     if (!capture_seconds.empty())
         presenter.SetCaptures(capture_prefix, capture_seconds);

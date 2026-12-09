@@ -78,6 +78,8 @@ public:
     bool HasHistory() const { return m_has_history; }
     float NearPlane() const { return m_near_plane; }
     float FovY() const { return m_fov_y; }
+    // Of the last export: its camera's matrices and axes, without jitter.
+    const Rhi::UpscaleCamera& Camera() const { return m_camera; }
 
 private:
     enum Pass : uint8_t { kCopyDepth, kLinearDepth, kNormals, kMotion, kDebug, kPassCount };
@@ -102,5 +104,6 @@ private:
     bool m_exported_now = false;            // this frame
     bool m_has_history = false;
     float m_near_plane = 1.0f, m_fov_y = 1.0f;
+    Rhi::UpscaleCamera m_camera;
     uint32_t m_exports = 0;
 };
