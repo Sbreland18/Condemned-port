@@ -13,6 +13,9 @@ namespace Rhi
 
     // HLSL -> signed DXIL with dxcompiler.dll (d3d12_shader_compiler.cpp).
     bool CompileD3D12Shader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error);
+    // The same for another target profile, e.g. L"cs_6_5" (ray-tracing compute shaders).
+    bool CompileD3D12ShaderProfile(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& bytecode,
+                                   std::string& error);
 
     // Compiles the present pass's shaders (SDR and HDR10), for the present_shaders test.
     bool CompileD3D12PresentShaders(std::string& error);

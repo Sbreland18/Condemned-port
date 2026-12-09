@@ -25,4 +25,12 @@ namespace ObjectMotionShader
     // False with a reason if the HLSL is not in the shape the variant relies on (then the draw
     // keeps the original shader and gets the camera's motion).
     bool MakeVariant(const std::string& hlsl, bool pixel, std::string& out, std::string& error);
+
+    // Geometry capture variant of a translated vertex shader (scene_capture.h): the shader runs
+    // unchanged, then its position (after the viewport epilogue, which the capture draw sets
+    // to the identity, so the guest's clip position) is multiplied by g_ClipToWorld (b3
+    // space4, four float4 rows: clip to world relative to the eye, homogeneous) and divided by
+    // w. SV_Position then holds the vertex's eye-relative world position (w = 1), which stream
+    // output captures.
+    bool MakeCaptureVariant(const std::string& hlsl, std::string& out, std::string& error);
 }

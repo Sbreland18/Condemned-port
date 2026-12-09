@@ -153,6 +153,11 @@ namespace Rhi
         // A second colour target (Unknown: none), written without blending, all channels: the
         // per-object motion target (object_motion_shader.h). Bound with SetRenderTargets.
         Format second_format = Format::Unknown;
+        // Geometry capture for ray tracing (scene_capture.h): the vertex shader's SV_Position
+        // (float4) goes to the stream-output buffer (SetStreamOutput) as triangle-list vertices,
+        // 16 bytes each; nothing is rasterized and there is no pixel shader (pixel_shader may be
+        // null), no render target and no depth. Not stored in the pipeline cache.
+        bool stream_output = false;
     };
 
     class Pipeline
@@ -252,6 +257,52 @@ namespace Rhi
         virtual void MinRenderSize(uint32_t& width, uint32_t& height) const = 0;
         // Records the upscale into the current frame. False on failure (logged).
         virtual bool Dispatch(const UpscaleParams& params) = 0;
+    };
+
+    // Ray tracing (Phase 5, runtime/rt/): DXR 1.1, traced with inline ray queries from compute
+    // shaders. On a device without it RayTracingSupported is false and the calls below create
+    // nothing and record nothing; the raster path never needs any of it.
+    class AccelerationStructure
+    {
+    public:
+        virtual ~AccelerationStructure() = default;
+    };
+    // Non-indexed triangles: vertex_count float3 positions, each at the start of `stride` bytes
+    // from `offset` in `vertices`.
+    struct RayGeometry
+    {
+        Buffer* vertices = nullptr;
+        uint32_t offset = 0, vertex_count = 0, stride = 16;
+        bool opaque = true;
+    };
+    struct RayInstance
+    {
+        AccelerationStructure* blas = nullptr;
+        float transform[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}; // 3x4, row-major
+        uint32_t id = 0;     // InstanceID() in shaders (24 bits)
+        uint8_t mask = 0xFF; // InstanceInclusionMask
+    };
+    class ComputePipeline
+    {
+    public:
+        virtual ~ComputePipeline() = default;
+    };
+    // A compute dispatch's resources, as the shader declares them (compute shaders are HLSL
+    // compiled for shader model 6.5):
+    //   cbuffer at b0                          constants (copied into the frame's upload memory)
+    //   RaytracingAccelerationStructure t0     scene
+    //   ByteAddressBuffer t1, t2               buffers[0], buffers[1]
+    //   RWTexture2D<float4> u0                 output (a texture made with unordered_access)
+    //   Texture2D<float4> g_Textures[] : register(t0, space10), SamplerState g_Samplers[] :
+    //   register(s0, space11)                  the bindless textures and samplers (TextureIndex,
+    //                                          SamplerIndex)
+    struct ComputeBindings
+    {
+        const void* constants = nullptr;
+        uint32_t constants_size = 0;
+        AccelerationStructure* scene = nullptr;
+        Buffer* buffers[2] = {};
+        Texture* output = nullptr;
     };
 
     class Device
@@ -367,6 +418,47 @@ namespace Rhi
         virtual void SetLowLatency(LowLatencyMode mode) { (void)mode; }               // VERIFIED_NOOP: no low-latency SDK
         virtual void LatencySleep(uint64_t frame) { (void)frame; }                    // VERIFIED_NOOP: no low-latency SDK
         virtual void MarkLatency(LatencyMarker marker, uint64_t frame) { (void)marker, (void)frame; } // VERIFIED_NOOP: as above
+
+        // Ray tracing (see AccelerationStructure above). Stream output: a buffer the capture
+        // pipelines (PipelineDesc::stream_output) write to, also readable as RayGeometry and as
+        // a compute ByteAddressBuffer. SetStreamOutput binds it for the draws that follow (each
+        // draw's vertices after the previous draw's); reset starts again at offset 0; nullptr
+        // unbinds.
+        virtual bool RayTracingSupported() const { return false; }
+        virtual std::unique_ptr<Buffer> CreateStreamOutputBuffer(uint32_t size, const char* name)
+        {
+            (void)size, (void)name;
+            return nullptr;
+        }
+        virtual void SetStreamOutput(Buffer* buffer, bool reset) { (void)buffer, (void)reset; } // VERIFIED_NOOP: no ray tracing
+        virtual std::unique_ptr<AccelerationStructure> CreateAccelerationStructure(const char* name)
+        {
+            (void)name;
+            return nullptr;
+        }
+        // (Re)build, recorded into the current frame (PIX markers "BLAS build", "TLAS build").
+        // fast_build: rebuilt every frame (PREFER_FAST_BUILD) rather than built once and traced
+        // often (PREFER_FAST_TRACE). False on failure (logged).
+        virtual bool BuildBottomLevel(AccelerationStructure& blas, const std::vector<RayGeometry>& geometry, bool fast_build)
+        {
+            (void)blas, (void)geometry, (void)fast_build;
+            return false;
+        }
+        virtual bool BuildTopLevel(AccelerationStructure& tlas, const std::vector<RayInstance>& instances)
+        {
+            (void)tlas, (void)instances;
+            return false;
+        }
+        virtual std::unique_ptr<ComputePipeline> CreateComputePipeline(const std::string& hlsl, const char* name, std::string& error)
+        {
+            (void)hlsl, (void)name;
+            error = "no compute shaders on this device";
+            return nullptr;
+        }
+        virtual void Dispatch(ComputePipeline& pipeline, const ComputeBindings& bindings, uint32_t x, uint32_t y, uint32_t z)
+        {
+            (void)pipeline, (void)bindings, (void)x, (void)y, (void)z; // VERIFIED_NOOP: no compute pipelines
+        }
 
         // The GPU time of the last frame whose work has completed, in milliseconds (timestamps
         // at the start and end of the frame's command list); 0 if not known.

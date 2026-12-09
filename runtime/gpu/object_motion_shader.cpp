@@ -83,6 +83,31 @@ cbuffer PreviousVertexConstants : register(b3, space4)
         }
     }
 
+    bool MakeCaptureVariant(const std::string& hlsl, std::string& out, std::string& error)
+    {
+        EntryPoint e;
+        if (!Split(hlsl, "[shader(\"vertex\")]", e, error))
+            return false;
+        if (!Has(e, "oPos", true))
+        {
+            error = "no oPos output";
+            return false;
+        }
+        std::string args;
+        for (const auto& p : e.list)
+            args += (args.empty() ? "" : ", ") + p.name;
+        out = e.prefix;
+        out += "void xenosMainCapture(" + e.params + ")\n{" + e.body + "\n";
+        out += "cbuffer CaptureConstants : register(b3, space4)\n{\n    float4 g_ClipToWorld[4];\n};\n";
+        out += "#ifndef __spirv__\n[shader(\"vertex\")]\n#endif\n";
+        out += "void main(" + e.params + ")\n{\n";
+        out += "\txenosMainCapture(" + args + ");\n";
+        out += "\tfloat4 p = float4(dot(g_ClipToWorld[0], oPos), dot(g_ClipToWorld[1], oPos), dot(g_ClipToWorld[2], oPos), "
+               "dot(g_ClipToWorld[3], oPos));\n";
+        out += "\toPos = float4(p.xyz / p.w, 1.0);\n}\n";
+        return true;
+    }
+
     bool MakeVariant(const std::string& hlsl, bool pixel, std::string& out, std::string& error)
     {
         EntryPoint e;

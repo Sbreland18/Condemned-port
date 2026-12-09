@@ -56,6 +56,9 @@ public:
     };
     // Parses a --scene-view value: off, depth, normals, motion, reprojection, objects.
     static bool ParseDebugView(const char* text, DebugView& out);
+    // Clip space to world space relative to the eye (inverse of the camera's world_to_clip,
+    // in double, then T(-eye); row-major, column vectors). False if the matrix is singular.
+    static bool ClipToEyeRelativeWorld(const Video::SceneCamera& camera, float (&out)[16]);
 
     explicit SceneBuffers(Rhi::Device* device) : m_device(device) {}
     void SetDebugView(DebugView view) { m_debug_view = view; }

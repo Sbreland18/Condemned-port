@@ -186,6 +186,12 @@ if(CONDEMNED_RHI_D3D12)
     target_include_directories(CondemnedGpu SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
     target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuD3D12 CondemnedImGui)
 
+    # Ray tracing / path tracing (Phase 5): uses the renderer only through the RHI and the scene
+    # capture interface (gpu/scene_capture.h); the renderer does not depend on it.
+    add_library(CondemnedRt STATIC rt/rt_scene.cpp)
+    target_include_directories(CondemnedRt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/rt")
+    target_link_libraries(CondemnedRt PUBLIC CondemnedGpu)
+
     # Host input (SDL3): gamepads, keyboard and mouse behind Kernel::InputProvider.
     add_library(CondemnedInput STATIC input/bindings.cpp input/host_input.cpp)
     target_include_directories(CondemnedInput PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/input")
@@ -214,7 +220,7 @@ if(CONDEMNED_RHI_D3D12)
     target_link_libraries(CondemnedPatches PRIVATE CondemnedKernel winmm)
 
     add_executable(Condemned condemned_main.cpp)
-    target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedInput CondemnedAudio CondemnedPatches)
+    target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedRt CondemnedInput CondemnedAudio CondemnedPatches)
     # The DirectX Shader Compiler (Microsoft-signed binaries from the XenosRecomp submodule)
     # is loaded at run time from the executable's folder.
     add_custom_command(TARGET Condemned POST_BUILD

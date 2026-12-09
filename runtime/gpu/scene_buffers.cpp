@@ -206,6 +206,19 @@ float4 main(float4 pos : SV_Position) : SV_Target
         return true;
     }
 
+    bool ClipToRelWorld(const Video::SceneCamera& camera, Matrix rel)
+    {
+        Matrix world_to_clip, clip_to_world;
+        Load(camera.world_to_clip, world_to_clip);
+        if (!Invert(world_to_clip, clip_to_world))
+            return false;
+        std::memcpy(rel, clip_to_world, sizeof(Matrix));
+        for (int r = 0; r < 3; ++r)
+            for (int k = 0; k < 4; ++k)
+                rel[r * 4 + k] -= double(camera.eye[r]) * clip_to_world[12 + k];
+        return true;
+    }
+
     struct PassConstants
     {
         float clip_to_rel_world[16];
@@ -229,6 +242,15 @@ float4 main(float4 pos : SV_Position) : SV_Target
         c.size[2] = 1.0f / c.size[0];
         c.size[3] = 1.0f / c.size[1];
     }
+}
+
+bool SceneBuffers::ClipToEyeRelativeWorld(const Video::SceneCamera& camera, float (&out)[16])
+{
+    Matrix rel;
+    if (!ClipToRelWorld(camera, rel))
+        return false;
+    Store(rel, out);
+    return true;
 }
 
 bool SceneBuffers::ParseDebugView(const char* text, DebugView& out)

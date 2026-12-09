@@ -7,6 +7,7 @@
 #include "log.h"
 
 #include <mutex>
+#include <string>
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -55,6 +56,12 @@ namespace
 
 bool Rhi::CompileD3D12Shader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error)
 {
+    return CompileD3D12ShaderProfile(hlsl, pixel ? L"ps_6_0" : L"vs_6_0", bytecode, error);
+}
+
+bool Rhi::CompileD3D12ShaderProfile(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& bytecode,
+                                    std::string& error)
+{
     bytecode.clear();
     if (!LoadCompiler())
     {
@@ -65,8 +72,9 @@ bool Rhi::CompileD3D12Shader(const std::string& hlsl, bool pixel, std::vector<ui
     source.Ptr = hlsl.data();
     source.Size = hlsl.size();
     source.Encoding = DXC_CP_UTF8;
+    const std::wstring target = std::wstring(L"-T ") + profile;
     const wchar_t* args[] = {
-        pixel ? L"-T ps_6_0" : L"-T vs_6_0",
+        target.c_str(),
         L"-HV 2021",
         L"-all-resources-bound",
         L"-Wno-ignored-attributes",

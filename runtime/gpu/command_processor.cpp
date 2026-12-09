@@ -397,6 +397,7 @@ void CommandProcessor::TraceDraw(uint32_t opcode, const uint32_t* data, uint32_t
 void CommandProcessor::EndFrame(uint64_t swap_index)
 {
     m_present = m_scene.EndFrame(swap_index, m_front, m_jittered ? m_jitter : nullptr);
+    EndCaptureFrame(swap_index);
     EndObjectFrame();
     if (!m_jittered)
         m_upscaler_reset = true; // a frame without the 3D scene: the next one starts afresh

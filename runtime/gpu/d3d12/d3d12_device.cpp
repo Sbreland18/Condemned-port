@@ -329,6 +329,7 @@ float4 main(V i) : SV_Target
         Rhi::TextureKind kind = Rhi::TextureKind::Texture2D;
         int32_t rtv = -1;
         int32_t dsv = -1;
+        int32_t uav = -1;                                     // compute output view (heap slot), made on first use
         std::vector<std::pair<Rhi::Swizzle, uint32_t>> views; // bindless SRV indices
         std::weak_ptr<D3D12Device*> owner;                     // expires with the device
     };
@@ -341,6 +342,7 @@ float4 main(V i) : SV_Target
         ComPtr<ID3D12Resource> resource;
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
         uint32_t size = 0;
+        bool stream_output = false; // CreateStreamOutputBuffer: the filled-size counter is at offset size
     };
 
     class D3D12Pipeline final : public Rhi::Pipeline
@@ -348,6 +350,36 @@ float4 main(V i) : SV_Target
     public:
         ComPtr<ID3D12PipelineState> state;
         D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        bool stream_output = false;
+    };
+
+    // Ray tracing (rhi.h): an acceleration structure's buffer and its build scratch, grown as
+    // needed (the old ones are kept until the GPU is done with them).
+    class D3D12AccelerationStructure final : public Rhi::AccelerationStructure
+    {
+    public:
+        ComPtr<ID3D12Resource> buffer, scratch;
+        uint64_t buffer_size = 0, scratch_size = 0;
+        std::wstring name;
+    };
+
+    class D3D12ComputePipeline final : public Rhi::ComputePipeline
+    {
+    public:
+        ComPtr<ID3D12PipelineState> state;
+    };
+
+    // Compute root parameters (Rhi::ComputeBindings).
+    enum ComputeRootParameter : UINT
+    {
+        kComputeConstants, // b0
+        kComputeScene,     // t0 (root SRV: the TLAS)
+        kComputeBuffer0,   // t1 (root SRV: raw buffer)
+        kComputeBuffer1,   // t2
+        kComputeOutput,    // u0 (table, one UAV)
+        kComputeTextures,  // t0 space10 (table, bindless)
+        kComputeSamplers,  // s0 space11 (table, bindless)
+        kComputeRootParameterCount
     };
 
     class D3D12Device final : public Rhi::Device
@@ -513,6 +545,7 @@ float4 main(V i) : SV_Target
             if (m_fence_event == nullptr || !CreateBackBufferViews() || !CreateRootSignature() || !CreateDefaults() ||
                 !CreateBlitPipeline())
                 return false;
+            InitRayTracing();
             m_width = width;
             m_height = height;
             LOG_GPU(INFO, "D3D12 device on \"%s\": %ux%u, %u back buffers", m_adapter_name.c_str(), width, height,
@@ -1264,6 +1297,343 @@ float4 main(V i) : SV_Target
                 std::filesystem::remove(temp, ec);
         }
 
+        // --- Ray tracing (rhi.h) ---
+
+        void InitRayTracing()
+        {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
+            if (FAILED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))) ||
+                o5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 || FAILED(m_device.As(&m_device5)) || FAILED(m_list.As(&m_list4)))
+            {
+                LOG_GPU(INFO, "D3D12: no DXR 1.1 (ray tracing tier %d): ray tracing is off", int(o5.RaytracingTier));
+                m_device5.Reset();
+                m_list4.Reset();
+                return;
+            }
+            D3D12_DESCRIPTOR_RANGE ranges[3]{};
+            ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+            ranges[0].NumDescriptors = 1;
+            ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+            ranges[1].NumDescriptors = UINT_MAX;
+            ranges[1].RegisterSpace = 10;
+            ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+            ranges[2].NumDescriptors = UINT_MAX;
+            ranges[2].RegisterSpace = 11;
+            D3D12_ROOT_PARAMETER params[kComputeRootParameterCount]{};
+            params[kComputeConstants].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            for (UINT i = 0; i < 3; i++)
+            {
+                params[kComputeScene + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+                params[kComputeScene + i].Descriptor.ShaderRegister = i;
+            }
+            for (UINT i = 0; i < 3; i++)
+            {
+                params[kComputeOutput + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                params[kComputeOutput + i].DescriptorTable.NumDescriptorRanges = 1;
+                params[kComputeOutput + i].DescriptorTable.pDescriptorRanges = &ranges[i];
+            }
+            D3D12_ROOT_SIGNATURE_DESC rs{};
+            rs.NumParameters = kComputeRootParameterCount;
+            rs.pParameters = params;
+            ComPtr<ID3DBlob> blob, errors;
+            if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+                !Check(m_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&m_compute_root)),
+                       "CreateRootSignature (compute)"))
+            {
+                LOG_GPU(ERROR, "D3D12: compute root signature failed: %s; ray tracing is off",
+                        errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
+                m_device5.Reset();
+                m_list4.Reset();
+                return;
+            }
+            LOG_GPU(INFO, "D3D12: DXR ray tracing tier %d.%d available", int(o5.RaytracingTier) / 10, int(o5.RaytracingTier) % 10);
+        }
+
+        bool RayTracingSupported() const override { return m_device5 != nullptr; }
+
+        std::unique_ptr<Rhi::Pipeline> CreateStreamOutputPipeline(const Rhi::PipelineDesc& desc)
+        {
+            auto p = std::make_unique<D3D12Pipeline>();
+            p->stream_output = true;
+            std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+            for (const auto& e : desc.elements)
+                elements.push_back({"TEXCOORD", e.semantic_index, ToDxgi(e.format), e.slot, e.offset,
+                                    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
+            const D3D12_SO_DECLARATION_ENTRY entry{0, "SV_Position", 0, 0, 4, 0};
+            const UINT stride = 16;
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = m_root_signature.Get();
+            pd.VS = {desc.vertex_shader->data(), desc.vertex_shader->size()};
+            pd.StreamOutput.pSODeclaration = &entry;
+            pd.StreamOutput.NumEntries = 1;
+            pd.StreamOutput.pBufferStrides = &stride;
+            pd.StreamOutput.NumStrides = 1;
+            pd.StreamOutput.RasterizedStream = D3D12_SO_NO_RASTERIZED_STREAM;
+            pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 0;
+            pd.SampleMask = UINT_MAX;
+            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pd.RasterizerState.DepthClipEnable = TRUE;
+            pd.InputLayout = {elements.data(), UINT(elements.size())};
+            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            p->topology = desc.topology == Rhi::Topology::TriangleStrip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+                                                                        : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            pd.SampleDesc.Count = 1;
+            if (!Check(m_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&p->state)), "CreateGraphicsPipelineState (stream output)"))
+            {
+                DrainDebugMessages();
+                return nullptr;
+            }
+            return p;
+        }
+
+        std::unique_ptr<Rhi::Buffer> CreateStreamOutputBuffer(uint32_t size, const char* name) override
+        {
+            if (m_device5 == nullptr)
+                return nullptr;
+            auto b = std::make_unique<D3D12Buffer>();
+            b->size = (size + 15) & ~15u;
+            b->stream_output = true;
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            const D3D12_RESOURCE_DESC rd = BufferDesc(uint64_t(b->size) + 16); // + the filled-size counter
+            if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                         IID_PPV_ARGS(&b->resource)),
+                       "CreateCommittedResource (stream output)"))
+                return nullptr;
+            b->resource->SetName(Widen(name).c_str());
+            return b;
+        }
+
+        void SetStreamOutput(Rhi::Buffer* buffer, bool reset) override
+        {
+            if (m_device5 == nullptr || !EnsureOpen())
+                return;
+            auto* b = static_cast<D3D12Buffer*>(buffer);
+            if (b == nullptr || !b->stream_output)
+            {
+                if (m_stream_output != nullptr)
+                    m_list->SOSetTargets(0, 0, nullptr);
+                m_stream_output = nullptr;
+                return;
+            }
+            if (reset)
+            {
+                // The counter (u64 at offset size) back to 0: the next draw writes from offset 0.
+                Upload u;
+                if (!Allocate(16, 16, u))
+                    return;
+                memset(u.cpu, 0, 16);
+                Use(*b, D3D12_RESOURCE_STATE_COPY_DEST);
+                m_list->CopyBufferRegion(b->resource.Get(), b->size, u.resource, u.offset, 16);
+            }
+            Use(*b, D3D12_RESOURCE_STATE_STREAM_OUT);
+            const D3D12_GPU_VIRTUAL_ADDRESS base = b->resource->GetGPUVirtualAddress();
+            const D3D12_STREAM_OUTPUT_BUFFER_VIEW view{base, b->size, base + b->size};
+            m_list->SOSetTargets(0, 1, &view);
+            m_stream_output = b;
+        }
+
+        std::unique_ptr<Rhi::AccelerationStructure> CreateAccelerationStructure(const char* name) override
+        {
+            if (m_device5 == nullptr)
+                return nullptr;
+            auto a = std::make_unique<D3D12AccelerationStructure>();
+            a->name = Widen(name);
+            return a;
+        }
+
+        // Grows a default-heap buffer for an acceleration structure or its scratch.
+        bool EnsureRayBuffer(ComPtr<ID3D12Resource>& buffer, uint64_t& size, uint64_t needed, D3D12_RESOURCE_STATES state,
+                             const std::wstring& name)
+        {
+            if (buffer != nullptr && size >= needed)
+                return true;
+            RetireResource(std::move(buffer));
+            const uint64_t grown = std::max<uint64_t>(needed + needed / 4, 64 * 1024);
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rd = BufferDesc(grown);
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&buffer)),
+                       "CreateCommittedResource (acceleration structure)"))
+            {
+                size = 0;
+                return false;
+            }
+            buffer->SetName(name.c_str());
+            size = grown;
+            return true;
+        }
+
+        bool BuildAccelerationStructure(D3D12AccelerationStructure& a, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& inputs)
+        {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
+            m_device5->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
+            if (info.ResultDataMaxSizeInBytes == 0 ||
+                !EnsureRayBuffer(a.buffer, a.buffer_size, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                                 a.name) ||
+                !EnsureRayBuffer(a.scratch, a.scratch_size, info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                 a.name + L" scratch"))
+                return false;
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+            build.Inputs = inputs;
+            build.DestAccelerationStructureData = a.buffer->GetGPUVirtualAddress();
+            build.ScratchAccelerationStructureData = a.scratch->GetGPUVirtualAddress();
+            m_list4->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+            // The structure is read by the next build (TLAS) or trace only after this one ends.
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            b.UAV.pResource = a.buffer.Get();
+            m_list->ResourceBarrier(1, &b);
+            return true;
+        }
+
+        bool BuildBottomLevel(Rhi::AccelerationStructure& blas, const std::vector<Rhi::RayGeometry>& geometry, bool fast_build) override
+        {
+            if (m_device5 == nullptr || geometry.empty() || !EnsureOpen())
+                return false;
+            PIXScopedEvent event(m_list.Get(), "BLAS build");
+            std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> descs;
+            for (const auto& g : geometry)
+            {
+                auto* b = static_cast<D3D12Buffer*>(g.vertices);
+                if (b == nullptr || g.vertex_count < 3)
+                    continue;
+                Use(*b, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                D3D12_RAYTRACING_GEOMETRY_DESC d{};
+                d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                d.Flags = g.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+                d.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                d.Triangles.VertexCount = g.vertex_count - g.vertex_count % 3;
+                d.Triangles.VertexBuffer.StartAddress = b->resource->GetGPUVirtualAddress() + g.offset;
+                d.Triangles.VertexBuffer.StrideInBytes = g.stride;
+                descs.push_back(d);
+            }
+            if (descs.empty())
+                return false;
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+            inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+            inputs.Flags = fast_build ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                                      : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            inputs.NumDescs = UINT(descs.size());
+            inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            inputs.pGeometryDescs = descs.data();
+            return BuildAccelerationStructure(static_cast<D3D12AccelerationStructure&>(blas), inputs);
+        }
+
+        bool BuildTopLevel(Rhi::AccelerationStructure& tlas, const std::vector<Rhi::RayInstance>& instances) override
+        {
+            if (m_device5 == nullptr || instances.empty() || !EnsureOpen())
+                return false;
+            PIXScopedEvent event(m_list.Get(), "TLAS build");
+            Upload u;
+            const uint32_t bytes = uint32_t(instances.size() * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+            if (!Allocate(bytes, D3D12_RAYTRACING_INSTANCE_DESCS_BYTE_ALIGNMENT, u))
+                return false;
+            auto* out = reinterpret_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(u.cpu);
+            UINT n = 0;
+            for (const auto& i : instances)
+            {
+                auto* blas = static_cast<D3D12AccelerationStructure*>(i.blas);
+                if (blas == nullptr || blas->buffer == nullptr)
+                    continue;
+                D3D12_RAYTRACING_INSTANCE_DESC d{};
+                memcpy(d.Transform, i.transform, sizeof(d.Transform));
+                d.InstanceID = i.id & 0xFFFFFF;
+                d.InstanceMask = i.mask;
+                d.AccelerationStructure = blas->buffer->GetGPUVirtualAddress();
+                out[n++] = d;
+            }
+            if (n == 0)
+                return false;
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+            inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            inputs.NumDescs = n;
+            inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            inputs.InstanceDescs = u.gpu;
+            return BuildAccelerationStructure(static_cast<D3D12AccelerationStructure&>(tlas), inputs);
+        }
+
+        std::unique_ptr<Rhi::ComputePipeline> CreateComputePipeline(const std::string& hlsl, const char* name, std::string& error) override
+        {
+            if (m_compute_root == nullptr)
+            {
+                error = "no ray tracing on this device";
+                return nullptr;
+            }
+            std::vector<uint8_t> bytecode;
+            if (!Rhi::CompileD3D12ShaderProfile(hlsl, L"cs_6_5", bytecode, error))
+                return nullptr;
+            auto p = std::make_unique<D3D12ComputePipeline>();
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = m_compute_root.Get();
+            pd.CS = {bytecode.data(), bytecode.size()};
+            if (!Check(m_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&p->state)), "CreateComputePipelineState"))
+            {
+                error = "CreateComputePipelineState failed";
+                return nullptr;
+            }
+            p->state->SetName(Widen(name).c_str());
+            return p;
+        }
+
+        void Dispatch(Rhi::ComputePipeline& pipeline, const Rhi::ComputeBindings& bindings, uint32_t x, uint32_t y, uint32_t z) override
+        {
+            if (m_compute_root == nullptr || !EnsureOpen())
+                return;
+            TransitionPending();
+            m_list->SetComputeRootSignature(m_compute_root.Get());
+            if (bindings.constants_size != 0)
+            {
+                Upload u;
+                if (!Allocate(bindings.constants_size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, u))
+                    return;
+                memcpy(u.cpu, bindings.constants, bindings.constants_size);
+                m_list->SetComputeRootConstantBufferView(kComputeConstants, u.gpu);
+            }
+            else
+                m_list->SetComputeRootConstantBufferView(kComputeConstants, m_frames[m_frame_slot].upload_gpu);
+            auto* scene = static_cast<D3D12AccelerationStructure*>(bindings.scene);
+            // A root SRV needs an address: an absent scene or buffer reads the upload ring (never traced / read
+            // by a shader that checks its constants first).
+            const D3D12_GPU_VIRTUAL_ADDRESS fallback = m_frames[m_frame_slot].upload_gpu;
+            m_list->SetComputeRootShaderResourceView(kComputeScene, scene != nullptr && scene->buffer != nullptr
+                                                                         ? scene->buffer->GetGPUVirtualAddress()
+                                                                         : fallback);
+            for (UINT i = 0; i < 2; i++)
+            {
+                auto* b = static_cast<D3D12Buffer*>(bindings.buffers[i]);
+                if (b != nullptr)
+                    Use(*b, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                m_list->SetComputeRootShaderResourceView(kComputeBuffer0 + i, b != nullptr ? b->resource->GetGPUVirtualAddress() : fallback);
+            }
+            const D3D12_GPU_DESCRIPTOR_HANDLE heap = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
+            if (auto* out = static_cast<D3D12Texture*>(bindings.output); out != nullptr)
+            {
+                if (out->uav < 0)
+                {
+                    if (m_srv_next >= kShaderViewCount - kOverlayViewCount && m_free_srv.empty())
+                    {
+                        LOG_GPU(ERROR, "D3D12: out of descriptor slots for a compute output");
+                        return;
+                    }
+                    out->uav = TakeFree(m_free_srv, m_srv_next);
+                    m_device->CreateUnorderedAccessView(out->resource.Get(), nullptr, nullptr, CpuHandle(m_srv_heap.Get(), m_srv_size, uint32_t(out->uav)));
+                }
+                Use(*out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                m_list->SetComputeRootDescriptorTable(kComputeOutput, {heap.ptr + uint64_t(out->uav) * m_srv_size});
+            }
+            else
+                m_list->SetComputeRootDescriptorTable(kComputeOutput, heap);
+            m_list->SetComputeRootDescriptorTable(kComputeTextures, heap);
+            m_list->SetComputeRootDescriptorTable(kComputeSamplers, m_sampler_heap->GetGPUDescriptorHandleForHeapStart());
+            m_list->SetPipelineState(static_cast<D3D12ComputePipeline&>(pipeline).state.Get());
+            m_list->Dispatch(x, y, z);
+            m_current_pipeline = nullptr; // the next draw sets its graphics pipeline again
+        }
+
         void SetColorMatrix(const float* matrix) override
         {
             std::memset(m_color, 0, sizeof(m_color));
@@ -1547,6 +1917,8 @@ float4 main(V i) : SV_Target
 
         std::unique_ptr<Rhi::Pipeline> CreatePipeline(const Rhi::PipelineDesc& desc) override
         {
+            if (desc.stream_output)
+                return CreateStreamOutputPipeline(desc);
             auto p = std::make_unique<D3D12Pipeline>();
             std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
             for (const auto& e : desc.elements)
@@ -1643,8 +2015,9 @@ float4 main(V i) : SV_Target
                 XXH3_state_t* state = XXH3_createState();
                 XXH3_64bits_reset(state);
                 // The root signature (cached pipelines are only valid with the one they were
-                // made with): 2 since the b3 previous-constants parameter.
-                const uint32_t root_signature_version = 2;
+                // made with): 2 since the b3 previous-constants parameter, 3 since stream output
+                // is allowed.
+                const uint32_t root_signature_version = 3;
                 XXH3_64bits_update(state, &root_signature_version, sizeof(root_signature_version));
                 XXH3_64bits_update(state, desc.vertex_shader->data(), desc.vertex_shader->size());
                 XXH3_64bits_update(state, desc.pixel_shader->data(), desc.pixel_shader->size());
@@ -1853,6 +2226,19 @@ float4 main(V i) : SV_Target
                 r.srv.push_back(index);
             r.rtv = t.rtv;
             r.dsv = t.dsv;
+            if (t.uav >= 0)
+                r.srv.push_back(uint32_t(t.uav));
+            m_retired.push_back(std::move(r));
+        }
+
+        // A buffer resource the GPU may still use (a grown acceleration structure's old one).
+        void RetireResource(ComPtr<ID3D12Resource> resource)
+        {
+            if (resource == nullptr)
+                return;
+            Retired r;
+            r.fence_value = m_fence_counter + 1;
+            r.resource = std::move(resource);
             m_retired.push_back(std::move(r));
         }
 
@@ -2004,7 +2390,22 @@ float4 main(V i) : SV_Target
 
         bool PrepareDraw()
         {
-            if (!EnsureOpen() || m_current_rt == nullptr || m_current_pipeline == nullptr)
+            if (!EnsureOpen() || m_current_pipeline == nullptr)
+                return false;
+            if (m_current_pipeline->stream_output)
+            {
+                // Capture draw: vertex shader and stream output only.
+                if (m_stream_output == nullptr)
+                    return false;
+                TransitionPending();
+                m_list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+                m_list->RSSetViewports(1, &m_viewport);
+                m_list->RSSetScissorRects(1, &m_scissor);
+                m_list->SetPipelineState(m_current_pipeline->state.Get());
+                m_list->IASetPrimitiveTopology(m_current_pipeline->topology);
+                return true;
+            }
+            if (m_current_rt == nullptr)
                 return false;
             TransitionPending();
             Use(*m_current_rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2206,7 +2607,8 @@ float4 main(V i) : SV_Target
             params[kRootPreviousConstants].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             rs.NumParameters = kRootParameterCount;
             rs.pParameters = params;
-            rs.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+            // Stream output: the ray-tracing geometry capture (PipelineDesc::stream_output).
+            rs.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
             ComPtr<ID3DBlob> blob, errors;
             if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)))
             {
@@ -2506,6 +2908,12 @@ float4 main(V i) : SV_Target
         uint32_t m_rtv_next = 0, m_srv_next = 0;
         std::vector<std::pair<Rhi::SamplerDesc, uint32_t>> m_samplers;
         ComPtr<ID3D12RootSignature> m_root_signature;
+        // Ray tracing (InitRayTracing): DXR 1.1 interfaces, the compute root signature, the bound
+        // stream-output buffer (SetStreamOutput).
+        ComPtr<ID3D12Device5> m_device5;
+        ComPtr<ID3D12GraphicsCommandList4> m_list4;
+        ComPtr<ID3D12RootSignature> m_compute_root;
+        D3D12Buffer* m_stream_output = nullptr;
         ComPtr<ID3D12PipelineState> m_blit;
         std::unique_ptr<Rhi::Texture> m_black;
         uint32_t m_linear_clamp = 0;

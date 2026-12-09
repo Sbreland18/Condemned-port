@@ -9,6 +9,9 @@
 //   --show-draw N      present the logical render target as it is after draw N of each frame
 //   --scene-view V     present a scene buffer instead of the frame (runtime/gpu/scene_buffers.h):
 //                      depth, normals, motion, reprojection or objects (per-object motion)
+//   --rt-view V        ray tracing (Phase 5): capture the scene geometry, build its acceleration
+//                      structures and present a traced view of them instead of the frame
+//                      (runtime/rt/rt_scene.h): normals, depth or draws
 //   --no-streamline    do not load NVIDIA Streamline (DLSS) on an NVIDIA GPU
 //   --jitter           jitter the 3D scene as for a temporal upscaler, without one (to check the
 //                      jitter's cancellation with --scene-view reprojection)
@@ -33,6 +36,7 @@
 #include "shader_prebuild.h"
 #include "log.h"
 #include "presenter.h"
+#include "rt_scene.h"
 #include "runner.h"
 #include "host_audio.h"
 #include "port_config.h"
@@ -95,6 +99,7 @@ int main(int argc, char** argv)
     const char* shader_dump_dir = "";
     uint32_t show_resolve = 0, show_draw = 0;
     SceneBuffers::DebugView scene_view = SceneBuffers::DebugView::Off;
+    RtScene::DebugView rt_view = RtScene::DebugView::Off;
     bool jitter = false;
     bool object_motion = true;
     uint64_t check_frame = 0;
@@ -138,6 +143,12 @@ int main(int argc, char** argv)
         {
             if (!SceneBuffers::ParseDebugView(argv[i + 1], scene_view))
                 LOG_GPU(WARN, "--scene-view %s: not off, depth, normals, motion or reprojection; ignored", argv[i + 1]);
+            consumed = 2;
+        }
+        else if (strcmp(argv[i], "--rt-view") == 0 && i + 1 < argc)
+        {
+            if (!RtScene::ParseDebugView(argv[i + 1], rt_view))
+                LOG_RT(WARN, "--rt-view %s: not off, normals, depth or draws; ignored", argv[i + 1]);
             consumed = 2;
         }
         else if (strcmp(argv[i], "--mute") == 0)
@@ -224,6 +235,18 @@ int main(int argc, char** argv)
     command_processor.SetShowResolve(show_resolve);
     command_processor.SetShowDraw(show_draw);
     command_processor.SetSceneDebugView(scene_view);
+    // Ray tracing: only when asked for, and only on a device that has it.
+    RtScene rt_scene(presenter.GetDevice());
+    if (rt_view != RtScene::DebugView::Off)
+    {
+        if (rt_scene.Available())
+        {
+            rt_scene.SetDebugView(rt_view);
+            command_processor.SetSceneObserver(&rt_scene);
+        }
+        else
+            LOG_RT(WARN, "--rt-view: this device has no ray tracing (DXR 1.1); ignored");
+    }
     command_processor.SetJitter(jitter);
     command_processor.SetObjectMotion(object_motion);
     command_processor.IndexImageShaders();

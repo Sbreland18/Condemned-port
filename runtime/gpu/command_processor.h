@@ -12,6 +12,7 @@
 #include "kernel_video.h"
 #include "rhi.h"
 #include "scene_buffers.h"
+#include "scene_capture.h"
 #include "worker_pool.h"
 #include "xenos_shader.h"
 
@@ -53,6 +54,9 @@ public:
     // Per-object motion vectors (on unless --no-object-motion; docs/phase4-modern.md
     // "Per-object motion vectors"). Only scene draws use them: with an upscaler or --jitter.
     void SetObjectMotion(bool on) { m_object_motion = on; }
+    // Ray tracing (scene_capture.h): the observer gets each frame's scene geometry; nullptr
+    // (the default) captures nothing.
+    void SetSceneObserver(SceneObserver* observer) { m_observer = observer; }
 
     // Index the shader containers in the loaded xex image (call after loading the title).
     void IndexImageShaders();
@@ -278,6 +282,7 @@ private:
     // across the whole width yet, i.e. before post-processing and the HUD.
     bool JitterDraw(uint32_t prim) const;
     bool SceneDraw() const; // JitterDraw without the primitive test
+    bool SceneCameraDraw() const; // SceneDraw whether or not jitter or an upscaler is on
     void NoteSceneColourResolve(uint32_t base, int32_t left, int32_t right);
     bool m_jitter_on = false;          // --jitter (also on while an upscaler is)
     uint32_t m_jitter_index = 0;
@@ -361,4 +366,23 @@ private:
     std::unordered_map<uint64_t, uint32_t> m_draw_occurrences; // this frame, per key without occurrence
     uint32_t m_object_draws = 0, m_object_matched = 0;          // this frame
     uint64_t m_object_frames = 0;
+
+    // Scene geometry capture for ray tracing (scene_capture.h). The capture variants of the
+    // vertex shaders by the original's compiled shader, their pipelines (by shader, layout and
+    // topology), the draws captured this frame (keys), and the frame being collected.
+    void CaptureDraw(const Geometry& g, const CompiledShader& vs, uint32_t prim, const uint32_t* vs_constants,
+                     const uint32_t* shared, bool alpha_test);
+    void EndCaptureFrame(uint64_t swap_index);
+    static constexpr uint32_t kCaptureBytes = 64u << 20; // 4M vertices
+    SceneObserver* m_observer = nullptr;
+    std::unique_ptr<Rhi::Buffer> m_capture_buffer;
+    bool m_capture_failed = false;
+    std::unordered_map<const CompiledShader*, CompiledShader> m_capture_shaders;
+    std::unordered_map<std::string, std::unique_ptr<Rhi::Pipeline>> m_capture_pipelines;
+    std::unordered_map<uint64_t, uint32_t> m_capture_keys; // this frame
+    CapturedScene m_captured;
+    bool m_capture_started = false; // this frame: the camera is known and the buffer bound once
+    bool m_capture_camera = false;  // and it is usable
+    uint32_t m_capture_skipped = 0; // this frame: draws left out (buffer full)
+    uint64_t m_capture_frames = 0;
 };

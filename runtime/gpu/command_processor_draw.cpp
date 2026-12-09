@@ -1153,6 +1153,10 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     else
         m_device->Draw(g.count, g.base_vertex);
     m_frame.rendered++;
+    // Ray tracing: opaque scene geometry (scene_capture.h).
+    if (m_observer != nullptr && g.gpu && (prim == 0x04 || prim == 0x06) && desc.depth_write && !desc.blend &&
+        (scene_draw || SceneCameraDraw()))
+        CaptureDraw(g, vs, prim, vs_constants, shared, (spec & 2) != 0);
     if (m_show_draw != 0 && m_draw_in_frame == m_show_draw)
     {
         if (m_draw_snapshot == nullptr)
@@ -1567,9 +1571,14 @@ bool CommandProcessor::JitterDraw(uint32_t prim) const
 
 bool CommandProcessor::SceneDraw() const
 {
+    return (m_jitter_on || m_upscaler != nullptr) && SceneCameraDraw();
+}
+
+bool CommandProcessor::SceneCameraDraw() const
+{
     // PA_SC_WINDOW_SCISSOR_TL/BR y (bits 16-29), logical coordinates as in RenderDraw.
     const uint32_t top = (R(Reg::PA_SC_WINDOW_SCISSOR_TL) >> 16) & 0x3FFF, bottom = (R(Reg::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x3FFF;
-    if (!(m_jitter_on || m_upscaler != nullptr) || m_scene_resolved || top != 0 || bottom < RenderHeight())
+    if (m_scene_resolved || top != 0 || bottom < RenderHeight())
         return false;
     if (m_scene_camera < 0)
     {
@@ -1641,6 +1650,141 @@ const CommandProcessor::CompiledShader* CommandProcessor::GetMotionShader(bool p
         }
     }
     return c.ok ? &c : nullptr;
+}
+
+void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, uint32_t prim, const uint32_t* vs_constants,
+                                   const uint32_t* shared, bool alpha_test)
+{
+    if (m_capture_failed)
+        return;
+    if (!m_capture_started)
+    {
+        m_capture_started = true;
+        m_captured.draws.clear();
+        m_captured.vertex_count = 0;
+        m_capture_keys.clear();
+        m_capture_skipped = 0;
+        m_capture_camera = Video::GetSceneCamera(m_last_swap + 1, m_captured.camera) &&
+                           SceneBuffers::ClipToEyeRelativeWorld(m_captured.camera, m_captured.clip_to_world);
+        if (m_capture_camera && m_capture_buffer == nullptr)
+        {
+            m_capture_buffer = m_device->CreateStreamOutputBuffer(kCaptureBytes, "ray tracing geometry capture");
+            if (m_capture_buffer == nullptr)
+            {
+                LOG_GPU(WARN, "Scene capture: no stream-output buffer (no ray tracing on this device): nothing is captured");
+                m_capture_failed = true;
+                return;
+            }
+        }
+    }
+    if (!m_capture_camera)
+        return;
+    // Triangles stream output writes: lists as they are, strips as one triangle per vertex
+    // after the second (no strip cuts: the renderer has no primitive reset).
+    const uint32_t vertices = prim == 0x04 ? g.count - g.count % 3 : g.count >= 3 ? (g.count - 2) * 3 : 0;
+    if (vertices == 0)
+        return;
+    // Once per frame for the same geometry and placement.
+    uint64_t key = Mix(m_vs, (uint64_t(g.count) << 32) | g.base_vertex);
+    key = Mix(key, uint64_t(g.indexed) | uint64_t(prim) << 1);
+    for (const auto& s : g.gpu_streams)
+        key = Mix(key, reinterpret_cast<uintptr_t>(s.buffer));
+    key = Mix(key, reinterpret_cast<uintptr_t>(g.gpu_index));
+    key = Mix(key, XXH3_64bits(vs_constants, kKeptConstants * 4));
+    if (!m_capture_keys.try_emplace(key, uint32_t(m_captured.draws.size())).second)
+        return;
+    if (uint64_t(m_captured.vertex_count + vertices) * 16 > kCaptureBytes)
+    {
+        m_capture_skipped++;
+        return;
+    }
+
+    auto [shader_it, created] = m_capture_shaders.try_emplace(&vs);
+    CompiledShader& cvs = shader_it->second;
+    if (created)
+    {
+        std::string hlsl, error;
+        if (!ObjectMotionShader::MakeCaptureVariant(vs.translation.hlsl, hlsl, error))
+            LOG_GPU(WARN, "Scene capture: vertex shader %016llX has no capture variant (%s); its draws are not captured",
+                    static_cast<unsigned long long>(m_vs), error.c_str());
+        else if (!m_device->CompileShader(hlsl, false, cvs.bytecode, error))
+            LOG_GPU(ERROR, "Scene capture: vertex shader %016llX's capture variant did not compile; its draws are not captured:\n%s",
+                    static_cast<unsigned long long>(m_vs), error.c_str());
+        else
+            cvs.ok = true;
+    }
+    if (!cvs.ok)
+        return;
+    Rhi::PipelineDesc desc;
+    desc.vertex_shader = &cvs.bytecode;
+    desc.elements = g.desc.elements;
+    desc.topology = g.desc.topology;
+    desc.stream_output = true;
+    std::string pkey;
+    Append(pkey, desc.vertex_shader);
+    for (const auto& e : desc.elements)
+        Append(pkey, e);
+    Append(pkey, desc.topology);
+    auto [pipeline_it, made] = m_capture_pipelines.try_emplace(pkey);
+    if (made)
+        pipeline_it->second = m_device->CreatePipeline(desc);
+    if (pipeline_it->second == nullptr)
+        return;
+
+    Rhi::ScopedMarker marker(*m_device, "Scene capture");
+    // The viewport epilogue as the identity (c18 scale 1, c19 offset 0) and no half-pixel
+    // offset (c16.zw): the variant sees the guest's own clip position.
+    uint32_t constants[80];
+    memcpy(constants, shared, sizeof(constants));
+    const float one = 1.0f, zero = 0.0f;
+    for (uint32_t i = 0; i < 3; i++)
+        memcpy(&constants[72 + i], &one, 4);
+    memcpy(&constants[75], &zero, 4);
+    for (uint32_t i = 76; i < 80; i++)
+        memcpy(&constants[i], &zero, 4);
+    memcpy(&constants[66], &zero, 4);
+    memcpy(&constants[67], &zero, 4);
+    m_device->SetStreamOutput(m_capture_buffer.get(), m_captured.draws.empty());
+    m_device->SetPipeline(*pipeline_it->second);
+    m_device->SetConstants(Rhi::ConstantBlock::Vertex, vs_constants, kKeptConstants * 4);
+    m_device->SetConstants(Rhi::ConstantBlock::Shared, constants, sizeof(constants));
+    m_device->SetConstants(Rhi::ConstantBlock::Previous, m_captured.clip_to_world, sizeof(m_captured.clip_to_world));
+    for (uint32_t s = 0; s < g.gpu_streams.size(); s++)
+        m_device->SetVertexBuffer(s, *g.gpu_streams[s].buffer, 0, g.gpu_streams[s].buffer->Size(), g.gpu_streams[s].stride);
+    if (g.gpu_index != nullptr)
+        m_device->SetIndexBuffer(*g.gpu_index, 0, g.gpu_index->Size(), g.gpu_index32);
+    if (g.indexed)
+        m_device->DrawIndexed(g.count, int32_t(g.base_vertex));
+    else
+        m_device->Draw(g.count, g.base_vertex);
+    m_device->SetStreamOutput(nullptr, false);
+    CapturedDraw d;
+    d.first_vertex = m_captured.vertex_count;
+    d.vertex_count = vertices;
+    d.vs = m_vs;
+    d.ps = m_ps;
+    d.alpha_test = alpha_test;
+    m_captured.draws.push_back(d);
+    m_captured.vertex_count += vertices;
+}
+
+void CommandProcessor::EndCaptureFrame(uint64_t swap_index)
+{
+    const bool had = m_capture_started && m_capture_camera && !m_captured.draws.empty();
+    m_capture_started = false;
+    if (m_observer == nullptr || !had)
+        return;
+    m_captured.frame = swap_index;
+    m_captured.positions = m_capture_buffer.get();
+    m_captured.width = RenderWidth();
+    m_captured.height = RenderHeight();
+    m_captured.frame_texture = m_front;
+    if ((m_capture_frames++ % 600) == 0)
+        LOG_GPU(INFO, "Scene capture: frame %llu, %zu draws, %u triangles%s", static_cast<unsigned long long>(swap_index),
+                m_captured.draws.size(), m_captured.vertex_count / 3,
+                m_capture_skipped != 0 ? (", " + std::to_string(m_capture_skipped) + " left out (buffer full)").c_str() : "");
+    if (Rhi::Texture* view = m_observer->OnSceneCaptured(m_captured))
+        m_present = view;
 }
 
 void CommandProcessor::EndObjectFrame()
