@@ -30,7 +30,9 @@ namespace
 
     uint32_t BE32(const uint8_t* p)
     {
-        return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+        uint32_t v;
+        std::memcpy(&v, p, 4);
+        return __builtin_bswap32(v); // one load and bswap (the GPU thread reads registers per draw)
     }
     uint16_t BE16(const uint8_t* p)
     {
@@ -342,6 +344,18 @@ namespace GuestMemory
     uint32_t Read32(uint32_t guest_addr)
     {
         return BE32(g_base + guest_addr);
+    }
+
+    void Read32Array(uint32_t guest_addr, uint32_t count, uint32_t* out)
+    {
+        const uint8_t* p = g_base + guest_addr;
+        // memcpy + bswap per word: the compiler turns the loop into vector byte shuffles.
+        for (uint32_t i = 0; i < count; i++)
+        {
+            uint32_t v;
+            std::memcpy(&v, p + 4 * size_t(i), 4);
+            out[i] = __builtin_bswap32(v);
+        }
     }
 
     uint64_t Read64(uint32_t guest_addr)

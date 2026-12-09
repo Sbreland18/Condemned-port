@@ -32,6 +32,8 @@ namespace Video
     constexpr uint32_t kRegisterBase = 0x7FC80000;
     constexpr uint32_t kRegisterCount = 0x8000;
     uint32_t ReadRegister(uint32_t index);
+    // Registers first..first+count-1 into out (0 past the register file), in one pass.
+    void ReadRegisters(uint32_t first, uint32_t count, uint32_t* out);
     void WriteRegister(uint32_t index, uint32_t value);
 
     // Rendering side of the command processor. The kernel's packet loop executes the packets

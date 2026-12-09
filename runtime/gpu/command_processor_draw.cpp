@@ -248,15 +248,28 @@ bool CommandProcessor::ReadVertexBuffer(uint32_t fetch_constant, std::vector<uin
     return true;
 }
 
+uint64_t CommandProcessor::SampledHash(const uint8_t* data, size_t bytes, size_t runs)
+{
+    constexpr size_t kMaxRuns = 64, kRun = 64;
+    runs = std::clamp<size_t>(runs, 2, kMaxRuns);
+    if (bytes <= runs * kRun)
+        return XXH3_64bits(data, bytes);
+    uint8_t sample[kMaxRuns * kRun];
+    for (size_t i = 0; i < runs; i++)
+        memcpy(sample + i * kRun, data + i * (bytes - kRun) / (runs - 1), kRun);
+    return XXH3_64bits(sample, runs * kRun);
+}
+
 // Guest buffer cache: a GPU copy of guest bytes (endian-swapped or converted), kept in chunks.
 // A draw checks the chunks it reads (first..last) against the hash of the guest bytes each was
 // uploaded from, and re-uploads the changed ones (consecutive ones in one copy). A chunk is
-// rehashed once per frame until it is seen to change, then on every use: the title rewrites
+// checked once per frame (a sampled hash, the full hash every kFullCheckFrames frames) until
+// it is seen to change, then fully on every use: the title rewrites
 // dynamic vertex rings between draws of one frame (the post-process passes draw from a 512 KB
 // ring), while its meshes share large static buffers.
+template <typename Source, typename Build>
 bool CommandProcessor::RefreshGuestChunks(GuestBuffer& e, uint32_t buffer_size, uint32_t chunks, uint32_t first, uint32_t last,
-                                          const char* name, const std::function<ChunkSource(uint32_t)>& source,
-                                          const std::function<void(uint32_t, std::vector<uint8_t>&)>& build)
+                                          const char* name, const Source& source, const Build& build)
 {
     if (e.buffer == nullptr || e.buffer->Size() != buffer_size)
     {
@@ -266,7 +279,9 @@ bool CommandProcessor::RefreshGuestChunks(GuestBuffer& e, uint32_t buffer_size, 
             return false;
     }
     last = std::min(last, chunks - 1);
-    std::vector<uint8_t> run, bytes;
+    std::vector<uint8_t>& run = m_chunk_run;
+    std::vector<uint8_t>& bytes = m_chunk_bytes;
+    run.clear();
     uint32_t run_offset = 0;
     auto flush = [&] {
         if (!run.empty())
@@ -282,8 +297,24 @@ bool CommandProcessor::RefreshGuestChunks(GuestBuffer& e, uint32_t buffer_size, 
             continue;
         }
         const ChunkSource src = source(c);
-        const uint64_t hash = XXH3_64bits(src.data, src.bytes);
         k.checked_frame = m_frames;
+        // A chunk never seen to change: sampled hash each frame, full hash every
+        // kFullCheckFrames frames (as guest textures).
+        const uint64_t sampled = SampledHash(src.data, src.bytes, 4);
+        if (k.uploaded && !k.dynamic && sampled == k.sampled && m_frames < k.full_frame + kFullCheckFrames)
+        {
+            flush();
+            continue;
+        }
+        const uint64_t hash = XXH3_64bits(src.data, src.bytes);
+        if (!k.uploaded)
+        {
+            const uint64_t spread = c % kFullCheckFrames;
+            k.full_frame = m_frames >= spread ? m_frames - spread : 0;
+        }
+        else
+            k.full_frame = m_frames;
+        k.sampled = sampled;
         if (k.uploaded && hash == k.hash)
         {
             flush();
@@ -1023,11 +1054,8 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     memcpy(&shared[76], ndc_offset, 16); // c19
 
     uint32_t vs_constants[1024], ps_constants[1024];
-    for (uint32_t i = 0; i < 1024; i++)
-    {
-        vs_constants[i] = R(ALU_CONSTANTS_VS + i);
-        ps_constants[i] = R(ALU_CONSTANTS_PS + i);
-    }
+    Video::ReadRegisters(ALU_CONSTANTS_VS, 1024, vs_constants);
+    Video::ReadRegisters(ALU_CONSTANTS_PS, 1024, ps_constants);
     // XUI text (Hor+ widescreen, patches/widescreen.cpp and patches/xui_center.cpp). The text
     // vertex shader 2590AC1DDF317525 is the only one that projects with c0 itself
     // (shaderdump: oPos.x = (dot(pos, c3) + c3.w) * c0.x - c255.z), and the title sets
@@ -1158,6 +1186,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     }
 }
 
+
 uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& kind)
 {
     uint32_t d[6];
@@ -1283,9 +1312,21 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
             LogOnce("Texture at 0x%08X (%ux%ux%u, format %u) is not in allocated physical memory", base, width, height, slices, format);
             return 0;
         }
-        const uint64_t hash = XXH3_64bits(src, size_t(slice_stride) * (slices - 1) + extent);
+        const size_t bytes = size_t(slice_stride) * (slices - 1) + extent;
+        const uint64_t sampled = SampledHash(src, bytes);
+        if (gt.uploaded && !gt.dynamic && sampled == gt.sampled && m_frames < gt.full_frame + kFullCheckFrames)
+            return m_device->TextureIndex(*gt.texture, swizzle);
+        const uint64_t hash = XXH3_64bits(src, bytes);
+        gt.full_frame = m_frames;
+        gt.sampled = sampled;
         if (gt.uploaded && hash == gt.hash)
             return m_device->TextureIndex(*gt.texture, swizzle);
+        if (!gt.uploaded)
+        {
+            const uint64_t spread = (base >> 12) % kFullCheckFrames; // spread the full checks over frames
+            gt.full_frame = m_frames >= spread ? m_frames - spread : 0;
+        }
+        gt.dynamic |= gt.uploaded;
         gt.hash = hash;
         gt.uploaded = true;
         m_frame.texture_uploads++;

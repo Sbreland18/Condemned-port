@@ -34,6 +34,7 @@
 
 #include <ppc_context.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -605,6 +606,15 @@ bool Video::GetSceneCamera(uint64_t frame, SceneCamera& out)
 uint32_t Video::ReadRegister(uint32_t index)
 {
     return index < kRegisterCount ? GuestMemory::Read32(kRegisterBase + index * 4) : 0;
+}
+
+void Video::ReadRegisters(uint32_t first, uint32_t count, uint32_t* out)
+{
+    const uint32_t inside = first >= kRegisterCount ? 0 : std::min(count, kRegisterCount - first);
+    if (inside != 0)
+        GuestMemory::Read32Array(kRegisterBase + first * 4, inside, out);
+    for (uint32_t i = inside; i < count; i++)
+        out[i] = 0;
 }
 
 void Video::WriteRegister(uint32_t index, uint32_t value)

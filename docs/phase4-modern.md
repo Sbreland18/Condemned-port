@@ -1197,3 +1197,59 @@ commits: draw matching, then the shaders and target, then on by default.
 - Unmatched draws (an object's first frame, or after a menu) use the camera's motion for
   that frame.
 - The motion target costs about 10 MB at 1728x720.
+
+## Draw translation CPU cost
+
+In level 1 the GPU thread spent about 11.5 ms per frame turning the game's ~1,000 draws a
+frame into D3D12 calls. That held the frame rate in the 50s on the RTX 3080 Ti.
+
+### Measurement
+
+I timed each part of `RenderDraw` with temporary instrumentation (not committed). Times are
+per frame in level 1, standing still, upscaler off:
+
+| Part | Before | After |
+| --- | --- | --- |
+| Shader constants (2,048 register reads per draw) | 4.6 ms | 0.16 ms |
+| Geometry (index and vertex buffer checks) | 2.6 ms | about 2.2 ms |
+| Textures (once-per-frame checks of guest bytes) | 2.4 ms | 0.8 ms |
+| D3D12 calls | 1.4 ms | 1.3 ms |
+| Pipeline lookup | 0.4 ms | 0.4 ms |
+
+### Changes
+
+- **Register and guest-memory reads.**
+  - `GuestMemory::Read32` now uses one load and a byte swap; it used to assemble the word from
+    four byte loads.
+  - New `GuestMemory::Read32Array` and `Video::ReadRegisters` read many words in one
+    vectorised pass. A draw's 1,024 vertex and 1,024 pixel constants are read this way.
+- **Guest textures.** Every texture used to be fully hashed every frame (1.7 ms of XXH3).
+  - A texture never seen to change now gets a sampled hash each frame: 64 runs of 64 bytes
+    spread over it.
+  - It still gets a full hash every 30 frames, staggered by address.
+  - Once a texture has changed, it is fully hashed every frame, as before.
+- **Guest vertex-buffer chunks.** These use the same scheme, with a 4-run sample of each
+  4 KB chunk. Index buffers are still fully hashed on every use.
+- **Per-draw overhead.**
+  - The guest buffer and texture caches are hash maps instead of ordered maps.
+  - `RefreshGuestChunks` takes its callbacks as templates, not `std::function`, and reuses
+    its scratch buffers.
+
+### Result
+
+Window-title frame rate, same run and moments, VSync on, upscaler off:
+
+| Moment | Before | After |
+| --- | --- | --- |
+| First cut-scene | 41.9 fps | 63.0 fps |
+| Level 1, standing (three samples) | 55.9 / 54.8 / 51.9 fps | 80.9 / 81.0 / 81.7 fps |
+
+- The pictures at the same moments are unchanged.
+- No warnings. `ctest --test-dir build` passes 8 of 8.
+
+### Limit
+
+A texture or vertex chunk that has never changed could be rewritten in place only where the
+samples do not look. That change would then show up to 30 frames (about 0.4 s) late. After it,
+the item counts as dynamic and is fully hashed every frame. Replacing whole contents (streaming
+a different texture or mesh into the same memory) changes the samples and is caught at once.

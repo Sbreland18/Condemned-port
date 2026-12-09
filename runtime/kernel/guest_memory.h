@@ -86,4 +86,6 @@ namespace GuestMemory
     uint16_t Read16(uint32_t guest_addr);
     uint32_t Read32(uint32_t guest_addr);
     uint64_t Read64(uint32_t guest_addr);
+    // count consecutive big-endian words from guest_addr into out (host order), in one pass.
+    void Read32Array(uint32_t guest_addr, uint32_t count, uint32_t* out);
 }

@@ -118,7 +118,8 @@ private:
         struct Chunk
         {
             uint64_t hash = 0;           // of the guest bytes last uploaded
-            uint64_t checked_frame = ~0ull;
+            uint64_t sampled = 0;        // SampledHash of them (4 runs)
+            uint64_t checked_frame = ~0ull, full_frame = 0;
             bool uploaded = false, dynamic = false; // dynamic: seen to change, checked on every use
         };
         std::unique_ptr<Rhi::Buffer> buffer;
@@ -154,18 +155,30 @@ private:
         uint32_t bytes;
         uint32_t dst_offset; // where the built chunk goes in the GPU buffer
     };
+    // Defined (and only used) in command_processor_draw.cpp: Source is ChunkSource(uint32_t),
+    // Build is void(uint32_t, std::vector<uint8_t>&).
+    template <typename Source, typename Build>
     bool RefreshGuestChunks(GuestBuffer& e, uint32_t buffer_size, uint32_t chunks, uint32_t first, uint32_t last, const char* name,
-                            const std::function<ChunkSource(uint32_t)>& source,
-                            const std::function<void(uint32_t, std::vector<uint8_t>&)>& build);
+                            const Source& source, const Build& build);
+    std::vector<uint8_t> m_chunk_run, m_chunk_bytes; // RefreshGuestChunks' scratch (capacity kept)
     static bool ConvertVertexElement(const MicrocodeVertexFetch& f, const uint8_t* src, uint32_t endian, float out[4]);
     static uint32_t VertexElementBytes(uint32_t format);
 
+    // Guest textures are checked against their guest bytes once per frame. A texture never
+    // seen to change gets a sampled hash (SampledHash: 64 spread runs of 64 bytes) each frame
+    // and its full hash every kFullCheckFrames frames (staggered by address); once it changes
+    // it is dynamic and fully hashed every frame. A change the samples miss shows at most
+    // kFullCheckFrames late.
+    static constexpr uint64_t kFullCheckFrames = 30;
+    static uint64_t SampledHash(const uint8_t* data, size_t bytes, size_t runs = 64);
     struct GuestTexture
     {
         std::unique_ptr<Rhi::Texture> texture;
-        uint64_t checked_frame = ~0ull; // frame the guest bytes were last hashed
+        uint64_t checked_frame = ~0ull; // frame the guest bytes were last checked
+        uint64_t full_frame = 0;        // frame of the last full hash
         uint64_t hash = 0;              // XXH3 of the guest bytes last uploaded
-        bool uploaded = false;
+        uint64_t sampled = 0;           // SampledHash of them
+        bool uploaded = false, dynamic = false;
     };
     struct ResolvedTexture
     {
@@ -215,8 +228,19 @@ private:
     std::unique_ptr<Rhi::Texture> m_rt;                                   // logical eDRAM colour target
     std::unique_ptr<Rhi::Texture> m_depth;                                // logical eDRAM depth-stencil target
     bool EnsureTargets();
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, GuestTexture> m_guest_textures; // by base + fetch constant
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, GuestBuffer> m_guest_buffers; // kind, phys, size/count, flags, layout
+    // Hash of a tuple of 32-bit keys (the guest caches are looked up for every draw).
+    struct KeyHash
+    {
+        template <typename... T>
+        size_t operator()(const std::tuple<T...>& key) const
+        {
+            uint64_t h = 0xCBF29CE484222325ull;
+            std::apply([&](auto... v) { ((h = (h ^ uint64_t(v)) * 0x100000001B3ull, h ^= h >> 29), ...); }, key);
+            return size_t(h);
+        }
+    };
+    std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, GuestTexture, KeyHash> m_guest_textures; // by base + fetch constant
+    std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, GuestBuffer, KeyHash> m_guest_buffers; // kind, phys, size/count, flags, layout
     std::map<uint32_t, ResolvedTexture> m_resolved;                       // by physical base
     std::map<std::string, std::unique_ptr<Rhi::Pipeline>> m_pipelines;    // by pipeline description
     std::unique_ptr<Rhi::Pipeline> m_depth_pack;                          // depth resolve packing pass
