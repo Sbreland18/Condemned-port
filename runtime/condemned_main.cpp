@@ -3,6 +3,7 @@
 // on the GPU command-processor thread when it reaches each VdSwap. Options and exit codes as
 // in runtime/kernel/runner.cpp (no watchdog unless --timeout is given), plus:
 //   --gpu-validation   enable the RHI backend's debug/validation layer (D3D12 debug layer)
+//   --gpu-based-validation  the same with GPU-based validation (much slower)
 //   --trace-draws N[@F] log every draw's GPU state for N frames, from frame F (default 0)
 //   --shader-dump DIR  write each translated shader's HLSL to DIR
 //   --show-resolve A   present the resolve target at guest address A (hex) instead of the frame
@@ -93,7 +94,7 @@ namespace
 int main(int argc, char** argv)
 {
     // Options of the windowed runner only: removed before Runner::Load parses the rest.
-    bool gpu_validation = false;
+    int gpu_validation = 0;
     bool streamline = true;
     uint32_t trace_draw_frames = 0, trace_draw_first = 0;
     const char* shader_dump_dir = "";
@@ -111,7 +112,9 @@ int main(int argc, char** argv)
     {
         int consumed = 0;
         if (strcmp(argv[i], "--gpu-validation") == 0)
-            gpu_validation = true, consumed = 1;
+            gpu_validation = std::max(gpu_validation, 1), consumed = 1;
+        else if (strcmp(argv[i], "--gpu-based-validation") == 0)
+            gpu_validation = 2, consumed = 1;
         else if (strcmp(argv[i], "--config-dir") == 0 && i + 1 < argc)
         {
             config_dir = argv[i + 1];

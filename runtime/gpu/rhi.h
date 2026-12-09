@@ -496,6 +496,7 @@ namespace Rhi
         NativeWindow window;
         uint32_t width = 0, height = 0;
         bool validation = false; // backend debug/validation layer (D3D12 debug layer)
+        bool gpu_based_validation = false; // and its GPU-based validation (slow; implies validation)
         bool streamline = true;  // NVIDIA Streamline (DLSS) on NVIDIA GPUs, when the build has it
         // Folder for the backend's on-disk shader and pipeline caches (created if missing);
         // empty: no disk cache.

@@ -76,9 +76,44 @@ settings.
 - **Cost.** The Reflex report's GPU frame time (mean of 64 frames, frame 18000, same spot) was
   12.3 ms with `--scene-view normals` and 12.6 ms with `--rt-view normals`. Capture, BLAS
   build, TLAS build and the traced view together add about 0.3 ms.
-- **Debug layer.** `--gpu-validation` could not run: the D3D12 debug layer is not installed
-  on this machine (Windows optional feature "Graphics Tools"). I have not installed it.
+- **Debug layer.** See "D3D12 debug layer pass" below.
 - **Build.** No warnings; `ctest` passes 8 of 8.
+
+### D3D12 debug layer pass
+
+Run after Graphics Tools was installed. `--gpu-validation` turns on the debug layer, and
+`--gpu-based-validation` adds GPU-based validation. Until this pass the layer's messages were
+only read when a creation failed; now they are logged after every present. The first 5 of each
+message ID are logged, then every 1000th; information messages are not stored.
+
+| Run (scratch settings, boot → menus → New Game → level 1, 150 s) | Before the fixes | After |
+|---|---|---|
+| raster only | warnings 820/821 (clears), 972 (pipeline cache) | 820 ×5 |
+| `--rt-view lights` | + 1328 (scratch buffer state) | 820 ×5 |
+| DLSS Quality + `--rt-view lights` | + 695 (empty scissor) | 820 ×5 |
+| FSR Quality | + 695 | 820 ×5 |
+| XeSS Quality | **error 1003 on every draw** | 820 ×5 |
+| DLSS + RT, GPU-based validation, 300 s | — | 820 ×5 (+ 1016, the notice that it is on) |
+
+Fixes (`d3d12_device.cpp`):
+
+- **1003 (error, XeSS):** after the XeSS dispatch, its compute root bindings stayed set. The
+  debug layer checked their static descriptors on our later draws, after XeSS had written
+  those resources. Restoring our root state after an upscaler now also sets the compute root
+  signature, which drops those bindings.
+- **972 (cache):** pipelines stored with the previous root signature were pre-built from the
+  manifest with the new one, and none could load. The root-signature version is now the
+  manifest's version, and a manifest of another version also discards the pipeline library.
+- **971 (cache):** a library lookup for a name the library does not hold warns. Only names
+  listed in the manifest are looked up now.
+- **820/821 (clears):** render targets and depth buffers are now created with an optimized clear
+  value (black; depth 1, stencil 0). Five clears per run still use another colour (the game's
+  own clear colours), so they still warn. This is a performance hint only, and it is left.
+- **1328 (ray tracing):** the acceleration-structure scratch buffer was created in the
+  unordered-access state, which D3D12 ignores for buffers. It is now created in the common
+  state.
+- **695 (upscalers):** draws whose scissor rectangle is empty (they write nothing) are now
+  skipped.
 
 ### Limits (next steps)
 

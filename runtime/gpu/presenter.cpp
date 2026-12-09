@@ -55,7 +55,7 @@ Presenter::~Presenter()
         SDL_DestroyWindow(m_window);
 }
 
-bool Presenter::Init(uint32_t width, uint32_t height, bool gpu_validation, bool streamline)
+bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool streamline)
 {
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
@@ -81,7 +81,8 @@ bool Presenter::Init(uint32_t width, uint32_t height, bool gpu_validation, bool 
     desc.window = native;
     desc.width = uint32_t(pixel_w);
     desc.height = uint32_t(pixel_h);
-    desc.validation = gpu_validation;
+    desc.validation = gpu_validation >= 1;
+    desc.gpu_based_validation = gpu_validation >= 2;
     desc.streamline = streamline;
     desc.hdr = Port::Config::Get().hdr; // graphics.ini; SDR unless the display is in HDR mode
     desc.peak_nits = Port::Config::Get().peak_brightness;

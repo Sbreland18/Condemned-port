@@ -413,7 +413,8 @@ float4 main(V i) : SV_Target
             }
         }
 
-        bool Init(const Rhi::NativeWindow& window, uint32_t width, uint32_t height, bool debug_layer, bool streamline)
+        bool Init(const Rhi::NativeWindow& window, uint32_t width, uint32_t height, bool debug_layer, bool gpu_based_validation,
+                  bool streamline)
         {
             m_hwnd = static_cast<HWND>(window.hwnd);
             UINT factory_flags = 0;
@@ -424,7 +425,10 @@ float4 main(V i) : SV_Target
                 {
                     debug->EnableDebugLayer();
                     factory_flags |= DXGI_CREATE_FACTORY_DEBUG;
-                    LOG_GPU(INFO, "D3D12 debug layer enabled");
+                    ComPtr<ID3D12Debug1> debug1;
+                    if (gpu_based_validation && SUCCEEDED(debug.As(&debug1)))
+                        debug1->SetEnableGPUBasedValidation(TRUE);
+                    LOG_GPU(INFO, "D3D12 debug layer enabled%s", debug1 != nullptr ? ", with GPU-based validation" : "");
                 }
                 else
                     LOG_GPU(WARN, "D3D12 debug layer requested but not available (Graphics Tools not installed?)");
@@ -456,8 +460,15 @@ float4 main(V i) : SV_Target
                 LOG_GPU(ERROR, "D3D12: no hardware adapter with feature level 12.0");
                 return false;
             }
-            if (debug_layer)
-                m_device.As(&m_info_queue); // debug layer messages, logged by DrainDebugMessages
+            if (debug_layer && SUCCEEDED(m_device.As(&m_info_queue))) // messages, logged by DrainDebugMessages
+            {
+                // Not stored: state-creation and object-lifetime information.
+                D3D12_MESSAGE_SEVERITY hide[] = {D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE};
+                D3D12_INFO_QUEUE_FILTER filter{};
+                filter.DenyList.NumSeverities = UINT(std::size(hide));
+                filter.DenyList.pSeverityList = hide;
+                m_info_queue->PushStorageFilter(&filter);
+            }
 
             // NVIDIA Streamline (DLSS; d3d12_streamline.h), manual hooking: the queue comes from
             // its proxy of the device and the swap chain from its proxy of the factory.
@@ -792,6 +803,7 @@ float4 main(V i) : SV_Target
                 m_streamline->Mark(Rhi::LatencyMarker::PresentStart, latency_frame);
             const HRESULT result =
                 m_swap_chain->Present(sync_interval, sync_interval == 0 && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            DrainDebugMessages();
             m_presents.fetch_add(1);
             if (m_streamline != nullptr)
                 m_streamline->Mark(Rhi::LatencyMarker::PresentEnd, latency_frame);
@@ -975,8 +987,13 @@ float4 main(V i) : SV_Target
                 LOG_GPU(WARN, "D3D12: ID3D12Device1 not available; pipelines are not cached on disk");
                 return;
             }
-            std::ifstream in(m_cache_dir / "pipelines.d3d12lib", std::ios::binary);
-            m_library_blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            if (ManifestIsCurrent())
+            {
+                std::ifstream in(m_cache_dir / "pipelines.d3d12lib", std::ios::binary);
+                m_library_blob.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            else if (std::filesystem::exists(m_cache_dir / "pipelines.d3d12lib", ec))
+                LOG_GPU(INFO, "D3D12: pipeline cache is from another version; rebuilding it");
             HRESULT hr = E_FAIL;
             if (!m_library_blob.empty())
             {
@@ -1002,7 +1019,12 @@ float4 main(V i) : SV_Target
         // library, so the first draw that needs one finds it ready instead of stalling the frame.
         // A first run (no cache yet) still compiles each shader when it is first drawn.
         static constexpr uint32_t kManifestMagic = 0x4D4F5343; // "CSOM"
-        static constexpr uint32_t kManifestVersion = 2; // 2: root signature with b3
+        // Cached pipelines are only valid with the root signature they were made with: 2 since
+        // the b3 previous-constants parameter, 3 since stream output is allowed. It is part of
+        // each pipeline's library name and of the manifest's version, and a manifest of another
+        // version discards the pipeline library with it (its pipelines could not be loaded).
+        static constexpr uint32_t kRootSignatureVersion = 3;
+        static constexpr uint32_t kManifestVersion = kRootSignatureVersion;
 
         struct ManifestState // the fixed-state fields of D3D12_GRAPHICS_PIPELINE_STATE_DESC hashed into the library name
         {
@@ -1044,6 +1066,15 @@ float4 main(V i) : SV_Target
         // Reads pipelines.manifest into m_manifest_*; returns its entries for the prebuild. A
         // missing file, or one from another version, yields nothing and is rewritten as
         // pipelines are created; a damaged one keeps the entries read before the damage.
+        // The manifest's header is this version's (its pipeline library can be used).
+        bool ManifestIsCurrent() const
+        {
+            std::ifstream in(m_cache_dir / "pipelines.manifest", std::ios::binary);
+            uint32_t header[3] = {};
+            in.read(reinterpret_cast<char*>(header), sizeof(header));
+            return in && header[0] == kManifestMagic && header[1] == kManifestVersion && header[2] == sizeof(ManifestState);
+        }
+
         std::vector<ManifestEntry> LoadManifest()
         {
             std::vector<ManifestEntry> entries;
@@ -1473,7 +1504,9 @@ float4 main(V i) : SV_Target
             if (info.ResultDataMaxSizeInBytes == 0 ||
                 !EnsureRayBuffer(a.buffer, a.buffer_size, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
                                  a.name) ||
-                !EnsureRayBuffer(a.scratch, a.scratch_size, info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                // Buffers start in the common state (D3D12 ignores any other initial state) and
+                // are promoted to unordered access by the build.
+                !EnsureRayBuffer(a.scratch, a.scratch_size, info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_COMMON,
                                  a.name + L" scratch"))
                 return false;
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
@@ -1720,9 +1753,20 @@ float4 main(V i) : SV_Target
             }
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            // Optimized clear values (the debug layer warns about clears without one): black
+            // for colour, depth 1 and stencil 0 for depth.
+            D3D12_CLEAR_VALUE clear{};
+            const bool has_clear = desc.render_target || desc.depth_stencil;
+            if (desc.depth_stencil)
+            {
+                clear.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+                clear.DepthStencil = {1.0f, 0};
+            }
+            else
+                clear.Format = rd.Format;
             if (rd.Format == DXGI_FORMAT_UNKNOWN ||
-                !Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                         IID_PPV_ARGS(&t->resource)),
+                !Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                                         has_clear ? &clear : nullptr, IID_PPV_ARGS(&t->resource)),
                        "CreateCommittedResource (texture)"))
                 return nullptr;
             t->resource->SetName(Widen(desc.name).c_str());
@@ -1897,11 +1941,14 @@ float4 main(V i) : SV_Target
             m_list->IASetIndexBuffer(&view);
         }
 
-        // Debug layer messages (--gpu-validation) since the last drain, to the log.
+        // Debug layer messages (--gpu-validation) since the last drain, to the log: after each
+        // present and when a creation fails. The first 5 of each message ID are logged, then
+        // every 1000th, with its count.
         void DrainDebugMessages()
         {
             if (m_info_queue == nullptr)
                 return;
+            std::lock_guard lock(m_debug_message_mutex); // presents and pipeline creation threads
             const UINT64 count = m_info_queue->GetNumStoredMessages();
             for (UINT64 i = 0; i < count; i++)
             {
@@ -1909,8 +1956,17 @@ float4 main(V i) : SV_Target
                 m_info_queue->GetMessage(i, nullptr, &size);
                 std::vector<uint8_t> storage(size);
                 auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
-                if (SUCCEEDED(m_info_queue->GetMessage(i, message, &size)))
-                    LOG_GPU(ERROR, "  D3D12 debug layer: %s", message->pDescription);
+                if (FAILED(m_info_queue->GetMessage(i, message, &size)))
+                    continue;
+                const uint64_t seen = ++m_debug_message_counts[message->ID];
+                if (seen > 5 && seen % 1000 != 0)
+                    continue;
+                if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR)
+                    LOG_GPU(ERROR, "D3D12 debug layer (ID %d, seen %llu times): %s", int(message->ID),
+                            static_cast<unsigned long long>(seen), message->pDescription);
+                else
+                    LOG_GPU(WARN, "D3D12 debug layer (ID %d, seen %llu times): %s", int(message->ID),
+                            static_cast<unsigned long long>(seen), message->pDescription);
             }
             m_info_queue->ClearStoredMessages();
         }
@@ -2014,11 +2070,7 @@ float4 main(V i) : SV_Target
             {
                 XXH3_state_t* state = XXH3_createState();
                 XXH3_64bits_reset(state);
-                // The root signature (cached pipelines are only valid with the one they were
-                // made with): 2 since the b3 previous-constants parameter, 3 since stream output
-                // is allowed.
-                const uint32_t root_signature_version = 3;
-                XXH3_64bits_update(state, &root_signature_version, sizeof(root_signature_version));
+                XXH3_64bits_update(state, &kRootSignatureVersion, sizeof(kRootSignatureVersion));
                 XXH3_64bits_update(state, desc.vertex_shader->data(), desc.vertex_shader->size());
                 XXH3_64bits_update(state, desc.pixel_shader->data(), desc.pixel_shader->size());
                 for (const auto& e : elements)
@@ -2049,7 +2101,10 @@ float4 main(V i) : SV_Target
                     }
                 }
                 std::lock_guard lock(m_library_mutex);
-                if (SUCCEEDED(m_library->LoadGraphicsPipeline(library_name, &pd, IID_PPV_ARGS(&p->state))))
+                // Only names the library holds (the manifest lists them): a miss would be a
+                // debug layer warning.
+                if (m_manifest_names.count(library_hash) != 0 &&
+                    SUCCEEDED(m_library->LoadGraphicsPipeline(library_name, &pd, IID_PPV_ARGS(&p->state))))
                 {
                     m_library_hits++;
                     RecordManifest(library_hash, pd);
@@ -2405,7 +2460,9 @@ float4 main(V i) : SV_Target
                 m_list->IASetPrimitiveTopology(m_current_pipeline->topology);
                 return true;
             }
-            if (m_current_rt == nullptr)
+            // An empty scissor rectangle draws nothing (D3D12 always scissors; the debug layer
+            // warns about such draws).
+            if (m_current_rt == nullptr || m_scissor.left >= m_scissor.right || m_scissor.top >= m_scissor.bottom)
                 return false;
             TransitionPending();
             Use(*m_current_rt, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2441,6 +2498,9 @@ float4 main(V i) : SV_Target
             ID3D12DescriptorHeap* heaps[] = {m_srv_heap.Get(), m_sampler_heap.Get()};
             m_list->SetDescriptorHeaps(2, heaps);
             m_list->SetGraphicsRootSignature(m_root_signature.Get());
+            // Also drop compute bindings left by an upscaler SDK (XeSS): the debug layer checks
+            // their static descriptors on later draws, after the SDK has written the resources.
+            m_list->SetComputeRootSignature(m_compute_root != nullptr ? m_compute_root.Get() : m_root_signature.Get());
             const D3D12_GPU_DESCRIPTOR_HANDLE srv = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
             m_list->SetGraphicsRootDescriptorTable(kRootTextures2D, srv);
             m_list->SetGraphicsRootDescriptorTable(kRootTextures3D, srv);
@@ -2898,6 +2958,8 @@ float4 main(V i) : SV_Target
         ComPtr<IDXGIFactory6> m_factory;
         ComPtr<ID3D12Device> m_device;
         ComPtr<ID3D12InfoQueue> m_info_queue;
+        std::mutex m_debug_message_mutex;
+        std::unordered_map<int, uint64_t> m_debug_message_counts; // by D3D12_MESSAGE_ID
         ComPtr<ID3D12CommandQueue> m_queue;
         ComPtr<IDXGISwapChain3> m_swap_chain;
         bool m_tearing = false; // DXGI_FEATURE_PRESENT_ALLOW_TEARING
@@ -2978,7 +3040,8 @@ std::unique_ptr<Rhi::Device> Rhi::CreateD3D12Device(const DeviceDesc& desc)
 {
     auto device = std::make_unique<D3D12Device>();
     device->RequestHdr(desc.hdr, desc.peak_nits, desc.paper_white_nits);
-    if (!device->Init(desc.window, desc.width, desc.height, desc.validation, desc.streamline))
+    if (!device->Init(desc.window, desc.width, desc.height, desc.validation || desc.gpu_based_validation,
+                      desc.gpu_based_validation, desc.streamline))
         return nullptr;
     device->OpenDiskCache(desc.cache_dir);
     return device;
