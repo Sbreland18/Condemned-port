@@ -14,6 +14,7 @@
 #include "scene_buffers.h"
 #include "xenos_shader.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
@@ -223,7 +224,7 @@ private:
     // across the whole width yet, i.e. before post-processing and the HUD.
     bool JitterDraw(uint32_t prim) const;
     void NoteSceneColourResolve(uint32_t base, int32_t left, int32_t right);
-    bool m_jitter_on = false;
+    bool m_jitter_on = false;          // --jitter (also on while an upscaler is)
     uint32_t m_jitter_index = 0;
     float m_jitter[2] = {};
     bool m_jittered = false;           // a draw was jittered this frame
@@ -234,4 +235,19 @@ private:
     mutable int m_scene_camera = -1; // this frame: -1 not known yet, 0 none, 1 has one
     uint64_t m_last_swap = 0;        // index of the last swap (the frame drawn now is the next)
     SceneBuffers m_scene;
+
+    // Temporal upscaler (graphics.ini Upscaler, PC Settings > Upscaler). Once the scene colour
+    // is resolved across the width, the scene buffers are exported and the upscaler
+    // reconstructs the scene texture from it, the depth and the motion vectors; the result
+    // replaces the scene texture before post-processing and the HUD sample it. For now at the
+    // render resolution (native anti-aliasing).
+    void UpdateUpscaler(); // at each swap: follow the setting (create / drop the upscaler)
+    void UpscaleScene(Rhi::Texture& scene);
+    std::unique_ptr<Rhi::Upscaler> m_upscaler;
+    int m_upscaler_setting = -1;       // Port::Config::Upscaler the upscaler was made for
+    uint32_t m_upscaler_size[2] = {};  // and its size
+    std::unique_ptr<Rhi::Texture> m_upscaled;
+    bool m_upscaler_reset = true;      // no history for the next upscale
+    uint64_t m_upscaled_frames = 0;
+    std::chrono::steady_clock::time_point m_last_upscale{};
 };

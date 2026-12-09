@@ -69,6 +69,10 @@ Letterbox = on
 # Performance overlay in the top-left corner: frame rate, frame times, 1% and 0.1% lows, video
 # memory. F3 shows or hides it while playing.
 PerformanceOverlay = off
+
+# Anti-aliasing by a temporal upscaler, at the game's resolution: off, or fsr (AMD FSR; any
+# DirectX 12 GPU). It replaces the jagged edges of the original picture.
+Upscaler = off
 )";
 
         std::string Trim(const std::string& s)
@@ -201,6 +205,16 @@ PerformanceOverlay = off
                     ok = ParseBool(value, c.letterbox);
                 else if (Is(name, "PerformanceOverlay"))
                     ok = ParseBool(value, c.performance_overlay);
+                else if (Is(name, "Upscaler"))
+                {
+                    ok = true;
+                    if (Is(value, "off"))
+                        c.upscaler = Config::Upscaler::Off;
+                    else if (Is(value, "fsr"))
+                        c.upscaler = Config::Upscaler::Fsr;
+                    else
+                        ok = false;
+                }
                 else
                 {
                     LOG_PATCH(WARN, "%s:%d: unknown setting \"%s\"", source, number, name.c_str());

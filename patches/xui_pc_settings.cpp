@@ -3,8 +3,8 @@
 // The page itself is a scene, frontEnd_PC.xur, that tools/xui_mod.py `build` adds to the
 // player's own assets.xzp (written to the git-ignored mods folder, loaded through
 // patches/mods_archive.cpp), together with a "PC Settings" button on frontEnd_Options.xur.
-// Its last row, Effects, opens a second page, frontEnd_PCFx.xur, with the effect toggles
-// (patches/post_fx.cpp); both pages work the same way.
+// Its last row, Graphics, opens a second page, frontEnd_PCFx.xur, with the upscaler and the
+// effect toggles (patches/post_fx.cpp); both pages work the same way.
 // Its rows are plain XUI checkboxes and choice lists with the Ids below and no class override
 // (the game's own option classes would write its profile settings). This file gives them
 // their values and applies what the player picks:
@@ -83,7 +83,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 13> g_rows = {{
+    std::array<Row, 14> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -92,6 +92,7 @@ namespace
         {kPcPage, "PC_HDR", "HDR", false, {}},
         {kPcPage, "PC_Aspect", "AspectRatio", true, {}},
         {kPcPage, "PC_PerfOverlay", "PerformanceOverlay", false, {}},
+        {kEffectsPage, "FX_Upscaler", "Upscaler", true, {}},
         {kEffectsPage, "FX_HeadBob", "HeadBob", false, {}},
         {kEffectsPage, "FX_CameraShake", "CameraShake", false, {}},
         {kEffectsPage, "FX_DamageBlur", "DamageBlur", false, {}},
@@ -129,6 +130,13 @@ namespace
         {
             ch = {{"Unlimited", "0"}, {"15", "15"}, {"30", "30"}, {"60", "60"}};
             current = Number(c.background_fps);
+        }
+        else if (strcmp(row.setting, "Upscaler") == 0)
+        {
+            // Offered whether or not this build has the SDK; without it the game logs so and
+            // draws the scene as before.
+            ch = {{"Off", "off"}, {"AMD FSR", "fsr"}};
+            current = c.upscaler == Port::Config::Upscaler::Fsr ? "fsr" : "off";
         }
         else
         {

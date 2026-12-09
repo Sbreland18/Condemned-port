@@ -1410,7 +1410,12 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
         m_device->CopyTexture(*rt.texture, uint32_t(lx0), uint32_t(ly0), *m_rt, uint32_t(lx0), uint32_t(ly0), uint32_t(lx1 - lx0),
                               uint32_t(ly1 - ly0));
         if (pitch == RenderWidth() && height == RenderHeight())
+        {
+            const bool was_resolved = m_scene_resolved;
             NoteSceneColourResolve(base, lx0, lx1);
+            if (!was_resolved && m_scene_resolved && m_upscaler != nullptr && base == m_scene_colour_base)
+                UpscaleScene(*rt.texture);
+        }
     }
     if (m_show_draw == 0 && (m_show_resolve == 0 || base == m_show_resolve))
         m_front = rt.texture.get();
@@ -1437,7 +1442,7 @@ bool CommandProcessor::JitterDraw(uint32_t prim) const
 {
     // PA_SC_WINDOW_SCISSOR_TL/BR y (bits 16-29), logical coordinates as in RenderDraw.
     const uint32_t top = (R(Reg::PA_SC_WINDOW_SCISSOR_TL) >> 16) & 0x3FFF, bottom = (R(Reg::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x3FFF;
-    if (!m_jitter_on || m_scene_resolved || prim == 0x08 || top != 0 || bottom < RenderHeight())
+    if (!(m_jitter_on || m_upscaler != nullptr) || m_scene_resolved || prim == 0x08 || top != 0 || bottom < RenderHeight())
         return false;
     if (m_scene_camera < 0)
     {
@@ -1447,6 +1452,77 @@ bool CommandProcessor::JitterDraw(uint32_t prim) const
         m_scene_camera = Video::GetSceneCamera(m_last_swap + 1, camera) ? 1 : 0;
     }
     return m_scene_camera == 1;
+}
+
+void CommandProcessor::UpdateUpscaler()
+{
+    if (m_device == nullptr)
+        return;
+    const auto setting = Port::Config::Get().upscaler;
+    const uint32_t w = RenderWidth(), h = RenderHeight();
+    if (int(setting) == m_upscaler_setting && w == m_upscaler_size[0] && h == m_upscaler_size[1])
+        return;
+    m_upscaler_setting = int(setting);
+    m_upscaler_size[0] = w, m_upscaler_size[1] = h;
+    m_upscaler.reset();
+    m_upscaler_reset = true;
+    if (setting == Port::Config::Upscaler::Off)
+    {
+        LOG_GPU(INFO, "Upscaler: off");
+        return;
+    }
+    Rhi::UpscalerDesc desc;
+    desc.kind = Rhi::UpscalerKind::Fsr;
+    desc.render_width = desc.display_width = w;
+    desc.render_height = desc.display_height = h;
+    m_upscaler = m_device->CreateUpscaler(desc);
+    if (m_upscaler == nullptr)
+        LOG_GPU(WARN, "Upscaler: not available, the scene is drawn without it");
+    else
+        LOG_GPU(INFO, "Upscaler: %s at %ux%u (native anti-aliasing)", m_upscaler->Name().c_str(), w, h);
+}
+
+// The scene texture is complete (its last tile resolved): export the scene buffers for this
+// frame and upscale into the scene texture. Frames without a camera (menus) are left alone.
+void CommandProcessor::UpscaleScene(Rhi::Texture& scene)
+{
+    if (!m_jittered || !m_scene.Export(m_last_swap + 1, m_jitter))
+        return;
+    if (m_upscaled == nullptr || m_upscaled->Width() != scene.Width() || m_upscaled->Height() != scene.Height() ||
+        m_upscaled->GetFormat() != scene.GetFormat())
+    {
+        Rhi::TextureDesc td;
+        td.width = scene.Width();
+        td.height = scene.Height();
+        td.format = scene.GetFormat();
+        td.unordered_access = true;
+        td.name = "upscaled scene";
+        m_upscaled = m_device->CreateTexture(td);
+        m_upscaler_reset = true;
+        if (m_upscaled == nullptr)
+            return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    Rhi::UpscaleParams p;
+    p.colour = &scene;
+    p.depth = m_scene.DeviceDepth();
+    p.motion = m_scene.MotionVectors();
+    p.output = m_upscaled.get();
+    p.render_width = scene.Width();
+    p.render_height = scene.Height();
+    p.jitter[0] = m_jitter[0];
+    p.jitter[1] = m_jitter[1];
+    p.frame_ms = m_upscaled_frames == 0 ? 16.7f : std::chrono::duration<float, std::milli>(now - m_last_upscale).count();
+    p.near_plane = m_scene.NearPlane();
+    p.fov_y = m_scene.FovY();
+    p.reset = m_upscaler_reset || !m_scene.HasHistory();
+    m_last_upscale = now;
+    if (!m_upscaler->Dispatch(p))
+        return;
+    m_device->CopyTexture(scene, 0, 0, *m_upscaled, 0, 0, scene.Width(), scene.Height());
+    m_upscaler_reset = false;
+    if (m_upscaled_frames++ == 0)
+        LOG_GPU(INFO, "Upscaler: first upscaled frame (VdSwap #%llu)", static_cast<unsigned long long>(m_last_swap + 1));
 }
 
 // Depth resolve: the eDRAM depth-stencil word (24-bit unorm depth in bits 8-31, stencil in

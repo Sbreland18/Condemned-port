@@ -452,10 +452,11 @@ Not done yet:
   shaders pulled out of the archives at first launch, a later step.
 - Translation from microcode to HLSL (3.2 ms in the worst frame) is not cached.
 
-## Effect toggles (PC Settings > Effects)
+## Effect toggles (PC Settings > Graphics)
 
-Five of the game's own effects can be turned off, in `graphics.ini` or on a new Effects page
-(the last row of PC Settings opens it). Changes apply at once, in menus and in the game:
+Five of the game's own effects can be turned off, in `graphics.ini` or on a second page (the
+last row of PC Settings opens it; it was called Effects until the upscaler joined it and is
+now Graphics, see AMD FSR below). Changes apply at once, in menus and in the game:
 
 | Setting | Off does | Engine console variable(s), off value |
 |---|---|---|
@@ -709,3 +710,90 @@ Verified (HDR10 display, 240 nits paper white):
 - **Menu frame pacing.** The graph shows a regular frame-time spike in the menus, which the
   1% low (58 against a 139 average) reflects. This is the menu's own pacing as presented.
   The overlay only makes it visible; it is not caused by it.
+
+## AMD FSR (temporal anti-aliasing, FSR SDK v2.4.0)
+
+The first upscaler SDK. It runs at the game's own resolution for now ("native AA"): FSR
+rebuilds each frame from the jittered scene, the depth, the motion vectors and its history.
+That replaces the original picture's jagged, shimmering edges with stable anti-aliased
+ones. Rendering the scene at a lower resolution and upscaling it is the next step (below).
+
+- **SDK.** AMD FSR SDK (FidelityFX SDK) v2.4.0, commit 7539ae8b, from its GitHub repository.
+  `tools/fetch_sdks.py` downloads the headers and AMD's signed DLLs into the git-ignored
+  `runtime/thirdparty/fidelityfx/`, and checks each file's SHA-256 against the pinned list.
+  The listed files are MIT-licensed (`docs/third-party-licenses.md`). Nothing needed a
+  sign-in or a click-through.
+- **Build.** CMake compiles `runtime/gpu/d3d12/d3d12_upscaler_fsr.cpp` against the SDK only
+  when the files are there (`AMD FSR SDK: found` in the configure output), and copies
+  `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` next to the
+  executable. Without them the build still works, and choosing FSR logs that it is not
+  available.
+- **Run time.** The loader DLL is loaded from the executable's folder only
+  (`LoadLibraryExW`, application directory and System32). It picks the newest FSR the GPU
+  runs: FSR 4 on the AMD GPUs that have it, FSR 3.1 elsewhere. On the RTX 3080 Ti it is
+  `AMD FSR 3.1.6`.
+- **Interface.** `Rhi::Upscaler` (`rhi.h`) is the one interface over the vendor SDKs.
+  - `Rhi::Device::CreateUpscaler` makes an upscaler of a kind.
+  - `Dispatch` takes a frame's colour, depth, motion vectors, output, jitter, frame time,
+    near plane and field of view.
+  - The D3D12 backend wraps each SDK (`d3d12_upscalers.h`). It moves the textures into the
+    states the SDK takes, records the SDK's work into its command list, then restores its
+    own root state.
+  - DLSS (Streamline) and XeSS will be further kinds behind the same interface.
+- **Where in the frame.** The upscaler runs as soon as the scene colour has been resolved
+  across the whole width, i.e. after the third tile and before any post-processing:
+  - the scene buffers are exported early for that frame (`SceneBuffers::Export`);
+  - FSR writes into an R8G8B8A8 texture with unordered access;
+  - that texture is copied over the scene texture that the game's post-processing (bloom,
+    blur when hit) and the HUD then sample.
+  So the HUD and post-processing are drawn over the reconstructed scene, unjittered.
+- **Inputs.**
+  - Colour: the scene texture, gamma-encoded 8-bit (`FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB`).
+  - Depth: the scene buffers' copy of device depth (not inverted, infinite far plane:
+    `FFX_UPSCALE_ENABLE_DEPTH_INFINITE`, `cameraFar = FLT_MAX`).
+  - Motion vectors: in pixels, without jitter (scale 1).
+  - Jitter: the frame's offset as drawn, which is FSR's convention (its sample shifts the
+    projection by (-2 jx / w, +2 jy / h) and passes (-jx, -jy)).
+  - Field of view: from the projection's `cot(fov_y / 2)`.
+  - Reset: after any frame without the 3D scene (menus, loading) or without motion history.
+- **Setting.** `graphics.ini` `Upscaler = off | fsr`, or the "Upscaler" list on the second
+  PC Settings page:
+  - The page is renamed from Effects to Graphics. PC Settings itself had no room for a
+    two-line list row.
+  - Switching takes effect at once: the GPU thread follows the setting at each swap.
+  - Camera jitter turns on with the upscaler.
+
+Limits, to come:
+
+- Native resolution only. The game draws the scene and the HUD into one target at the
+  back-buffer size. Rendering at a lower resolution needs the scene tiles drawn smaller and
+  the scene textures and depth copies that post-processing samples handled at both sizes.
+  That is the next step.
+- Motion vectors are the camera's (see Scene buffers). Characters and props moving on their
+  own can smear under FSR until per-object motion vectors exist. Upscaler quality is not
+  called done before that.
+- The depth copies the game's own post-processing samples stay jittered (sub-pixel), while
+  the colour it samples is not. No visible effect was found.
+- Some colour resolves are stored with red and blue swapped (`swap_rb`). FSR then weights
+  them as if swapped; this only affects its luminance estimates.
+- No sharpening (FSR's RCAS is off).
+
+### Verification
+
+- **Startup with `Upscaler = fsr`.** The log has `FSR: AMD FSR 3.1.6, render 1728x720,
+  output 1728x720`, then `Upscaler: first upscaled frame (VdSwap #1931)` at the first frame with
+  a scene camera. FSR logged no errors or warnings.
+- **Standing still in the first level, 175 s after the load screen.** I compared the same
+  view with the upscaler off and with FSR, enlarged 4x (the fire escape and the brick wall).
+  Off, the railings and the wall's diagonal edges are stair-stepped and the bricks show pixel
+  noise. With FSR the edges are smooth and the noise is gone. There was no shift, blur of the
+  whole picture or seam between tiles.
+- **Walking forward (W held for 4 s, screenshots during it).** The scene is stable. The
+  chain-link fence and the gate in front of the camera show no ghost trails or doubled
+  edges, and the HUD is sharp.
+- **Menu.** Main menu > Options > PC Settings > Graphics shows "Upscaler: Off" first.
+  Pressing right logs the following, and FSR is used from the next frame on:
+  - `Graphics settings: Upscaler = fsr saved to ...graphics.ini`
+  - `PC Settings: FX_Upscaler -> AMD FSR`
+  - `FSR: AMD FSR 3.1.6 ...`
+- **Build.** No warnings. `ctest --test-dir build` passes 8 of 8.

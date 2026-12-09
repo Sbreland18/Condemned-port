@@ -58,8 +58,11 @@ public:
     // A full-size depth resolve: copy the rectangle of the logical depth target.
     void CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect);
 
-    // At the frame's swap (GPU thread): export the buffers when the frame has scene depth and
-    // a camera. jitter: the scene's jitter this frame (x, y pixels), nullptr if unjittered.
+    // Export the buffers when the frame has scene depth and a camera: once the scene is drawn
+    // (for an upscaler, before post-processing), else at the swap. Once per frame; true if
+    // exported. jitter: the scene's jitter this frame (x, y pixels), nullptr if unjittered.
+    bool Export(uint64_t frame, const float* jitter);
+    // At the frame's swap (GPU thread): Export if not done yet, then the debug view.
     // Returns the texture to present instead of `front` (a debug view), or nullptr.
     Rhi::Texture* EndFrame(uint64_t frame, Rhi::Texture* front, const float* jitter);
 
@@ -68,6 +71,13 @@ public:
     Rhi::Texture* Normals() const { return m_normals.get(); }
     Rhi::Texture* MotionVectors() const { return m_motion.get(); }
     uint64_t Exported() const { return m_exported_frame; }
+    // Of the last export: the scene's device depth (R32_FLOAT copy), whether the previous
+    // frame was exported too (motion vectors have history), the camera's near plane and
+    // vertical field of view (radians).
+    Rhi::Texture* DeviceDepth() const { return m_depth.get(); }
+    bool HasHistory() const { return m_has_history; }
+    float NearPlane() const { return m_near_plane; }
+    float FovY() const { return m_fov_y; }
 
 private:
     enum Pass : uint8_t { kCopyDepth, kLinearDepth, kNormals, kMotion, kDebug, kPassCount };
@@ -87,5 +97,10 @@ private:
     Video::SceneCamera m_previous_camera;
     uint64_t m_previous_camera_frame = 0;
     float m_previous_jitter[2] = {};
+    alignas(16) float m_constants[44] = {}; // the last export's pass constants
+    bool m_export_tried = false;            // this frame
+    bool m_exported_now = false;            // this frame
+    bool m_has_history = false;
+    float m_near_plane = 1.0f, m_fov_y = 1.0f;
     uint32_t m_exports = 0;
 };

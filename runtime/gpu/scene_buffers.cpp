@@ -313,8 +313,12 @@ void SceneBuffers::CaptureDepth(Rhi::Texture& depth, const Rhi::Rect& rect)
     m_depth_captured = true;
 }
 
-Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front, const float* jitter)
+bool SceneBuffers::Export(uint64_t frame, const float* jitter)
 {
+    if (m_export_tried)
+        return m_exported_now;
+    m_export_tried = true;
+    m_exported_now = false;
     const bool captured = m_depth_captured;
     m_depth_captured = false;
     Video::SceneCamera camera;
@@ -323,16 +327,18 @@ Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front, const 
     {
         m_previous_camera_frame = 0;
         m_previous_front_valid = false;
-        return nullptr; // VERIFIED_NOOP: no 3D scene this frame (menu, loading screen), nothing to export.
+        return false; // VERIFIED_NOOP: no 3D scene this frame (menu, loading screen), nothing to export.
     }
     Load(camera.world_to_clip, world_to_clip);
     if (!Invert(world_to_clip, clip_to_world))
     {
         LOG_GPU(WARN, "Scene buffers: frame %llu's camera matrix is singular, not exported", static_cast<unsigned long long>(frame));
         m_previous_camera_frame = 0;
-        return nullptr;
+        return false;
     }
-    PassConstants c = {};
+    static_assert(sizeof(PassConstants) == sizeof(m_constants));
+    PassConstants& c = *reinterpret_cast<PassConstants*>(m_constants);
+    c = {};
     SetSize(c, *m_depth);
     // Relative to the eye (in double, then float), so world coordinates in the thousands keep
     // their precision: rows 0-2 of T(-eye) * clip_to_world.
@@ -360,14 +366,7 @@ Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front, const 
     m_previous_jitter[0] = c.jitter[0];
     m_previous_jitter[1] = c.jitter[1];
 
-    uint32_t indices[8] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}),
-                           0,
-                           0,
-                           0,
-                           0,
-                           0,
-                           has_previous ? 1u : 0u,
-                           0};
+    const uint32_t indices[8] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}), 0, 0, 0, 0, 0, has_previous ? 1u : 0u, 0};
     {
         Rhi::ScopedMarker marker(*m_device, "Scene buffers: export");
         RunPass(kLinearDepth, *m_linear, &c, sizeof(c), indices);
@@ -380,9 +379,24 @@ Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front, const 
     m_exported_frame = frame;
     m_previous_camera = camera;
     m_previous_camera_frame = frame;
+    m_has_history = has_previous;
+    m_near_plane = c.params[1];
+    // view_to_clip row 1 is (0, cot(fov_y / 2), 0, 0).
+    m_fov_y = camera.view_to_clip[5] > 0.0f ? 2.0f * std::atan(1.0f / camera.view_to_clip[5]) : 1.0f;
+    m_exported_now = true;
+    return true;
+}
 
-    if (m_debug_view == DebugView::Off)
+Rhi::Texture* SceneBuffers::EndFrame(uint64_t frame, Rhi::Texture* front, const float* jitter)
+{
+    const bool exported = Export(frame, jitter);
+    m_export_tried = false;
+    m_exported_now = false;
+    if (!exported || m_debug_view == DebugView::Off)
         return nullptr;
+    PassConstants& c = *reinterpret_cast<PassConstants*>(m_constants);
+    const bool has_previous = m_has_history;
+    uint32_t indices[8] = {m_device->TextureIndex(*m_depth, Rhi::Swizzle{}), 0, 0, 0, 0, 0, has_previous ? 1u : 0u, 0};
     if (m_debug_view == DebugView::Reprojection && front == nullptr)
         return nullptr;
     Rhi::ScopedMarker marker(*m_device, "Scene buffers: debug view");

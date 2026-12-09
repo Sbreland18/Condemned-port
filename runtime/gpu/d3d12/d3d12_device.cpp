@@ -3,6 +3,7 @@
 // translated Xenos shaders, textures, samplers, pipelines, and PIX-compatible debug markers.
 
 #include "d3d12_backend.h"
+#include "d3d12_upscalers.h"
 #include "log.h"
 
 #include <algorithm>
@@ -501,6 +502,59 @@ float4 main(V i) : SV_Target
         }
 
         void SetOverlay(ImDrawData* draw_data) override { m_overlay_data = m_overlay_ready ? draw_data : nullptr; }
+
+        // Rhi::Upscaler over an SDK backend (d3d12_upscalers.h): moves the frame's textures into
+        // the states the SDK takes, records it, then restores this device's root state.
+        class Upscaler final : public Rhi::Upscaler
+        {
+        public:
+            Upscaler(D3D12Device& device, std::unique_ptr<Rhi::D3D12::UpscalerBackend> backend)
+                : m_owner(device), m_backend(std::move(backend))
+            {
+            }
+            // The SDK frees resources the GPU may still use.
+            ~Upscaler() override { m_owner.WaitIdle(); }
+            const std::string& Name() const override { return m_backend->Name(); }
+            bool Dispatch(const Rhi::UpscaleParams& p) override { return m_owner.DispatchUpscaler(*m_backend, p); }
+
+        private:
+            D3D12Device& m_owner;
+            std::unique_ptr<Rhi::D3D12::UpscalerBackend> m_backend;
+        };
+
+        std::unique_ptr<Rhi::Upscaler> CreateUpscaler(const Rhi::UpscalerDesc& desc) override
+        {
+            std::unique_ptr<Rhi::D3D12::UpscalerBackend> backend;
+            switch (desc.kind)
+            {
+            case Rhi::UpscalerKind::Fsr:
+                backend = Rhi::D3D12::CreateFsrUpscaler(m_device.Get(), desc);
+                break;
+            }
+            if (backend == nullptr)
+                return nullptr;
+            return std::make_unique<Upscaler>(*this, std::move(backend));
+        }
+
+        bool DispatchUpscaler(Rhi::D3D12::UpscalerBackend& backend, const Rhi::UpscaleParams& p)
+        {
+            if (p.colour == nullptr || p.depth == nullptr || p.motion == nullptr || p.output == nullptr || !EnsureOpen())
+                return false;
+            auto& colour = static_cast<D3D12Texture&>(*p.colour);
+            auto& depth = static_cast<D3D12Texture&>(*p.depth);
+            auto& motion = static_cast<D3D12Texture&>(*p.motion);
+            auto& output = static_cast<D3D12Texture&>(*p.output);
+            PIXScopedEvent event(m_list.Get(), backend.Name().c_str());
+            TransitionPending();
+            constexpr D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            Use(colour, read);
+            Use(depth, read);
+            Use(motion, read);
+            Use(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const bool ok = backend.Dispatch(m_list.Get(), {colour.resource.Get(), depth.resource.Get(), motion.resource.Get(), output.resource.Get()}, p);
+            BindRootState();
+            return ok;
+        }
 
         bool QueryVideoMemory(uint64_t& used, uint64_t& budget) override
         {
@@ -1091,6 +1145,8 @@ float4 main(V i) : SV_Target
             rd.Format = ToDxgi(desc.format);
             rd.SampleDesc.Count = 1;
             rd.Flags = desc.render_target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
+            if (desc.unordered_access)
+                rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             if (desc.depth_stencil)
             {
                 // Typeless so the depth plane can also be sampled (TextureIndex), e.g. to pack it

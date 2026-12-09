@@ -105,8 +105,21 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_device.cpp
         gpu/d3d12/display_info.cpp
         gpu/d3d12/d3d12_shader_compiler.cpp
+        gpu/d3d12/d3d12_upscaler_fsr.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    # Upscaler SDKs (tools/fetch_sdks.py fetches the pinned files into git-ignored folders;
+    # docs/third-party-licenses.md). Each is compiled in only when its files are present.
+    set(FSR_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/fidelityfx")
+    if(EXISTS "${FSR_SDK_DIR}/upscalers/include/ffx_upscale.h" AND EXISTS "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll")
+        set(CONDEMNED_HAS_FSR ON)
+        target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_FSR=1)
+        target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${FSR_SDK_DIR}/api/include" "${FSR_SDK_DIR}/upscalers/include")
+        message(STATUS "AMD FSR SDK: found (${FSR_SDK_DIR})")
+    else()
+        set(CONDEMNED_HAS_FSR OFF)
+        message(STATUS "AMD FSR SDK: not found, FSR is left out (run tools/fetch_sdks.py)")
+    endif()
     target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
     target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel CondemnedImGuiD3D12 d3d12 dxgi dxguid)
@@ -161,6 +174,14 @@ if(CONDEMNED_RHI_D3D12)
             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxcompiler.dll"
             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxil.dll"
             "$<TARGET_FILE_DIR:Condemned>")
+    if(CONDEMNED_HAS_FSR)
+        # AMD-signed FSR DLLs, loaded at run time from the executable's folder.
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll"
+                "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll"
+                "$<TARGET_FILE_DIR:Condemned>")
+    endif()
 
     # Present-pass shaders (SDR and HDR10) compile; uses the dxcompiler.dll copied above.
     add_executable(PresentShaderTest gpu/present_shader_test.cpp)

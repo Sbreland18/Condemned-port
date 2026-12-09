@@ -68,6 +68,7 @@ namespace Rhi
         Format format = Format::R8G8B8A8_UNORM;
         bool render_target = false;
         bool depth_stencil = false; // format D32_FLOAT_S8
+        bool unordered_access = false; // written by compute work (an upscaler's output)
         const char* name = "";
     };
 
@@ -159,6 +160,45 @@ namespace Rhi
 
     enum class ConstantBlock : uint8_t { Vertex = 0, Pixel = 1, Shared = 2 };
 
+    // Temporal upscalers (CLAUDE.md §5.5): one interface over the vendor SDKs, implemented by
+    // the backend (the SDKs record into its command lists). Which ones a build has depends on
+    // the SDK files fetched by tools/fetch_sdks.py.
+    enum class UpscalerKind : uint8_t
+    {
+        Fsr, // AMD FSR (FSR SDK / FidelityFX API): FSR 4 on the GPUs that run it, FSR 3.1 elsewhere
+    };
+    struct UpscalerDesc
+    {
+        UpscalerKind kind = UpscalerKind::Fsr;
+        uint32_t render_width = 0, render_height = 0;   // the most the inputs will be
+        uint32_t display_width = 0, display_height = 0; // the output
+    };
+    // One frame's inputs, at render resolution unless noted. Textures are sampled, except
+    // output, which needs unordered_access.
+    struct UpscaleParams
+    {
+        Texture* colour = nullptr; // the scene before post-processing and the HUD (LDR)
+        Texture* depth = nullptr;  // device depth, R32_FLOAT: 0 near .. 1 at infinity (not inverted)
+        Texture* motion = nullptr; // R16G16_FLOAT, pixels, previous - current position, +y down,
+                                   // without jitter
+        Texture* output = nullptr; // display resolution, same format as colour
+        uint32_t render_width = 0, render_height = 0;
+        float jitter[2] = {};      // the frame's jitter in pixels (+x right, +y down), as drawn
+        float frame_ms = 16.7f;
+        float near_plane = 1.0f;   // the far plane is at infinity
+        float fov_y = 1.0f;        // radians
+        float sharpness = 0.0f;    // 0 = no extra sharpening, up to 1
+        bool reset = false;        // no history: first frame, cut, or the inputs changed
+    };
+    class Upscaler
+    {
+    public:
+        virtual ~Upscaler() = default;
+        virtual const std::string& Name() const = 0; // e.g. "AMD FSR 3.1.6" (the version that runs)
+        // Records the upscale into the current frame. False on failure (logged).
+        virtual bool Dispatch(const UpscaleParams& params) = 0;
+    };
+
     class Device
     {
     public:
@@ -239,6 +279,13 @@ namespace Rhi
         virtual bool InitOverlay() { return false; }
         virtual void BeginOverlayFrame() {}
         virtual void SetOverlay(ImDrawData* draw_data) { (void)draw_data; }
+
+        // A temporal upscaler, or nullptr if this build or GPU has none of that kind (logged).
+        virtual std::unique_ptr<Upscaler> CreateUpscaler(const UpscalerDesc& desc)
+        {
+            (void)desc;
+            return nullptr;
+        }
 
         // Video memory in use by this process and the budget the OS gives it (bytes, the
         // adapter's local memory). False if unknown.

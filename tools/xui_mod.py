@@ -598,12 +598,13 @@ PC_ROWS = [
     ('PC_HDR', 'check', 'HDR output *'),
     ('PC_Aspect', 'list', 'Aspect ratio *'),
     ('PC_PerfOverlay', 'check', 'Performance overlay'),
-    ('PC_Effects', 'button', 'Effects', FX_SCENE),
+    ('PC_Effects', 'button', 'Graphics', FX_SCENE),
 ]
 PC_NOTE = '* Applies after restarting the game'
-# The Effects page (PC Settings > Effects): the game's own effects, each on or off
-# (patches/post_fx.cpp).
+# The Graphics page (PC Settings > Graphics, frontEnd_PCFx.xur): the upscaler, then the game's
+# own effects, each on or off (patches/post_fx.cpp).
 FX_ROWS = [
+    ('FX_Upscaler', 'list', 'Upscaler'),
     ('FX_HeadBob', 'check', 'Head bob'),
     ('FX_CameraShake', 'check', 'Camera kick when hit'),
     ('FX_DamageBlur', 'check', 'Blur when hit'),
@@ -728,7 +729,7 @@ def build_package(archive):
     i = names.index('frontend_options.xur')
     name, blob, trailer = files[i]
     pc = make_pc_scene(blob, schema).serialize()
-    fx = make_pc_scene(blob, schema, 'Effects', FX_ROWS, None).serialize()
+    fx = make_pc_scene(blob, schema, 'Graphics', FX_ROWS, None).serialize()
     files[i] = (name, edit_options(Scene(blob, schema)).serialize(), trailer)
     files.insert(i + 1, (PC_SCENE, pc, trailer))
     files.insert(i + 2, (FX_SCENE, fx, trailer))

@@ -46,3 +46,6 @@ CMakeUserPresets.json
 # Python
 __pycache__/
 *.pyc
+
+# Pinned SDK files fetched by tools/fetch_sdks.py (headers and signed binaries)
+/runtime/thirdparty/fidelityfx/

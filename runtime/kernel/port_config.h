@@ -45,6 +45,12 @@ namespace Port
         // Performance overlay (runtime/gpu/perf_overlay.h): frame rate, frame-time graph, 1% and
         // 0.1% lows, video memory. F3 shows or hides it for the session.
         bool performance_overlay = false;
+        // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
+        // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
+        // post-processing and the HUD, at the render resolution (native AA). Only the
+        // upscalers this build has (tools/fetch_sdks.py) are offered.
+        enum class Upscaler : unsigned char { Off, Fsr };
+        Upscaler upscaler = Upscaler::Off;
 
         static const Config& Get();
     };

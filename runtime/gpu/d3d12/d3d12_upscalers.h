@@ -1,0 +1,41 @@
+#pragma once
+// Vendor upscaler SDKs inside the D3D12 backend. Each SDK records into the backend's command
+// list with raw D3D12 objects; d3d12_device.cpp wraps one in Rhi::Upscaler, keeps its own
+// resource state tracking right around the dispatch and restores its root state afterwards.
+
+#include "rhi.h"
+
+#include <memory>
+#include <string>
+
+struct ID3D12Device;
+struct ID3D12GraphicsCommandList;
+struct ID3D12Resource;
+
+namespace Rhi::D3D12
+{
+    // The frame's resources. On entry and on return: the inputs in PIXEL_SHADER_RESOURCE |
+    // NON_PIXEL_SHADER_RESOURCE, the output in UNORDERED_ACCESS.
+    struct UpscaleResources
+    {
+        ID3D12Resource* colour = nullptr;
+        ID3D12Resource* depth = nullptr;
+        ID3D12Resource* motion = nullptr;
+        ID3D12Resource* output = nullptr;
+    };
+
+    class UpscalerBackend
+    {
+    public:
+        virtual ~UpscalerBackend() = default;
+        virtual const std::string& Name() const = 0;
+        // Records into list; the list's descriptor heaps and root signatures are the SDK's
+        // afterwards. False on failure (logged).
+        virtual bool Dispatch(ID3D12GraphicsCommandList* list, const UpscaleResources& resources, const UpscaleParams& params) = 0;
+    };
+
+    // AMD FSR through the FSR SDK's API loader (amd_fidelityfx_loader_dx12.dll next to the
+    // executable, d3d12_upscaler_fsr.cpp). nullptr if this build has no FSR SDK, or the DLLs
+    // are missing or refuse the device (logged).
+    std::unique_ptr<UpscalerBackend> CreateFsrUpscaler(ID3D12Device* device, const UpscalerDesc& desc);
+}

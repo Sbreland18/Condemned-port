@@ -7,6 +7,10 @@
   then `cmake --build build/xenosrecomp`. Condemned's shader containers use an older
   header (flags 0x102A0E0x) than the one XenosRecomp scans for (0x102A11xx); see
   docs/phase2-render.md.
+- `fetch_sdks.py`: downloads the pinned upscaler SDK files (headers, signed DLLs) into
+  git-ignored folders under `runtime/thirdparty/`, checking each file's SHA-256
+  (`py tools/fetch_sdks.py`; `--check` only reports). Versions and licences:
+  `docs/third-party-licenses.md`.
 - `config.toml`: XenonRecomp config for default_unpacked.xex.
 - `switch_tables.toml`: jump tables found by XenonAnalyse (addresses only).
 - `god2iso.py`, `gdf_extract.py`, `xex_info.py`: Phase 0 extraction helpers.
