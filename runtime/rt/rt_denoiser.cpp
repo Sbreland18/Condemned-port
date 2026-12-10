@@ -135,8 +135,12 @@ std::unique_ptr<NrdDenoiser> NrdDenoiser::Create(Rhi::Device& device, Kind kind,
         Rhi::FixedComputeDesc fd;
         fd.dxil = pd.computeShaderDXIL.bytecode;
         fd.dxil_size = size_t(pd.computeShaderDXIL.size);
-        fd.spirv = pd.computeShaderSPIRV.bytecode; // none while NRD_EMBEDS_SPIRV_SHADERS is off
+        fd.spirv = pd.computeShaderSPIRV.bytecode; // NRD_EMBEDS_SPIRV_SHADERS (runtime/CMakeLists.txt)
         fd.spirv_size = size_t(pd.computeShaderSPIRV.size);
+        fd.spirv_sampler_shift = lib->spirvBindingOffsets.samplerOffset;
+        fd.spirv_texture_shift = lib->spirvBindingOffsets.textureOffset;
+        fd.spirv_constant_shift = lib->spirvBindingOffsets.constantBufferOffset;
+        fd.spirv_storage_shift = lib->spirvBindingOffsets.storageTextureAndBufferOffset;
         fd.name = pd.shaderIdentifier;
         fd.constants_register = id.constantBufferRegisterIndex;
         fd.constants_space = id.constantBufferAndSamplersSpaceIndex;

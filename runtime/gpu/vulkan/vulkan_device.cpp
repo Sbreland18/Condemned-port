@@ -2,20 +2,28 @@
 // behind the same Rhi::Device interface. CondemnedGpuVulkan is the only target that includes
 // Vulkan headers (CLAUDE.md §2, RHI boundary).
 //
-// Milestones 1 to 3 (this file so far): instance (validation layer with --gpu-validation, built
+// Milestones 1 to 4 (this file so far): instance (validation layer with --gpu-validation, built
 // by tools/build_vulkan_layers.py), adapter choice, device, Win32 surface, swap chain, frames in
 // flight, textures and buffers (Vulkan Memory Allocator) with their uploads, clears, copies,
 // read-back, debug labels; raster pipelines, bindless texture views and samplers, constants and
 // draws; the present pass (present_shaders.h, as the D3D12 backend's: SDR or HDR10, the colour
-// matrix), the Dear ImGui overlay, --capture-output, GPU frame time and video memory.
+// matrix), the Dear ImGui overlay, --capture-output, GPU frame time and video memory; ray
+// tracing (Phase 5's runtime/rt/): acceleration structures, ray queries in compute and pixel
+// shaders, compute pipelines (bindless, and fixed-binding for NRD's SPIR-V), the scene capture
+// through transform feedback, buffer copies and texture reads without waiting.
 //
 // Binding model (as the D3D12 backend's root signature; xenos_shader_common.h):
 //   set 0-2  bindless 2D / 3D / cube texture views (t0 space0-2), one index space for all three
 //   set 3    bindless samplers (s0 space3)
 //   set 4    the constant blocks b0-b3 space4 (vertex, pixel, shared, previous), dynamic uniform
 //            buffers in the frame's upload memory
+//            (and binding 5: the raster ray constants, b5 space4)
+//   set 5    with ray tracing: the raster ray bindings (t0-t2 space5: scene, two buffers)
 //   push constants: the buffer addresses of the vertex, pixel and shared blocks, which the
 //            translated shaders' SPIR-V branch reads (g_PushConstants)
+// Compute (m_compute_layout): sets 0-3 as above, set 4 Rhi::ComputeBindings (ComputeBindArgs
+// maps the registers); fixed-binding pipelines have layouts of their own, one set per register
+// space. Their sets last a frame (AllocateFrameSet).
 
 #include "vulkan_backend.h"
 #include "vulkan_common.h"
@@ -26,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -40,6 +49,8 @@ namespace
     constexpr uint32_t kFramesInFlight = 3;
     constexpr VkDeviceSize kStagingChunk = VkDeviceSize(16) << 20;
     constexpr uint32_t kConstantBlocks = 4;        // Rhi::ConstantBlock
+    constexpr uint32_t kBlockSlots = 5;            // those, then the raster ray constants (b5 space4: set 4 binding 5)
+    constexpr uint32_t kComputeOutputs = 6;        // Rhi::ComputeBindings output, more_outputs (u0-u5)
     constexpr VkDeviceSize kConstantRange = 4352;  // bytes a constant block binding covers (256 float4 + a row of extras)
     constexpr uint32_t kBindlessViews = 65536;     // as the D3D12 backend's view heap, within the device's limits
     constexpr uint32_t kSamplerCount = 256;        // as the D3D12 backend's sampler heap
@@ -87,6 +98,9 @@ namespace
         }
         return VK_FORMAT_UNDEFINED;
     }
+
+    // Set 4's binding for a constant slot: b0-b3 space4, then the raster ray constants at b5.
+    constexpr uint32_t SlotBinding(uint32_t slot) { return slot < kConstantBlocks ? slot : 5; }
 
     bool IntegerFormat(Rhi::Format format)
     {
@@ -145,7 +159,12 @@ namespace
     constexpr VkAccessFlags2 kWriteAccess = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
                                             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    constexpr VkPipelineStageFlags2 kSampleStages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    constexpr VkPipelineStageFlags2 kSampleStages =
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    constexpr VkAccessFlags2 kStorageAccess = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    // What a buffer's later readers may be: draws (vertex and index fetch, the pixel shaders'
+    // ray queries), compute shaders, structure builds, copies.
+    constexpr VkAccessFlags2 kAnyRead = VK_ACCESS_2_MEMORY_READ_BIT;
     constexpr VkPipelineStageFlags2 kDepthStages =
         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 
@@ -174,6 +193,7 @@ namespace
         VkImage image = VK_NULL_HANDLE;
         VmaAllocation allocation = VK_NULL_HANDLE;
         VkImageView attachment = VK_NULL_HANDLE; // render-target / depth-stencil view (2D textures)
+        VkImageView direct = VK_NULL_HANDLE;     // 2D, no swizzle: compute storage and fixed-binding views (DirectView)
         std::vector<TextureView> views;          // bindless views (TextureIndex)
         // Last use, for barriers.
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -191,6 +211,10 @@ namespace
         uint32_t size = 0;
         VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation allocation = VK_NULL_HANDLE;
+        VkDeviceAddress address = 0; // with ray tracing (structure builds read through it)
+        // CreateStreamOutputBuffer: transform feedback writes it; its byte counter is the u32 at
+        // offset size. so_reset: the next capture starts at offset 0 (SetStreamOutput).
+        bool stream_output = false, so_reset = false;
         std::weak_ptr<VulkanDevice*> owner;
     };
 
@@ -199,6 +223,42 @@ namespace
     public:
         ~VulkanPipeline() override; // hands the pipeline to the device (Retire)
         VkPipeline pipeline = VK_NULL_HANDLE;
+        bool stream_output = false; // the scene capture (transform feedback, nothing rasterized)
+        std::weak_ptr<VulkanDevice*> owner;
+    };
+
+    // An acceleration structure in a buffer of its own that grows as needed (as the D3D12
+    // backend's), with its build scratch.
+    class VulkanAccelerationStructure final : public Rhi::AccelerationStructure
+    {
+    public:
+        ~VulkanAccelerationStructure() override; // hands everything to the device (Retire)
+        std::string name;
+        VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+        VkDeviceAddress address = 0; // of the structure (instances refer to bottom levels by it)
+        VkBuffer buffer = VK_NULL_HANDLE, scratch = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE, scratch_allocation = VK_NULL_HANDLE;
+        VkDeviceSize size = 0, scratch_size = 0;
+        VkDeviceAddress scratch_address = 0;
+        std::weak_ptr<VulkanDevice*> owner;
+    };
+
+    // A compute pipeline: the bindless one (m_compute_layout; Rhi::ComputeBindings) or a
+    // fixed-binding one with its own layout (Rhi::FixedComputeDesc).
+    class VulkanComputePipeline final : public Rhi::ComputePipeline
+    {
+    public:
+        ~VulkanComputePipeline() override; // hands the pipeline (and its own layouts) to the device
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        bool fixed = false;
+        // Fixed: the layout, one set layout per register space (index = set), and where the
+        // constants, textures and storage textures are.
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        std::vector<VkDescriptorSetLayout> set_layouts;
+        std::vector<bool> set_used;
+        uint32_t constants_set = 0, constants_binding = 0;
+        uint32_t resources_set = 0, texture_binding = 0, storage_binding = 0;
+        uint32_t textures = 0, storage_textures = 0;
         std::weak_ptr<VulkanDevice*> owner;
     };
 
@@ -232,6 +292,22 @@ namespace
         std::vector<StagingChunk> staging;
         size_t staging_chunk = 0;
         VkDeviceSize staging_offset = 0;
+        // Descriptor sets that last one frame (compute dispatches, the raster ray bindings),
+        // from pools reset when the frame's slot is reused.
+        std::vector<VkDescriptorPool> descriptor_pools;
+        size_t descriptor_pool = 0;
+    };
+
+    // A texture read without waiting (RequestRead / FetchRead): host memory, filled by the frame
+    // `frame` recorded in slot `slot`.
+    struct PendingRead
+    {
+        uint64_t ticket = 0, frame = 0;
+        uint32_t slot = 0, row_bytes = 0, rows = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        VkDeviceSize capacity = 0;
+        const uint8_t* mapped = nullptr;
     };
 
     // Resources released while the GPU may still use them, freed once frame `frame` is done.
@@ -242,6 +318,9 @@ namespace
         VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation allocation = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
+        VkAccelerationStructureKHR structure = VK_NULL_HANDLE; // destroyed before its buffer
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        std::vector<VkDescriptorSetLayout> set_layouts;
         std::vector<VkImageView> views;
         std::vector<uint32_t> indices; // bindless view indices, free again afterwards
     };
@@ -311,6 +390,11 @@ namespace
             m_self = std::make_shared<VulkanDevice*>(this);
             if (!CreateDefaults())
                 return false;
+            if (m_ray_tracing && !CreateRayDefaults())
+            {
+                LOG_GPU(ERROR, "Vulkan: the ray tracing defaults could not be made");
+                return false;
+            }
             m_linear_clamp = SamplerIndex(Rhi::SamplerDesc{});
             return true;
         }
@@ -576,11 +660,13 @@ namespace
 
         // ---- Shaders and pipelines -----------------------------------------------------------
 
-        // Shader model 6.0: this backend has no ray queries in raster shaders yet (milestone 4),
-        // so xenos_shader_common.h's ray-traced reflections are left out (RasterRayQueries).
         bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error) override
         {
-            return Rhi::Vulkan::CompileSpirv(hlsl, pixel ? L"ps_6_0" : L"vs_6_0", bytecode, error);
+            // As the D3D12 backend: pixel shaders that sample a cube map are compiled for shader
+            // model 6.5 where the device traces rays (xenos_shader_common.h: their ray-traced
+            // reflections use RayQuery); everything else for 6.0.
+            const bool ray_query = pixel && m_ray_tracing && hlsl.find("tfetchCube(s") != std::string::npos;
+            return Rhi::Vulkan::CompileSpirv(hlsl, ray_query ? L"ps_6_5" : pixel ? L"ps_6_0" : L"vs_6_0", bytecode, error);
         }
 
         std::unique_ptr<Rhi::Pipeline> CreatePipeline(const Rhi::PipelineDesc& desc) override
@@ -592,14 +678,7 @@ namespace
         std::unique_ptr<Rhi::Pipeline> CreatePipelineFor(const Rhi::PipelineDesc& desc, VkFormat color0)
         {
             if (desc.stream_output)
-            {
-                if (!m_stream_output_logged)
-                {
-                    m_stream_output_logged = true;
-                    LOG_GPU(ERROR, "Vulkan: stream-output (geometry capture) pipelines come with milestone 4 (docs/phase6-vulkan.md)");
-                }
-                return nullptr;
-            }
+                return CreateStreamOutputPipeline(desc); // nullptr without ray tracing, as the D3D12 backend
             if (desc.vertex_shader == nullptr || desc.pixel_shader == nullptr)
             {
                 LOG_GPU(ERROR, "Vulkan: CreatePipeline without a vertex or pixel shader");
@@ -938,20 +1017,8 @@ namespace
         {
             auto b = std::make_unique<VulkanBuffer>();
             b->size = size;
-            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            bi.size = std::max<uint32_t>(size, 4);
-            bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            VmaAllocationCreateInfo ai{};
-            ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-            if (!Check(vmaCreateBuffer(m_allocator, &bi, &ai, &b->buffer, &b->allocation, nullptr), "vmaCreateBuffer"))
+            if (!MakeBuffer(*b, size, 0, name))
                 return nullptr;
-            Name(VK_OBJECT_TYPE_BUFFER, uint64_t(b->buffer), name);
-            b->owner = m_self;
-            {
-                std::lock_guard lock(m_garbage_mutex);
-                m_live_buffers.insert(b.get());
-            }
             return b;
         }
 
@@ -1153,13 +1220,450 @@ namespace
         void Draw(uint32_t vertex_count, uint32_t first_vertex) override
         {
             if (PrepareDraw())
+            {
                 vkCmdDraw(m_frames[m_frame_slot].commands, vertex_count, 1, first_vertex, 0);
+                FinishDraw();
+            }
         }
 
         void DrawIndexed(uint32_t index_count, int32_t base_vertex) override
         {
             if (PrepareDraw())
+            {
                 vkCmdDrawIndexed(m_frames[m_frame_slot].commands, index_count, 1, 0, base_vertex, 0);
+                FinishDraw();
+            }
+        }
+
+        // ---- Ray tracing, compute, stream output, reads (milestone 4) --------------------------
+
+        bool RayTracingSupported() const override { return m_ray_tracing; }
+        // Ray queries work in every stage where the device has them.
+        bool RasterRayQueries() const override { return m_ray_tracing; }
+
+        // Set 5 of the frame's draws (xenos_shader_common.h: t0-t2 space5), and the ray
+        // constants (b5 space4: the fifth constant slot). Absent parts get the empty scene and
+        // the small buffer, which the shaders do not read (they trace only when the draw's
+        // constants say so).
+        void SetRasterRayBindings(const Rhi::RasterRayBindings* bindings) override
+        {
+            if (!m_ray_tracing || !EnsureOpen())
+                return;
+            VkAccelerationStructureKHR scene = static_cast<VulkanAccelerationStructure&>(*m_empty_scene).handle;
+            VkBuffer buffers[2] = {static_cast<VulkanBuffer&>(*m_dummy_buffer).buffer, static_cast<VulkanBuffer&>(*m_dummy_buffer).buffer};
+            if (bindings != nullptr)
+            {
+                auto* s = static_cast<VulkanAccelerationStructure*>(bindings->scene);
+                if (s != nullptr && s->handle != VK_NULL_HANDLE)
+                    scene = s->handle;
+                for (int i = 0; i < 2; ++i)
+                    if (auto* b = static_cast<VulkanBuffer*>(bindings->buffers[i]); b != nullptr)
+                        buffers[i] = b->buffer;
+                if (bindings->constants_size != 0)
+                {
+                    const StagingSpan span = Stage(bindings->constants_size, m_constant_alignment, kConstantRange);
+                    if (span.data == nullptr)
+                        return;
+                    std::memcpy(span.data, bindings->constants, bindings->constants_size);
+                    m_blocks[kConstantBlocks] = {span.chunk, span.offset, std::min<VkDeviceSize>(bindings->constants_size, kConstantRange)};
+                    m_constants_dirty = true;
+                }
+            }
+            BindRasterRays(scene, buffers);
+        }
+
+        std::unique_ptr<Rhi::Buffer> CreateStreamOutputBuffer(uint32_t size, const char* name) override
+        {
+            if (!m_ray_tracing)
+                return nullptr;
+            auto b = std::make_unique<VulkanBuffer>();
+            b->size = (size + 15) & ~15u;
+            b->stream_output = true;
+            // + the transform feedback byte counter (u32) at offset size, as the D3D12 backend's
+            // filled-size counter.
+            if (!MakeBuffer(*b, VkDeviceSize(b->size) + 16,
+                            VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT,
+                            name))
+                return nullptr;
+            return b;
+        }
+
+        void SetStreamOutput(Rhi::Buffer* buffer, bool reset) override
+        {
+            if (!m_ray_tracing || !EnsureOpen())
+                return;
+            auto* b = static_cast<VulkanBuffer*>(buffer);
+            m_stream_output = b != nullptr && b->stream_output ? b : nullptr;
+            if (m_stream_output != nullptr && reset)
+                m_stream_output->so_reset = true; // the next capture writes from offset 0 (no counter)
+        }
+
+        std::unique_ptr<Rhi::AccelerationStructure> CreateAccelerationStructure(const char* name) override
+        {
+            if (!m_ray_tracing)
+                return nullptr;
+            auto a = std::make_unique<VulkanAccelerationStructure>();
+            a->name = name != nullptr ? name : "";
+            a->owner = m_self;
+            std::lock_guard lock(m_garbage_mutex);
+            m_live_structures.insert(a.get());
+            return a;
+        }
+
+        bool BuildBottomLevel(Rhi::AccelerationStructure& blas, const std::vector<Rhi::RayGeometry>& geometry, bool fast_build) override
+        {
+            if (!m_ray_tracing || geometry.empty() || !EnsureOpen())
+                return false;
+            std::vector<VkAccelerationStructureGeometryKHR> geometries;
+            std::vector<uint32_t> counts;
+            for (const auto& g : geometry)
+            {
+                auto* b = static_cast<VulkanBuffer*>(g.vertices);
+                if (b == nullptr || b->address == 0 || g.vertex_count < 3)
+                    continue;
+                VkAccelerationStructureGeometryKHR d{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+                d.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                d.flags = g.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+                auto& t = d.geometry.triangles;
+                t.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+                t.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+                t.vertexData.deviceAddress = b->address + g.offset;
+                t.vertexStride = g.stride;
+                const uint32_t vertices = g.vertex_count - g.vertex_count % 3;
+                t.maxVertex = vertices - 1;
+                t.indexType = VK_INDEX_TYPE_NONE_KHR;
+                geometries.push_back(d);
+                counts.push_back(vertices / 3);
+            }
+            if (geometries.empty())
+                return false;
+            Rhi::ScopedMarker marker(*this, "BLAS build");
+            return BuildStructure(m_frames[m_frame_slot].commands, static_cast<VulkanAccelerationStructure&>(blas),
+                                  VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                                  fast_build ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+                                             : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                                  geometries, counts);
+        }
+
+        bool BuildTopLevel(Rhi::AccelerationStructure& tlas, const std::vector<Rhi::RayInstance>& instances) override
+        {
+            if (!m_ray_tracing || instances.empty() || !EnsureOpen())
+                return false;
+            const StagingSpan span = Stage(instances.size() * sizeof(VkAccelerationStructureInstanceKHR), 16);
+            if (span.data == nullptr)
+                return false;
+            auto* out = reinterpret_cast<VkAccelerationStructureInstanceKHR*>(span.data);
+            uint32_t n = 0;
+            for (const auto& i : instances)
+            {
+                auto* blas = static_cast<VulkanAccelerationStructure*>(i.blas);
+                if (blas == nullptr || blas->handle == VK_NULL_HANDLE)
+                    continue;
+                // The same 64 bytes as D3D12_RAYTRACING_INSTANCE_DESC: a 3x4 row-major transform,
+                // the 24-bit id (InstanceID(): the custom index), the mask, the structure's address.
+                VkAccelerationStructureInstanceKHR d{};
+                std::memcpy(&d.transform, i.transform, sizeof(d.transform));
+                d.instanceCustomIndex = i.id & 0xFFFFFF;
+                d.mask = i.mask;
+                d.accelerationStructureReference = blas->address;
+                out[n++] = d;
+            }
+            if (n == 0)
+                return false;
+            VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+            g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            g.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+            g.geometry.instances.data.deviceAddress = m_frames[m_frame_slot].staging[span.chunk].address + span.offset;
+            Rhi::ScopedMarker marker(*this, "TLAS build");
+            return BuildStructure(m_frames[m_frame_slot].commands, static_cast<VulkanAccelerationStructure&>(tlas),
+                                  VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+                                  {g}, {n});
+        }
+
+        void CopyBuffer(Rhi::Buffer& dst, uint32_t dst_offset, Rhi::Buffer& src, uint32_t src_offset, uint32_t size) override
+        {
+            auto& d = static_cast<VulkanBuffer&>(dst);
+            auto& s = static_cast<VulkanBuffer&>(src);
+            if (size == 0 || &d == &s || dst_offset + uint64_t(size) > d.size || src_offset + uint64_t(size) > s.size || !EnsureOpen())
+                return;
+            EndRendering();
+            MemoryBarrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                          VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            const VkBufferCopy region{src_offset, dst_offset, size};
+            vkCmdCopyBuffer(m_frames[m_frame_slot].commands, s.buffer, d.buffer, 1, &region);
+            MemoryBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          kAnyRead | VK_ACCESS_2_MEMORY_WRITE_BIT);
+            m_so_sync = true;
+        }
+
+        uint64_t RequestRead(Rhi::Texture& texture) override
+        {
+            auto& t = static_cast<VulkanTexture&>(texture);
+            if (t.desc.kind != Rhi::TextureKind::Texture2D || t.desc.depth_stencil || Rhi::IsBlockCompressed(t.desc.format) ||
+                Rhi::FormatBytes(t.desc.format) == 0 || !EnsureOpen())
+                return 0;
+            EndRendering();
+            PendingRead r;
+            r.row_bytes = t.desc.width * Rhi::FormatBytes(t.desc.format);
+            r.rows = t.desc.height;
+            const VkDeviceSize bytes = VkDeviceSize(r.row_bytes) * r.rows;
+            // A buffer from an earlier read if one is big enough (reads made every frame).
+            for (size_t i = 0; i < m_read_pool.size() && r.buffer == VK_NULL_HANDLE; ++i)
+                if (m_read_pool[i].capacity >= bytes)
+                {
+                    r.buffer = m_read_pool[i].buffer, r.allocation = m_read_pool[i].allocation;
+                    r.capacity = m_read_pool[i].capacity, r.mapped = m_read_pool[i].mapped;
+                    m_read_pool.erase(m_read_pool.begin() + std::ptrdiff_t(i));
+                }
+            if (r.buffer == VK_NULL_HANDLE)
+            {
+                VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                bi.size = bytes;
+                bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                VmaAllocationCreateInfo ai{};
+                ai.usage = VMA_MEMORY_USAGE_AUTO;
+                ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+                VmaAllocationInfo info{};
+                if (!Check(vmaCreateBuffer(m_allocator, &bi, &ai, &r.buffer, &r.allocation, &info), "vmaCreateBuffer (RequestRead)"))
+                    return 0;
+                r.capacity = bytes;
+                r.mapped = static_cast<const uint8_t*>(info.pMappedData);
+            }
+            Use(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {t.desc.width, t.desc.height, 1};
+            vkCmdCopyImageToBuffer(m_frames[m_frame_slot].commands, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.buffer, 1, &region);
+            MemoryBarrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+                          VK_ACCESS_2_HOST_READ_BIT);
+            r.ticket = m_next_read++;
+            r.frame = m_frame_number;
+            r.slot = m_frame_slot;
+            // Reads never fetched (their requester went away) go, oldest first, once the GPU is
+            // done with them.
+            if (m_reads.size() >= 64)
+            {
+                RetireReadBuffer(m_reads.front());
+                m_reads.erase(m_reads.begin());
+            }
+            m_reads.push_back(r);
+            return r.ticket;
+        }
+
+        bool FetchRead(uint64_t ticket, std::vector<uint8_t>& data) override
+        {
+            for (size_t i = 0; i < m_reads.size(); ++i)
+            {
+                PendingRead& r = m_reads[i];
+                if (r.ticket != ticket)
+                    continue;
+                if (!FrameDone(r.frame, r.slot))
+                    return false;
+                vmaInvalidateAllocation(m_allocator, r.allocation, 0, VK_WHOLE_SIZE);
+                data.assign(r.mapped, r.mapped + size_t(r.row_bytes) * r.rows);
+                if (m_read_pool.size() < 8)
+                    m_read_pool.push_back(r); // the GPU is done with it
+                else
+                    vmaDestroyBuffer(m_allocator, r.buffer, r.allocation);
+                m_reads.erase(m_reads.begin() + std::ptrdiff_t(i));
+                return true;
+            }
+            return false;
+        }
+
+        std::unique_ptr<Rhi::ComputePipeline> CreateComputePipeline(const std::string& hlsl, const char* name, std::string& error) override
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto p = MakeComputePipeline(hlsl, name, error);
+            m_compute_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            m_compute_work_count++;
+            return p;
+        }
+
+        // Rhi::ComputeBindings through set 4 of m_compute_layout (CreateRayBindings), the
+        // bindless textures and samplers through sets 0 and 3, as the draws'.
+        void Dispatch(Rhi::ComputePipeline& pipeline, const Rhi::ComputeBindings& bindings, uint32_t x, uint32_t y, uint32_t z) override
+        {
+            auto& p = static_cast<VulkanComputePipeline&>(pipeline);
+            if (!m_ray_tracing || p.fixed || !EnsureOpen())
+                return;
+            BeginCompute();
+            Frame& f = m_frames[m_frame_slot];
+            VkDescriptorSet set = AllocateFrameSet(m_compute_set_layout);
+            if (set == VK_NULL_HANDLE)
+                return;
+            const StagingSpan constants = Stage(std::max<uint32_t>(bindings.constants_size, 16), m_constant_alignment, kConstantRange);
+            if (constants.data == nullptr)
+                return;
+            std::memset(constants.data, 0, 16);
+            if (bindings.constants_size != 0)
+                std::memcpy(constants.data, bindings.constants, bindings.constants_size);
+            auto* scene = static_cast<VulkanAccelerationStructure*>(bindings.scene);
+            VkAccelerationStructureKHR structure = scene != nullptr && scene->handle != VK_NULL_HANDLE
+                                                       ? scene->handle
+                                                       : static_cast<VulkanAccelerationStructure&>(*m_empty_scene).handle;
+            VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+            as.accelerationStructureCount = 1;
+            as.pAccelerationStructures = &structure;
+            VkDescriptorBufferInfo ubo{constants.buffer, constants.offset, std::max<VkDeviceSize>(bindings.constants_size, kConstantRange)};
+            VkDescriptorBufferInfo ssbo[2];
+            for (int i = 0; i < 2; ++i)
+            {
+                auto* b = static_cast<VulkanBuffer*>(bindings.buffers[i]);
+                ssbo[i] = {b != nullptr ? b->buffer : static_cast<VulkanBuffer&>(*m_dummy_buffer).buffer, 0, VK_WHOLE_SIZE};
+            }
+            Rhi::Texture* outputs[kComputeOutputs] = {bindings.output, bindings.more_outputs[0], bindings.more_outputs[1],
+                                                      bindings.more_outputs[2], bindings.more_outputs[3], bindings.more_outputs[4]};
+            VkDescriptorImageInfo images[kComputeOutputs];
+            for (uint32_t i = 0; i < kComputeOutputs; ++i)
+            {
+                auto* t = static_cast<VulkanTexture*>(outputs[i]);
+                if (t != nullptr && (!t->desc.unordered_access || t->desc.kind != Rhi::TextureKind::Texture2D))
+                {
+                    LOG_GPU(ERROR, "Vulkan: compute output '%s' was not made with unordered_access", t->name.c_str());
+                    t = nullptr;
+                }
+                if (t == nullptr)
+                    t = &static_cast<VulkanTexture&>(*m_dummy_storage);
+                VkImageView view = DirectView(*t);
+                if (view == VK_NULL_HANDLE)
+                    return;
+                Use(*t, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kStorageAccess);
+                images[i] = {VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+            }
+            VkWriteDescriptorSet writes[5]{};
+            for (auto& w : writes)
+            {
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = set;
+            }
+            writes[0].dstBinding = 0, writes[0].descriptorCount = 1, writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            writes[0].pBufferInfo = &ubo;
+            writes[1].pNext = &as;
+            writes[1].dstBinding = 1, writes[1].descriptorCount = 1;
+            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            writes[2].dstBinding = 2, writes[2].descriptorCount = 1, writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[2].pBufferInfo = &ssbo[0];
+            writes[3].dstBinding = 3, writes[3].descriptorCount = 1, writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[3].pBufferInfo = &ssbo[1];
+            writes[4].dstBinding = 4, writes[4].descriptorCount = kComputeOutputs; // across bindings 4-9 (consecutive, alike)
+            writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[4].pImageInfo = images;
+            vkUpdateDescriptorSets(m_device, 5, writes, 0, nullptr);
+            VkCommandBuffer cb = f.commands;
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m_compute_layout, 0, 4, m_bindless, 0, nullptr);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, m_compute_layout, 4, 1, &set, 0, nullptr);
+            vkCmdDispatch(cb, x, y, z);
+        }
+
+        std::unique_ptr<Rhi::ComputePipeline> CreateFixedComputePipeline(const Rhi::FixedComputeDesc& desc, std::string& error) override
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto p = MakeFixedComputePipeline(desc, error);
+            m_compute_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            m_compute_work_count++;
+            return p;
+        }
+
+        void DispatchFixed(Rhi::ComputePipeline& pipeline, const Rhi::FixedComputeBindings& bindings, uint32_t x, uint32_t y,
+                           uint32_t z) override
+        {
+            auto& p = static_cast<VulkanComputePipeline&>(pipeline);
+            if (!p.fixed || !EnsureOpen())
+                return;
+            if (bindings.texture_count != p.textures || bindings.storage_count != p.storage_textures)
+            {
+                LOG_GPU(ERROR, "Vulkan: a fixed-binding dispatch got %u textures and %u storage textures for %u and %u",
+                        bindings.texture_count, bindings.storage_count, p.textures, p.storage_textures);
+                return;
+            }
+            std::vector<VkDescriptorImageInfo> images(p.textures + p.storage_textures);
+            for (uint32_t i = 0; i < images.size(); ++i)
+            {
+                const bool storage = i >= p.textures;
+                auto* t = static_cast<VulkanTexture*>(storage ? bindings.storage[i - p.textures] : bindings.textures[i]);
+                if (t == nullptr || t->desc.kind != Rhi::TextureKind::Texture2D || (storage && !t->desc.unordered_access))
+                {
+                    LOG_GPU(ERROR, "Vulkan: a fixed-binding dispatch's resource %u is missing", i);
+                    return;
+                }
+            }
+            BeginCompute();
+            for (uint32_t i = 0; i < images.size(); ++i)
+            {
+                const bool storage = i >= p.textures;
+                auto& t = static_cast<VulkanTexture&>(storage ? *bindings.storage[i - p.textures] : *bindings.textures[i]);
+                VkImageView view = DirectView(t);
+                if (view == VK_NULL_HANDLE)
+                    return;
+                // Each dispatch waits for the writes of the dispatches before it: a storage use
+                // always has its barrier, and a texture written before changes layout.
+                if (storage)
+                    Use(t, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kStorageAccess);
+                else
+                    Use(t, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, kSampleStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                images[i] = {VK_NULL_HANDLE, view, storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL};
+            }
+            const StagingSpan constants = Stage(std::max<uint32_t>(bindings.constants_size, 16), m_constant_alignment, kConstantRange);
+            if (constants.data == nullptr)
+                return;
+            std::memset(constants.data, 0, 16);
+            if (bindings.constants_size != 0)
+                std::memcpy(constants.data, bindings.constants, bindings.constants_size);
+            const VkDescriptorBufferInfo ubo{constants.buffer, constants.offset, std::max<VkDeviceSize>(bindings.constants_size, 16)};
+            std::vector<VkDescriptorSet> sets(p.set_layouts.size(), VK_NULL_HANDLE);
+            std::vector<VkWriteDescriptorSet> writes;
+            for (uint32_t s = 0; s < sets.size(); ++s)
+            {
+                if (!p.set_used[s])
+                    continue;
+                sets[s] = AllocateFrameSet(p.set_layouts[s]);
+                if (sets[s] == VK_NULL_HANDLE)
+                    return;
+            }
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = sets[p.constants_set];
+            w.dstBinding = p.constants_binding;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            w.pBufferInfo = &ubo;
+            writes.push_back(w);
+            if (p.textures != 0)
+            {
+                w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = sets[p.resources_set];
+                w.dstBinding = p.texture_binding;
+                w.descriptorCount = p.textures;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                w.pImageInfo = images.data();
+                writes.push_back(w);
+            }
+            if (p.storage_textures != 0)
+            {
+                w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = sets[p.resources_set];
+                w.dstBinding = p.storage_binding;
+                w.descriptorCount = p.storage_textures;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                w.pImageInfo = images.data() + p.textures;
+                writes.push_back(w);
+            }
+            vkUpdateDescriptorSets(m_device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+            VkCommandBuffer cb = m_frames[m_frame_slot].commands;
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+            for (uint32_t s = 0; s < sets.size(); ++s)
+                if (sets[s] != VK_NULL_HANDLE)
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, s, 1, &sets[s], 0, nullptr);
+            vkCmdDispatch(cb, x, y, z);
+        }
+
+        void TakeComputeWork(double& ms, uint32_t& count) override
+        {
+            ms = m_compute_work_ms;
+            count = m_compute_work_count;
+            m_compute_work_ms = 0.0;
+            m_compute_work_count = 0;
         }
 
         // ---- Lifetime ------------------------------------------------------------------------
@@ -1185,6 +1689,8 @@ namespace
             g.allocation = t.allocation;
             if (t.attachment != VK_NULL_HANDLE)
                 g.views.push_back(t.attachment);
+            if (t.direct != VK_NULL_HANDLE)
+                g.views.push_back(t.direct);
             for (const auto& v : t.views)
             {
                 g.views.push_back(v.view);
@@ -1195,6 +1701,8 @@ namespace
 
         void Retire(VulkanBuffer& b)
         {
+            if (m_stream_output == &b)
+                m_stream_output = nullptr;
             std::lock_guard lock(m_garbage_mutex);
             m_live_buffers.erase(&b);
             Garbage g;
@@ -1215,6 +1723,35 @@ namespace
             Garbage g;
             g.frame = m_frame_number;
             g.pipeline = p.pipeline;
+            m_garbage.push_back(std::move(g));
+        }
+
+        void Retire(VulkanAccelerationStructure& a)
+        {
+            std::lock_guard lock(m_garbage_mutex);
+            m_live_structures.erase(&a);
+            Garbage g;
+            g.frame = m_frame_number;
+            g.structure = a.handle;
+            g.buffer = a.buffer;
+            g.allocation = a.allocation;
+            m_garbage.push_back(std::move(g));
+            Garbage s;
+            s.frame = m_frame_number;
+            s.buffer = a.scratch;
+            s.allocation = a.scratch_allocation;
+            m_garbage.push_back(std::move(s));
+        }
+
+        void Retire(VulkanComputePipeline& p)
+        {
+            std::lock_guard lock(m_garbage_mutex);
+            m_live_compute.erase(&p);
+            Garbage g;
+            g.frame = m_frame_number;
+            g.pipeline = p.pipeline;
+            g.layout = p.layout;
+            g.set_layouts = std::move(p.set_layouts);
             m_garbage.push_back(std::move(g));
         }
 
@@ -1363,6 +1900,12 @@ namespace
                     m_maintenance5 = has_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
                     m_hdr_metadata = has_ext(VK_EXT_HDR_METADATA_EXTENSION_NAME);
                     m_memory_budget = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+                    // Ray tracing's extensions (CreateDevice then checks their features).
+                    m_ray_tracing = has_ext(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && has_ext(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+                                    has_ext(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+                                    has_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+                    m_derivatives_nv = has_ext(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+                    m_derivatives_khr = has_ext(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
                 }
             }
             if (m_adapter == VK_NULL_HANDLE)
@@ -1390,8 +1933,51 @@ namespace
             supported12.pNext = m_maintenance5 ? &supported_m5 : nullptr;
             VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             supported.pNext = &supported13;
+            // Ray tracing's and compute derivatives' features, where their extensions are.
+            VkPhysicalDeviceAccelerationStructureFeaturesKHR supported_as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+            VkPhysicalDeviceRayQueryFeaturesKHR supported_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+            VkPhysicalDeviceTransformFeedbackFeaturesEXT supported_tf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+            VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR supported_cd{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR}; // = the NV structure
+            void** tail = &supported12.pNext;
+            while (*tail != nullptr)
+                tail = reinterpret_cast<void**>(&static_cast<VkBaseOutStructure*>(*tail)->pNext);
+            auto chain = [&](auto& feature) {
+                *tail = &feature;
+                tail = &feature.pNext;
+            };
+            if (m_ray_tracing)
+            {
+                chain(supported_as);
+                chain(supported_rq);
+                chain(supported_tf);
+            }
+            if (m_derivatives_nv || m_derivatives_khr)
+                chain(supported_cd);
             vkGetPhysicalDeviceFeatures2(m_adapter, &supported);
             m_maintenance5 = m_maintenance5 && supported_m5.maintenance5;
+            if (m_ray_tracing)
+            {
+                const char* missing = !supported_as.accelerationStructure                     ? "accelerationStructure"
+                                      : !supported_rq.rayQuery                                ? "rayQuery"
+                                      : !supported_tf.transformFeedback                       ? "transformFeedback"
+                                      : !supported.features.shaderStorageImageReadWithoutFormat ? "shaderStorageImageReadWithoutFormat"
+                                      : !supported.features.shaderStorageImageWriteWithoutFormat
+                                          ? "shaderStorageImageWriteWithoutFormat"
+                                          : nullptr;
+                if (missing != nullptr)
+                {
+                    LOG_GPU(INFO, "Vulkan: no ray tracing: %s lacks the %s feature", m_adapter_name.c_str(), missing);
+                    m_ray_tracing = false;
+                }
+            }
+            else
+                LOG_GPU(INFO, "Vulkan: no ray tracing: %s lacks VK_KHR_acceleration_structure, VK_KHR_ray_query or "
+                              "VK_EXT_transform_feedback", m_adapter_name.c_str());
+            if (!supported_cd.computeDerivativeGroupQuads)
+                m_derivatives_nv = m_derivatives_khr = false;
+            if (m_derivatives_khr)
+                m_derivatives_nv = false; // one of the two is enough (the KHR one where both are)
             const struct
             {
                 VkBool32 have;
@@ -1436,6 +2022,29 @@ namespace
             enable.features.shaderInt64 = VK_TRUE;
             enable.features.independentBlend = VK_TRUE;
             enable.pNext = &enable13;
+            VkPhysicalDeviceAccelerationStructureFeaturesKHR enable_as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+            enable_as.accelerationStructure = VK_TRUE;
+            VkPhysicalDeviceRayQueryFeaturesKHR enable_rq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+            enable_rq.rayQuery = VK_TRUE;
+            VkPhysicalDeviceTransformFeedbackFeaturesEXT enable_tf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+            enable_tf.transformFeedback = VK_TRUE;
+            VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR enable_cd{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
+            enable_cd.computeDerivativeGroupQuads = VK_TRUE;
+            void** enable_tail = m_maintenance5 ? &enable_m5.pNext : &enable12.pNext;
+            auto enable_chain = [&](auto& feature) {
+                *enable_tail = &feature;
+                enable_tail = &feature.pNext;
+            };
+            if (m_ray_tracing)
+            {
+                enable.features.shaderStorageImageReadWithoutFormat = VK_TRUE;
+                enable.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+                enable_chain(enable_as);
+                enable_chain(enable_rq);
+                enable_chain(enable_tf);
+            }
+            if (m_derivatives_nv || m_derivatives_khr)
+                enable_chain(enable_cd);
             const float priority = 1.0f;
             VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
             qi.queueFamilyIndex = m_queue_family;
@@ -1448,6 +2057,14 @@ namespace
                 extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
             if (m_memory_budget) // this process's video memory and its budget (QueryVideoMemory)
                 extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+            if (m_ray_tracing)
+                for (const char* e : {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
+                                      VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME})
+                    extensions.push_back(e);
+            if (m_derivatives_nv)
+                extensions.push_back(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+            if (m_derivatives_khr)
+                extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
             VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
             ci.pNext = &enable;
             ci.queueCreateInfoCount = 1;
@@ -1460,9 +2077,21 @@ namespace
             vkGetDeviceQueue(m_device, m_queue_family, 0, &m_queue);
 
             VkPhysicalDeviceVulkan12Properties props12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR props_as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
             VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             props.pNext = &props12;
+            props12.pNext = m_ray_tracing ? &props_as : nullptr;
             vkGetPhysicalDeviceProperties2(m_adapter, &props);
+            if (m_ray_tracing)
+            {
+                m_scratch_alignment = std::max<VkDeviceSize>(props_as.minAccelerationStructureScratchOffsetAlignment, 16);
+                // Graphics pipelines bind six sets (the raster ray bindings are set 5).
+                if (props.properties.limits.maxBoundDescriptorSets < 6)
+                {
+                    LOG_GPU(INFO, "Vulkan: no ray tracing: %s binds fewer than 6 descriptor sets", m_adapter_name.c_str());
+                    m_ray_tracing = false;
+                }
+            }
             m_constant_alignment = std::max<VkDeviceSize>(16, props.properties.limits.minUniformBufferOffsetAlignment);
             m_view_capacity = std::min({kBindlessViews, props12.maxDescriptorSetUpdateAfterBindSampledImages / 3,
                                         props12.maxPerStageDescriptorUpdateAfterBindSampledImages / 3});
@@ -1545,7 +2174,7 @@ namespace
                 b.binding = 0;
                 b.descriptorType = samplers ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                 b.descriptorCount = samplers ? m_sampler_capacity : m_view_capacity;
-                b.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+                b.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
                 VkDescriptorSetLayoutBindingFlagsCreateInfo fi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
                 fi.bindingCount = 1;
                 fi.pBindingFlags = &bindless_flags;
@@ -1558,28 +2187,41 @@ namespace
                            "vkCreateDescriptorSetLayout (bindless)"))
                     return false;
             }
-            VkDescriptorSetLayoutBinding blocks[kConstantBlocks]{};
-            for (uint32_t i = 0; i < kConstantBlocks; ++i)
+            VkDescriptorSetLayoutBinding blocks[kBlockSlots]{};
+            for (uint32_t i = 0; i < kBlockSlots; ++i)
             {
-                blocks[i].binding = i;
+                blocks[i].binding = SlotBinding(i);
                 blocks[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
                 blocks[i].descriptorCount = 1;
                 blocks[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
             }
             VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            li.bindingCount = kConstantBlocks;
+            li.bindingCount = kBlockSlots;
             li.pBindings = blocks;
             if (!Check(vkCreateDescriptorSetLayout(m_device, &li, nullptr, &m_constant_layout), "vkCreateDescriptorSetLayout (constants)"))
                 return false;
-            const VkDescriptorSetLayout sets[5] = {m_view_layout, m_view_layout, m_view_layout, m_sampler_layout, m_constant_layout};
+            if (m_ray_tracing && !CreateRayBindings())
+                return false;
+            const VkDescriptorSetLayout sets[6] = {m_view_layout, m_view_layout,     m_view_layout,
+                                                   m_sampler_layout, m_constant_layout, m_raster_ray_layout};
             const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, kPushConstantBytes};
             VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            pi.setLayoutCount = 5;
+            pi.setLayoutCount = m_ray_tracing ? 6 : 5;
             pi.pSetLayouts = sets;
             pi.pushConstantRangeCount = 1;
             pi.pPushConstantRanges = &push;
             if (!Check(vkCreatePipelineLayout(m_device, &pi, nullptr, &m_pipeline_layout), "vkCreatePipelineLayout"))
                 return false;
+            if (m_ray_tracing)
+            {
+                const VkDescriptorSetLayout compute_sets[5] = {m_view_layout, m_view_layout, m_view_layout, m_sampler_layout,
+                                                               m_compute_set_layout};
+                VkPipelineLayoutCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                ci.setLayoutCount = 5;
+                ci.pSetLayouts = compute_sets;
+                if (!Check(vkCreatePipelineLayout(m_device, &ci, nullptr, &m_compute_layout), "vkCreatePipelineLayout (compute)"))
+                    return false;
+            }
 
             const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, m_view_capacity * 3},
                                                   {VK_DESCRIPTOR_TYPE_SAMPLER, m_sampler_capacity}};
@@ -1879,6 +2521,15 @@ namespace
                 m_present.reset();
                 m_overlay_blit.reset();
                 m_overlay_target.reset();
+                m_dummy_buffer.reset();
+                m_dummy_storage.reset();
+                m_empty_scene.reset();
+                for (PendingRead& r : m_reads)
+                    vmaDestroyBuffer(m_allocator, r.buffer, r.allocation);
+                for (PendingRead& r : m_read_pool)
+                    vmaDestroyBuffer(m_allocator, r.buffer, r.allocation);
+                m_reads.clear();
+                m_read_pool.clear();
                 m_self.reset(); // textures, buffers and pipelines that outlive the device no longer hand back
                 {
                     std::lock_guard lock(m_garbage_mutex);
@@ -1886,6 +2537,8 @@ namespace
                     {
                         if (t->attachment != VK_NULL_HANDLE)
                             vkDestroyImageView(m_device, t->attachment, nullptr);
+                        if (t->direct != VK_NULL_HANDLE)
+                            vkDestroyImageView(m_device, t->direct, nullptr);
                         for (const auto& v : t->views)
                             vkDestroyImageView(m_device, v.view, nullptr);
                         vmaDestroyImage(m_allocator, t->image, t->allocation);
@@ -1904,7 +2557,29 @@ namespace
                     }
                     m_live_textures.clear();
                     m_live_buffers.clear();
+                    for (VulkanAccelerationStructure* a : m_live_structures)
+                    {
+                        if (a->handle != VK_NULL_HANDLE)
+                            vkDestroyAccelerationStructureKHR(m_device, a->handle, nullptr);
+                        if (a->buffer != VK_NULL_HANDLE)
+                            vmaDestroyBuffer(m_allocator, a->buffer, a->allocation);
+                        if (a->scratch != VK_NULL_HANDLE)
+                            vmaDestroyBuffer(m_allocator, a->scratch, a->scratch_allocation);
+                        a->handle = VK_NULL_HANDLE, a->buffer = a->scratch = VK_NULL_HANDLE;
+                    }
+                    for (VulkanComputePipeline* p : m_live_compute)
+                    {
+                        vkDestroyPipeline(m_device, p->pipeline, nullptr);
+                        if (p->layout != VK_NULL_HANDLE)
+                            vkDestroyPipelineLayout(m_device, p->layout, nullptr);
+                        for (VkDescriptorSetLayout l : p->set_layouts)
+                            vkDestroyDescriptorSetLayout(m_device, l, nullptr);
+                        p->pipeline = VK_NULL_HANDLE, p->layout = VK_NULL_HANDLE;
+                        p->set_layouts.clear();
+                    }
                     m_live_pipelines.clear();
+                    m_live_structures.clear();
+                    m_live_compute.clear();
                 }
                 m_completed = UINT64_MAX;
                 CollectGarbage();
@@ -1913,6 +2588,9 @@ namespace
                     for (StagingChunk& c : f.staging)
                         vmaDestroyBuffer(m_allocator, c.buffer, c.allocation);
                     f.staging.clear();
+                    for (VkDescriptorPool pool : f.descriptor_pools)
+                        vkDestroyDescriptorPool(m_device, pool, nullptr);
+                    f.descriptor_pools.clear();
                     vkDestroySemaphore(m_device, f.acquired, nullptr);
                     vkDestroyFence(m_device, f.fence, nullptr);
                     vkDestroyCommandPool(m_device, f.pool, nullptr);
@@ -1928,6 +2606,15 @@ namespace
                 vkDestroyDescriptorSetLayout(m_device, m_view_layout, nullptr);
                 vkDestroyDescriptorSetLayout(m_device, m_sampler_layout, nullptr);
                 vkDestroyDescriptorSetLayout(m_device, m_constant_layout, nullptr);
+                for (VkSampler sampler : m_fixed_samplers)
+                    if (sampler != VK_NULL_HANDLE)
+                        vkDestroySampler(m_device, sampler, nullptr);
+                if (m_compute_layout != VK_NULL_HANDLE)
+                    vkDestroyPipelineLayout(m_device, m_compute_layout, nullptr);
+                if (m_compute_set_layout != VK_NULL_HANDLE)
+                    vkDestroyDescriptorSetLayout(m_device, m_compute_set_layout, nullptr);
+                if (m_raster_ray_layout != VK_NULL_HANDLE)
+                    vkDestroyDescriptorSetLayout(m_device, m_raster_ray_layout, nullptr);
                 DestroySwapchain();
                 if (m_allocator != VK_NULL_HANDLE)
                     vmaDestroyAllocator(m_allocator);
@@ -1943,6 +2630,669 @@ namespace
                 vkDestroyInstance(m_instance, nullptr);
                 m_instance = VK_NULL_HANDLE;
             }
+        }
+
+        // ---- Ray tracing and compute (milestone 4) ---------------------------------------------
+
+        // A device-local buffer (CreateBuffer, CreateStreamOutputBuffer) with `extra` usage;
+        // with ray tracing also readable by structure builds through its address.
+        bool MakeBuffer(VulkanBuffer& b, VkDeviceSize bytes, VkBufferUsageFlags extra, const char* name)
+        {
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = std::max<VkDeviceSize>(bytes, 4);
+            bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra;
+            if (m_ray_tracing)
+                bi.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+            VmaAllocationCreateInfo ai{};
+            ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            if (!Check(vmaCreateBuffer(m_allocator, &bi, &ai, &b.buffer, &b.allocation, nullptr), "vmaCreateBuffer"))
+                return false;
+            if (m_ray_tracing)
+            {
+                VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+                address.buffer = b.buffer;
+                b.address = vkGetBufferDeviceAddress(m_device, &address);
+            }
+            Name(VK_OBJECT_TYPE_BUFFER, uint64_t(b.buffer), name);
+            b.owner = m_self;
+            std::lock_guard lock(m_garbage_mutex);
+            m_live_buffers.insert(&b);
+            return true;
+        }
+
+        // The ray tracing layouts (CreateBindings): set 5 of the draws (the raster ray bindings:
+        // scene, two ByteAddressBuffers), set 4 of the bindless compute pipelines (as
+        // Rhi::ComputeBindings: constants, scene, two buffers, six storage images), the frame
+        // descriptor pools' sizes and the fixed-binding pipelines' static samplers.
+        bool CreateRayBindings()
+        {
+            const VkDescriptorSetLayoutBinding raster[3] = {
+                {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            };
+            const VkDescriptorSetLayoutBinding compute[4 + kComputeOutputs] = {
+                {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}, // u0-u5: 4-9, one each
+                {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {8, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            };
+            VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            li.bindingCount = 3;
+            li.pBindings = raster;
+            if (!Check(vkCreateDescriptorSetLayout(m_device, &li, nullptr, &m_raster_ray_layout), "vkCreateDescriptorSetLayout (raster rays)"))
+                return false;
+            li.bindingCount = uint32_t(std::size(compute));
+            li.pBindings = compute;
+            if (!Check(vkCreateDescriptorSetLayout(m_device, &li, nullptr, &m_compute_set_layout), "vkCreateDescriptorSetLayout (compute)"))
+                return false;
+            m_frame_pool_sizes = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 256},     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1536},     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2048},
+                                  {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},           {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 256}};
+            for (int i = 0; i < 2; ++i)
+            {
+                VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+                si.magFilter = si.minFilter = i == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+                si.mipmapMode = i == 1 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                si.maxLod = VK_LOD_CLAMP_NONE;
+                if (!Check(vkCreateSampler(m_device, &si, nullptr, &m_fixed_samplers[i]), "vkCreateSampler (fixed-binding)"))
+                    return false;
+            }
+            return true;
+        }
+
+        // What absent bindings get (CreateRayBindings): a small buffer, a 1x1 storage image and
+        // a scene with no instances, built once here.
+        bool CreateRayDefaults()
+        {
+            m_dummy_buffer = CreateBuffer(256, "ray tracing: absent buffer");
+            Rhi::TextureDesc td;
+            td.format = Rhi::Format::R16G16B16A16_FLOAT;
+            td.unordered_access = true;
+            td.name = "ray tracing: absent storage image";
+            m_dummy_storage = CreateTexture(td);
+            m_empty_scene = CreateAccelerationStructure("ray tracing: empty scene");
+            if (m_dummy_buffer == nullptr || m_dummy_storage == nullptr || m_empty_scene == nullptr ||
+                DirectView(static_cast<VulkanTexture&>(*m_dummy_storage)) == VK_NULL_HANDLE)
+                return false;
+            auto& dummy = static_cast<VulkanBuffer&>(*m_dummy_buffer);
+            bool built = false;
+            const bool ok = OneTimeCommands([&](VkCommandBuffer cb) {
+                vkCmdFillBuffer(cb, dummy.buffer, 0, VK_WHOLE_SIZE, 0);
+                VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                b.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.dstAccessMask = kAnyRead;
+                VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di.memoryBarrierCount = 1;
+                di.pMemoryBarriers = &b;
+                vkCmdPipelineBarrier2(cb, &di);
+                UseOn(cb, static_cast<VulkanTexture&>(*m_dummy_storage), VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                      kStorageAccess);
+                // No instances: the instance data's address is never read.
+                VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+                g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+                g.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+                g.geometry.instances.data.deviceAddress = dummy.address;
+                built = BuildStructure(cb, static_cast<VulkanAccelerationStructure&>(*m_empty_scene), VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+                                       VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR, {g}, {0});
+            });
+            if (!ok || !built)
+                return false;
+            if (m_open)
+                BindNoRasterRays(); // the frame CreateDefaults opened
+            LOG_GPU(INFO, "Vulkan: ray tracing (acceleration structures, ray queries, transform feedback); NRD's shaders %s",
+                    m_derivatives_nv || m_derivatives_khr ? "with compute shader derivatives" : "unavailable (no compute shader derivatives)");
+            return true;
+        }
+
+        // A 2D view without a swizzle (storage images, the fixed-binding pipelines' textures);
+        // a depth texture's through its depth.
+        VkImageView DirectView(VulkanTexture& t)
+        {
+            if (t.direct != VK_NULL_HANDLE)
+                return t.direct;
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = t.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = t.format;
+            vi.subresourceRange = {t.desc.depth_stencil ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : t.aspect, 0, 1, 0, 1};
+            Check(vkCreateImageView(m_device, &vi, nullptr, &t.direct), "vkCreateImageView (direct)");
+            return t.direct;
+        }
+
+        // A descriptor set that lasts the frame (its slot's pools are reset when the slot is
+        // reused, EnsureOpen).
+        VkDescriptorSet AllocateFrameSet(VkDescriptorSetLayout layout)
+        {
+            Frame& f = m_frames[m_frame_slot];
+            for (;;)
+            {
+                const bool fresh = f.descriptor_pool >= f.descriptor_pools.size();
+                if (fresh)
+                {
+                    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                    pi.maxSets = 256;
+                    pi.poolSizeCount = uint32_t(m_frame_pool_sizes.size());
+                    pi.pPoolSizes = m_frame_pool_sizes.data();
+                    VkDescriptorPool pool = VK_NULL_HANDLE;
+                    if (!Check(vkCreateDescriptorPool(m_device, &pi, nullptr, &pool), "vkCreateDescriptorPool (frame)"))
+                        return VK_NULL_HANDLE;
+                    f.descriptor_pools.push_back(pool);
+                    f.descriptor_pool = f.descriptor_pools.size() - 1;
+                }
+                VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                ai.descriptorPool = f.descriptor_pools[f.descriptor_pool];
+                ai.descriptorSetCount = 1;
+                ai.pSetLayouts = &layout;
+                VkDescriptorSet set = VK_NULL_HANDLE;
+                const VkResult r = vkAllocateDescriptorSets(m_device, &ai, &set);
+                if (r == VK_SUCCESS)
+                    return set;
+                if (fresh || (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL))
+                {
+                    Check(r, "vkAllocateDescriptorSets (frame)");
+                    return VK_NULL_HANDLE;
+                }
+                ++f.descriptor_pool; // full: the next pool, or a new one
+            }
+        }
+
+        // No raster ray bindings until SetRasterRayBindings (set 5 must be bound for the
+        // pipelines that declare it): the empty scene and the small buffer.
+        void BindNoRasterRays()
+        {
+            const VkBuffer none[2] = {static_cast<VulkanBuffer&>(*m_dummy_buffer).buffer, static_cast<VulkanBuffer&>(*m_dummy_buffer).buffer};
+            BindRasterRays(static_cast<VulkanAccelerationStructure&>(*m_empty_scene).handle, none);
+        }
+
+        // Set 5 of the draws (SetRasterRayBindings, and the empty one each frame opens with).
+        void BindRasterRays(VkAccelerationStructureKHR scene, const VkBuffer buffers[2])
+        {
+            VkDescriptorSet set = AllocateFrameSet(m_raster_ray_layout);
+            if (set == VK_NULL_HANDLE)
+                return;
+            VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+            as.accelerationStructureCount = 1;
+            as.pAccelerationStructures = &scene;
+            const VkDescriptorBufferInfo infos[2] = {{buffers[0], 0, VK_WHOLE_SIZE}, {buffers[1], 0, VK_WHOLE_SIZE}};
+            VkWriteDescriptorSet writes[2]{};
+            writes[0].sType = writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[0].pNext = &as;
+            writes[0].dstSet = writes[1].dstSet = set;
+            writes[0].dstBinding = 0;
+            writes[0].descriptorCount = 1;
+            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            writes[1].dstBinding = 1;
+            writes[1].descriptorCount = 2;
+            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[1].pBufferInfo = infos;
+            vkUpdateDescriptorSets(m_device, 2, writes, 0, nullptr);
+            vkCmdBindDescriptorSets(m_frames[m_frame_slot].commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline_layout, 5, 1, &set, 0, nullptr);
+        }
+
+        // Before a dispatch: no rendering scope; as the D3D12 backend, no render targets (the
+        // next draw binds its own), so the textures the draws rendered to can be read; the
+        // textures given to TextureIndex made readable; the writes of copies, uploads, captures
+        // and structure builds visible to the compute shader.
+        void BeginCompute()
+        {
+            EndRendering();
+            m_rt = m_rt2 = m_depth = nullptr;
+            for (VulkanTexture* t : m_pending_sampled)
+                Use(*t, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, kSampleStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            m_pending_sampled.clear();
+            MemoryBarrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
+            m_so_sync = true; // a capture after this waits for it (the buffers it reads)
+        }
+
+        // (Re)builds a structure into cb: grows its buffer (a new structure object on it) and
+        // scratch as needed, then a barrier so that later builds and traces see it.
+        bool BuildStructure(VkCommandBuffer cb, VulkanAccelerationStructure& a, VkAccelerationStructureTypeKHR type,
+                            VkBuildAccelerationStructureFlagsKHR flags, const std::vector<VkAccelerationStructureGeometryKHR>& geometries,
+                            const std::vector<uint32_t>& counts)
+        {
+            if (cb == m_frames[m_frame_slot].commands)
+                EndRendering();
+            VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+            info.type = type;
+            info.flags = flags;
+            info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+            info.geometryCount = uint32_t(geometries.size());
+            info.pGeometries = geometries.data();
+            VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+            vkGetAccelerationStructureBuildSizesKHR(m_device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, counts.data(), &sizes);
+            if (sizes.accelerationStructureSize == 0)
+                return false;
+            if (a.handle == VK_NULL_HANDLE || a.size < sizes.accelerationStructureSize)
+            {
+                if (a.handle != VK_NULL_HANDLE)
+                {
+                    std::lock_guard lock(m_garbage_mutex);
+                    Garbage g;
+                    g.frame = m_frame_number;
+                    g.structure = a.handle;
+                    g.buffer = a.buffer;
+                    g.allocation = a.allocation;
+                    m_garbage.push_back(std::move(g));
+                    a.handle = VK_NULL_HANDLE, a.buffer = VK_NULL_HANDLE, a.allocation = VK_NULL_HANDLE, a.size = 0;
+                }
+                const VkDeviceSize grown = std::max<VkDeviceSize>(sizes.accelerationStructureSize + sizes.accelerationStructureSize / 4, 64 * 1024);
+                VkDeviceAddress unused = 0;
+                if (!MakeRayBuffer(grown, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, 256, a.name.c_str(), a.buffer, a.allocation, unused))
+                    return false;
+                a.size = grown;
+                VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+                ci.buffer = a.buffer;
+                ci.size = grown;
+                ci.type = type;
+                if (!Check(vkCreateAccelerationStructureKHR(m_device, &ci, nullptr, &a.handle), "vkCreateAccelerationStructureKHR"))
+                    return false;
+                Name(VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, uint64_t(a.handle), a.name.c_str());
+                VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+                ai.accelerationStructure = a.handle;
+                a.address = vkGetAccelerationStructureDeviceAddressKHR(m_device, &ai);
+            }
+            if (a.scratch == VK_NULL_HANDLE || a.scratch_size < sizes.buildScratchSize)
+            {
+                if (a.scratch != VK_NULL_HANDLE)
+                {
+                    std::lock_guard lock(m_garbage_mutex);
+                    Garbage g;
+                    g.frame = m_frame_number;
+                    g.buffer = a.scratch;
+                    g.allocation = a.scratch_allocation;
+                    m_garbage.push_back(std::move(g));
+                    a.scratch = VK_NULL_HANDLE, a.scratch_allocation = VK_NULL_HANDLE, a.scratch_size = 0;
+                }
+                const VkDeviceSize grown = std::max<VkDeviceSize>(sizes.buildScratchSize + sizes.buildScratchSize / 4, 64 * 1024);
+                if (!MakeRayBuffer(grown, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, m_scratch_alignment, (a.name + " scratch").c_str(), a.scratch,
+                                   a.scratch_allocation, a.scratch_address))
+                    return false;
+                a.scratch_size = grown;
+            }
+            info.dstAccelerationStructure = a.handle;
+            info.scratchData.deviceAddress = a.scratch_address;
+            std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges(counts.size());
+            for (size_t i = 0; i < counts.size(); ++i)
+                ranges[i] = {counts[i], 0, 0, 0};
+            const VkAccelerationStructureBuildRangeInfoKHR* range_pointer = ranges.data();
+            // The geometry's writers (captures, copies, uploads) and the structure's and
+            // scratch's earlier users finish first.
+            VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            before.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            before.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+            before.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            before.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                                   VK_ACCESS_2_SHADER_READ_BIT;
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.memoryBarrierCount = 1;
+            di.pMemoryBarriers = &before;
+            vkCmdPipelineBarrier2(cb, &di);
+            vkCmdBuildAccelerationStructuresKHR(cb, 1, &info, &range_pointer);
+            // Read by the next build (the top level) or a trace only after this one ends.
+            VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            after.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            after.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            after.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            after.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            di.pMemoryBarriers = &after;
+            vkCmdPipelineBarrier2(cb, &di);
+            m_so_sync = true;
+            return true;
+        }
+
+        bool MakeRayBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkDeviceSize alignment, const char* name, VkBuffer& buffer,
+                           VmaAllocation& allocation, VkDeviceAddress& address)
+        {
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = size;
+            bi.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            VmaAllocationCreateInfo ai{};
+            ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            if (!Check(vmaCreateBufferWithAlignment(m_allocator, &bi, &ai, alignment, &buffer, &allocation, nullptr),
+                       "vmaCreateBuffer (acceleration structure)"))
+                return false;
+            Name(VK_OBJECT_TYPE_BUFFER, uint64_t(buffer), name);
+            VkBufferDeviceAddressInfo a{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            a.buffer = buffer;
+            address = vkGetBufferDeviceAddress(m_device, &a);
+            return true;
+        }
+
+        // The bindless compute contract (Rhi::ComputeBindings, rhi.h) as DXC register bindings:
+        // b0, t0-t2, u0-u5 -> set 4 bindings 0-9; t0 space10 -> set 0 (the 2D views); s0 space11
+        // -> set 3 (the samplers).
+        static const std::vector<std::wstring>& ComputeBindArgs()
+        {
+            static const std::vector<std::wstring> args = [] {
+                std::vector<std::wstring> a;
+                auto bind = [&](const wchar_t* reg, const wchar_t* space, uint32_t binding, uint32_t set) {
+                    a.insert(a.end(), {L"-fvk-bind-register", reg, space, std::to_wstring(binding), std::to_wstring(set)});
+                };
+                bind(L"b0", L"0", 0, 4);
+                bind(L"t0", L"0", 1, 4);
+                bind(L"t1", L"0", 2, 4);
+                bind(L"t2", L"0", 3, 4);
+                for (uint32_t u = 0; u < kComputeOutputs; ++u)
+                    bind((L"u" + std::to_wstring(u)).c_str(), L"0", 4 + u, 4);
+                bind(L"t0", L"10", 0, 0);
+                bind(L"s0", L"11", 0, 3);
+                return a;
+            }();
+            return args;
+        }
+
+        std::unique_ptr<Rhi::ComputePipeline> MakeComputePipeline(const std::string& hlsl, const char* name, std::string& error)
+        {
+            if (!m_ray_tracing)
+            {
+                error = "no ray tracing on this device";
+                return nullptr;
+            }
+            std::vector<uint8_t> spirv;
+            if (!Rhi::Vulkan::CompileSpirv(hlsl, L"cs_6_5", spirv, error, ComputeBindArgs()) ||
+                !Rhi::Vulkan::UnknownStorageFormats(spirv, error))
+                return nullptr;
+            auto p = std::make_unique<VulkanComputePipeline>();
+            if (!CreateComputeState(spirv, m_compute_layout, name, p->pipeline, error))
+                return nullptr;
+            p->owner = m_self;
+            std::lock_guard lock(m_garbage_mutex);
+            m_live_compute.insert(p.get());
+            return p;
+        }
+
+        bool CreateComputeState(const std::vector<uint8_t>& spirv, VkPipelineLayout layout, const char* name, VkPipeline& pipeline,
+                                std::string& error)
+        {
+            VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            mi.codeSize = spirv.size();
+            mi.pCode = reinterpret_cast<const uint32_t*>(spirv.data());
+            VkShaderModule module = VK_NULL_HANDLE;
+            if (!Check(vkCreateShaderModule(m_device, &mi, nullptr, &module), "vkCreateShaderModule (compute)"))
+            {
+                error = "vkCreateShaderModule failed";
+                return false;
+            }
+            VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            ci.stage.module = module;
+            ci.stage.pName = "main";
+            ci.layout = layout;
+            const VkResult r = vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+            vkDestroyShaderModule(m_device, module, nullptr);
+            if (!Check(r, "vkCreateComputePipelines"))
+            {
+                error = "vkCreateComputePipelines failed";
+                return false;
+            }
+            Name(VK_OBJECT_TYPE_PIPELINE, uint64_t(pipeline), name);
+            return true;
+        }
+
+        // A library's precompiled SPIR-V (NRD's) with its registers at the library's own
+        // shifts: one set layout per register space; the static samplers immutable.
+        std::unique_ptr<Rhi::ComputePipeline> MakeFixedComputePipeline(const Rhi::FixedComputeDesc& desc, std::string& error)
+        {
+            if (!m_ray_tracing)
+            {
+                error = "no ray tracing on this device";
+                return nullptr;
+            }
+            if (desc.spirv == nullptr || desc.spirv_size == 0)
+            {
+                error = "no SPIR-V for this shader";
+                return nullptr;
+            }
+            if (desc.sampler_count > 4)
+            {
+                error = "unsupported fixed-binding pipeline";
+                return nullptr;
+            }
+            std::vector<uint8_t> spirv(static_cast<const uint8_t*>(desc.spirv), static_cast<const uint8_t*>(desc.spirv) + desc.spirv_size);
+            // NRD's quad intrinsics (compute shader derivatives): the NV extension's name where
+            // the device has only the KHR one (same capabilities).
+            const bool derivatives = Rhi::Vulkan::RenameExtension(spirv, "SPV_NV_compute_shader_derivatives",
+                                                                  m_derivatives_khr ? "SPV_KHR_compute_shader_derivatives"
+                                                                                    : "SPV_NV_compute_shader_derivatives") ||
+                                     Rhi::Vulkan::RenameExtension(spirv, "SPV_KHR_compute_shader_derivatives",
+                                                                  m_derivatives_nv ? "SPV_NV_compute_shader_derivatives"
+                                                                                   : "SPV_KHR_compute_shader_derivatives");
+            if (derivatives && !m_derivatives_nv && !m_derivatives_khr)
+            {
+                error = "the shader needs compute shader derivatives, which this device lacks";
+                return nullptr;
+            }
+            if (!Rhi::Vulkan::UnknownStorageFormats(spirv, error))
+                return nullptr;
+            const uint32_t spaces = std::max(desc.constants_space, std::max(desc.samplers_space, desc.resources_space)) + 1;
+            if (spaces > 4)
+            {
+                error = "register spaces beyond 3";
+                return nullptr;
+            }
+            std::vector<std::vector<VkDescriptorSetLayoutBinding>> bindings(spaces);
+            bool clash = false; // two registers at one binding (shifts that overlap)
+            auto add = [&](uint32_t space, uint32_t binding, VkDescriptorType type, uint32_t count, const VkSampler* immutable) {
+                for (const auto& b : bindings[space])
+                    clash = clash || b.binding == binding;
+                bindings[space].push_back({binding, type, count, VK_SHADER_STAGE_COMPUTE_BIT, immutable});
+            };
+            auto p = std::make_unique<VulkanComputePipeline>();
+            p->fixed = true;
+            p->constants_set = desc.constants_space;
+            p->constants_binding = desc.constants_register + desc.spirv_constant_shift;
+            p->resources_set = desc.resources_space;
+            p->texture_binding = desc.resources_register + desc.spirv_texture_shift;
+            p->storage_binding = desc.resources_register + desc.spirv_storage_shift;
+            p->textures = desc.textures;
+            p->storage_textures = desc.storage_textures;
+            add(desc.constants_space, p->constants_binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, nullptr);
+            for (uint32_t i = 0; i < desc.sampler_count; ++i)
+                add(desc.samplers_space, desc.samplers_register + desc.spirv_sampler_shift + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1,
+                    &m_fixed_samplers[desc.sampler_linear[i] ? 1 : 0]);
+            // One binding per register (SPIR-V numbers each), filled by one write each for the
+            // textures and the storage textures (consecutive alike bindings).
+            for (uint32_t i = 0; i < desc.textures; ++i)
+                add(desc.resources_space, p->texture_binding + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, nullptr);
+            for (uint32_t i = 0; i < desc.storage_textures; ++i)
+                add(desc.resources_space, p->storage_binding + i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, nullptr);
+            if (clash)
+            {
+                error = "its registers' SPIR-V bindings overlap (the library's binding shifts)";
+                return nullptr;
+            }
+            p->owner = m_self; // from here its destructor hands back what it holds
+            for (uint32_t s = 0; s < spaces; ++s)
+            {
+                VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                li.bindingCount = uint32_t(bindings[s].size());
+                li.pBindings = bindings[s].data();
+                VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+                if (!Check(vkCreateDescriptorSetLayout(m_device, &li, nullptr, &layout), "vkCreateDescriptorSetLayout (fixed-binding)"))
+                {
+                    error = "vkCreateDescriptorSetLayout failed";
+                    return nullptr;
+                }
+                p->set_layouts.push_back(layout);
+                p->set_used.push_back(!bindings[s].empty());
+            }
+            VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pi.setLayoutCount = uint32_t(p->set_layouts.size());
+            pi.pSetLayouts = p->set_layouts.data();
+            if (!Check(vkCreatePipelineLayout(m_device, &pi, nullptr, &p->layout), "vkCreatePipelineLayout (fixed-binding)"))
+            {
+                error = "vkCreatePipelineLayout failed";
+                return nullptr;
+            }
+            if (!CreateComputeState(spirv, p->layout, desc.name, p->pipeline, error))
+                return nullptr;
+            std::lock_guard lock(m_garbage_mutex);
+            m_live_compute.insert(p.get());
+            return p;
+        }
+
+        // Whether frame `frame` (recorded in slot `slot`) is done on the GPU.
+        bool FrameDone(uint64_t frame, uint32_t slot)
+        {
+            if (m_open && frame == m_frame_number)
+                return false;
+            if (frame <= m_completed)
+                return true;
+            // Its slot has not been reused (that would have waited for it): its fence is its own.
+            return vkGetFenceStatus(m_device, m_frames[slot].fence) == VK_SUCCESS;
+        }
+
+        void RetireReadBuffer(const PendingRead& r)
+        {
+            std::lock_guard lock(m_garbage_mutex);
+            Garbage g;
+            g.frame = r.frame;
+            g.buffer = r.buffer;
+            g.allocation = r.allocation;
+            m_garbage.push_back(std::move(g));
+        }
+
+        // The scene capture's pipeline (PipelineDesc::stream_output): the vertex shader with
+        // transform feedback (Rhi::Vulkan::AddTransformFeedback), nothing rasterized.
+        std::unique_ptr<Rhi::Pipeline> CreateStreamOutputPipeline(const Rhi::PipelineDesc& desc)
+        {
+            if (!m_ray_tracing || desc.vertex_shader == nullptr)
+                return nullptr;
+            std::vector<uint8_t> spirv = *desc.vertex_shader;
+            std::string error;
+            if (!Rhi::Vulkan::AddTransformFeedback(spirv, Rhi::kCapturedVertexBytes, error))
+            {
+                LOG_GPU(ERROR, "Vulkan: scene capture pipeline: %s", error.c_str());
+                return nullptr;
+            }
+            VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            mi.codeSize = spirv.size();
+            mi.pCode = reinterpret_cast<const uint32_t*>(spirv.data());
+            VkShaderModule module = VK_NULL_HANDLE;
+            if (!Check(vkCreateShaderModule(m_device, &mi, nullptr, &module), "vkCreateShaderModule (capture)"))
+                return nullptr;
+            VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+            stage.module = module;
+            stage.pName = "main";
+            std::vector<VkVertexInputAttributeDescription> attributes;
+            std::vector<VkVertexInputBindingDescription> bindings;
+            for (const auto& e : desc.elements)
+            {
+                attributes.push_back({e.semantic_index, e.slot, ToVk(e.format), e.offset});
+                if (std::none_of(bindings.begin(), bindings.end(), [&](const VkVertexInputBindingDescription& b) { return b.binding == e.slot; }))
+                    bindings.push_back({e.slot, 0, VK_VERTEX_INPUT_RATE_VERTEX});
+            }
+            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            vi.vertexBindingDescriptionCount = uint32_t(bindings.size());
+            vi.pVertexBindingDescriptions = bindings.data();
+            vi.vertexAttributeDescriptionCount = uint32_t(attributes.size());
+            vi.pVertexAttributeDescriptions = attributes.data();
+            VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+            ia.topology = desc.topology == Rhi::Topology::TriangleStrip ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+            rs.rasterizerDiscardEnable = VK_TRUE;
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = VK_CULL_MODE_NONE;
+            rs.lineWidth = 1.0f;
+            const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
+            VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            dy.dynamicStateCount = bindings.empty() ? 0 : 1;
+            dy.pDynamicStates = dynamic;
+            VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO}; // no attachments
+            VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+            pi.pNext = &ri;
+            pi.stageCount = 1;
+            pi.pStages = &stage;
+            pi.pVertexInputState = &vi;
+            pi.pInputAssemblyState = &ia;
+            pi.pRasterizationState = &rs;
+            pi.pDynamicState = &dy;
+            pi.layout = m_pipeline_layout;
+            auto p = std::make_unique<VulkanPipeline>();
+            p->stream_output = true;
+            const VkResult r = vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &pi, nullptr, &p->pipeline);
+            vkDestroyShaderModule(m_device, module, nullptr);
+            if (!Check(r, "vkCreateGraphicsPipelines (capture)"))
+                return nullptr;
+            p->owner = m_self;
+            std::lock_guard lock(m_garbage_mutex);
+            m_live_pipelines.insert(p.get());
+            return p;
+        }
+
+        // A capture draw (PrepareDraw): a rendering scope of its own with no attachments, its
+        // vertices appended to the stream-output buffer (from offset 0 after a reset, else from
+        // where the last capture stopped: the counter), then closed by FinishDraw.
+        bool PrepareCaptureDraw()
+        {
+            VulkanBuffer* so = m_stream_output;
+            if (so == nullptr)
+                return false;
+            VkCommandBuffer cb = m_frames[m_frame_slot].commands;
+            EndRendering();
+            for (VulkanTexture* t : m_pending_sampled)
+                Use(*t, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, kSampleStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            m_pending_sampled.clear();
+            if (m_so_sync)
+            {
+                // The buffer's readers (copies, builds, dispatches) finish before it is written.
+                MemoryBarrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                              VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+                                  VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT);
+                m_so_sync = false;
+            }
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {1, 1}};
+            ri.layerCount = 1;
+            vkCmdBeginRendering(cb, &ri);
+            if (m_bound_pipeline != m_pipeline->pipeline)
+            {
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline->pipeline);
+                m_bound_pipeline = m_pipeline->pipeline;
+            }
+            BindConstants(cb);
+            const VkDeviceSize zero = 0, size = so->size, counter_offset = so->size;
+            vkCmdBindTransformFeedbackBuffersEXT(cb, 0, 1, &so->buffer, &zero, &size);
+            if (so->so_reset)
+            {
+                vkCmdBeginTransformFeedbackEXT(cb, 0, 0, nullptr, nullptr);
+                so->so_reset = false;
+            }
+            else
+                vkCmdBeginTransformFeedbackEXT(cb, 0, 1, &so->buffer, &counter_offset);
+            m_capturing = true;
+            return true;
+        }
+
+        // After a draw: a capture draw's transform feedback and rendering scope end, and its
+        // writes (vertices, counter) are visible to whatever reads them next.
+        void FinishDraw()
+        {
+            if (!m_capturing)
+                return;
+            m_capturing = false;
+            VkCommandBuffer cb = m_frames[m_frame_slot].commands;
+            const VkDeviceSize counter_offset = m_stream_output->size;
+            vkCmdEndTransformFeedbackEXT(cb, 0, 1, &m_stream_output->buffer, &counter_offset);
+            vkCmdEndRendering(cb);
+            MemoryBarrier(VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
+                          VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
+                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, kAnyRead | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT);
         }
 
         // ---- Present pass --------------------------------------------------------------------
@@ -2256,6 +3606,9 @@ namespace
             f.staging_chunk = 0;
             f.staging_offset = 0;
             vkResetCommandPool(m_device, f.pool, 0);
+            for (VkDescriptorPool pool : f.descriptor_pools)
+                vkResetDescriptorPool(m_device, pool, 0);
+            f.descriptor_pool = 0;
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             if (!Check(vkBeginCommandBuffer(f.commands, &bi), "vkBeginCommandBuffer"))
@@ -2276,6 +3629,10 @@ namespace
             m_bound_pipeline = VK_NULL_HANDLE;
             m_pending_sampled.clear();
             vkCmdBindDescriptorSets(f.commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline_layout, 0, 4, m_bindless, 0, nullptr);
+            m_capturing = false;
+            m_so_sync = true;
+            if (m_ray_tracing && m_empty_scene != nullptr) // (the first frame opens during Init, before CreateRayDefaults)
+                BindNoRasterRays();
             const StagingSpan zero = Stage(kConstantRange, m_constant_alignment);
             if (zero.data != nullptr)
             {
@@ -2308,10 +3665,16 @@ namespace
                         vkDestroyImageView(m_device, v, nullptr);
                     if (g.image != VK_NULL_HANDLE)
                         vmaDestroyImage(m_allocator, g.image, g.allocation);
+                    if (g.structure != VK_NULL_HANDLE)
+                        vkDestroyAccelerationStructureKHR(m_device, g.structure, nullptr);
                     if (g.buffer != VK_NULL_HANDLE)
                         vmaDestroyBuffer(m_allocator, g.buffer, g.allocation);
                     if (g.pipeline != VK_NULL_HANDLE)
                         vkDestroyPipeline(m_device, g.pipeline, nullptr);
+                    if (g.layout != VK_NULL_HANDLE)
+                        vkDestroyPipelineLayout(m_device, g.layout, nullptr);
+                    for (VkDescriptorSetLayout l : g.set_layouts)
+                        vkDestroyDescriptorSetLayout(m_device, l, nullptr);
                     m_free_views.insert(m_free_views.end(), g.indices.begin(), g.indices.end());
                 }
             m_garbage.erase(std::remove_if(m_garbage.begin(), m_garbage.end(), done), m_garbage.end());
@@ -2346,6 +3709,8 @@ namespace
                 bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+                if (m_ray_tracing) // top-level builds read their instances from here
+                    bi.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
                 VmaAllocationCreateInfo ai{};
                 ai.usage = VMA_MEMORY_USAGE_AUTO;
                 ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
@@ -2380,7 +3745,7 @@ namespace
             ai.descriptorPool = m_constant_pools.empty() ? VK_NULL_HANDLE : m_constant_pools.back();
             if (ai.descriptorPool == VK_NULL_HANDLE || vkAllocateDescriptorSets(m_device, &ai, &set) != VK_SUCCESS)
             {
-                const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 64 * kConstantBlocks};
+                const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 64 * kBlockSlots};
                 VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
                 pi.maxSets = 64;
                 pi.poolSizeCount = 1;
@@ -2393,19 +3758,19 @@ namespace
                 if (!Check(vkAllocateDescriptorSets(m_device, &ai, &set), "vkAllocateDescriptorSets (constants)"))
                     return VK_NULL_HANDLE;
             }
-            VkDescriptorBufferInfo infos[kConstantBlocks];
-            VkWriteDescriptorSet writes[kConstantBlocks];
-            for (uint32_t i = 0; i < kConstantBlocks; ++i)
+            VkDescriptorBufferInfo infos[kBlockSlots];
+            VkWriteDescriptorSet writes[kBlockSlots];
+            for (uint32_t i = 0; i < kBlockSlots; ++i)
             {
                 infos[i] = {buffer, 0, kConstantRange};
                 writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
                 writes[i].dstSet = set;
-                writes[i].dstBinding = i;
+                writes[i].dstBinding = SlotBinding(i);
                 writes[i].descriptorCount = 1;
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
                 writes[i].pBufferInfo = &infos[i];
             }
-            vkUpdateDescriptorSets(m_device, kConstantBlocks, writes, 0, nullptr);
+            vkUpdateDescriptorSets(m_device, kBlockSlots, writes, 0, nullptr);
             return set;
         }
 
@@ -2451,7 +3816,11 @@ namespace
         // no target, or an empty scissor rectangle).
         bool PrepareDraw()
         {
-            if (!EnsureOpen() || m_pipeline == nullptr || m_rt == nullptr)
+            if (!EnsureOpen() || m_pipeline == nullptr)
+                return false;
+            if (m_pipeline->stream_output)
+                return PrepareCaptureDraw(); // vertex shader and transform feedback only
+            if (m_rt == nullptr)
                 return false;
             if (m_scissor.left >= m_scissor.right || m_scissor.top >= m_scissor.bottom || m_viewport[2] <= 0.0f ||
                 m_viewport[3] <= 0.0f)
@@ -2562,10 +3931,10 @@ namespace
                 return;
             m_constants_dirty = false;
             const StagingChunk& c = f.staging[f.staging_chunk];
-            uint32_t offsets[kConstantBlocks];
-            for (uint32_t i = 0; i < kConstantBlocks; ++i)
+            uint32_t offsets[kBlockSlots]; // in binding order (the ray constants' binding 5 last)
+            for (uint32_t i = 0; i < kBlockSlots; ++i)
                 offsets[i] = uint32_t(m_blocks[i].offset);
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline_layout, 4, 1, &c.constants, kConstantBlocks, offsets);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline_layout, 4, 1, &c.constants, kBlockSlots, offsets);
             const uint64_t addresses[3] = {c.address + m_blocks[0].offset, c.address + m_blocks[1].offset, c.address + m_blocks[2].offset};
             vkCmdPushConstants(cb, m_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, kPushConstantBytes,
                                addresses);
@@ -2817,7 +4186,7 @@ namespace
         std::array<float, 4> m_viewport = {};
         Rhi::Rect m_scissor;
         uint8_t m_stencil_ref = 0;
-        Block m_blocks[kConstantBlocks];
+        Block m_blocks[kBlockSlots];
         bool m_constants_dirty = true;
         std::vector<VulkanTexture*> m_pending_sampled;
         bool m_rendering = false;
@@ -2831,7 +4200,34 @@ namespace
         std::unordered_set<VulkanPipeline*> m_live_pipelines;
         std::shared_ptr<VulkanDevice*> m_self;
 
-        bool m_stream_output_logged = false, m_points_logged = false, m_views_full_logged = false;
+        bool m_points_logged = false, m_views_full_logged = false;
+
+        // Ray tracing (milestone 4): acceleration structures, ray queries in compute and pixel
+        // shaders, transform feedback for the scene capture, storage images without a format
+        // (CreateDevice decides; all or none, as the D3D12 backend's DXR 1.1).
+        bool m_ray_tracing = false;
+        bool m_derivatives_nv = false, m_derivatives_khr = false; // compute shader derivatives: NRD's quad intrinsics
+        VkDeviceSize m_scratch_alignment = 256;
+        VkDescriptorSetLayout m_compute_set_layout = VK_NULL_HANDLE, m_raster_ray_layout = VK_NULL_HANDLE;
+        VkPipelineLayout m_compute_layout = VK_NULL_HANDLE;
+        std::vector<VkDescriptorPoolSize> m_frame_pool_sizes;
+        VkSampler m_fixed_samplers[2] = {}; // point and linear, clamped: fixed-binding pipelines' static samplers
+        // What an absent binding gets (shaders do not read it): a small buffer, a 1x1 storage
+        // image and a scene with no instances.
+        std::unique_ptr<Rhi::Buffer> m_dummy_buffer;
+        std::unique_ptr<Rhi::Texture> m_dummy_storage;
+        std::unique_ptr<Rhi::AccelerationStructure> m_empty_scene;
+        VulkanBuffer* m_stream_output = nullptr; // SetStreamOutput
+        bool m_capturing = false;                // a capture draw is recording (FinishDraw ends it)
+        bool m_so_sync = true;                   // the next capture waits for the buffers' other users
+        std::unordered_set<VulkanAccelerationStructure*> m_live_structures;
+        std::unordered_set<VulkanComputePipeline*> m_live_compute;
+        double m_compute_work_ms = 0.0;
+        uint32_t m_compute_work_count = 0;
+
+        // RequestRead / FetchRead.
+        std::vector<PendingRead> m_reads, m_read_pool;
+        uint64_t m_next_read = 1;
     };
 
     VulkanTexture::~VulkanTexture()
@@ -2847,6 +4243,18 @@ namespace
     }
 
     VulkanPipeline::~VulkanPipeline()
+    {
+        if (auto owner = this->owner.lock())
+            (*owner)->Retire(*this);
+    }
+
+    VulkanAccelerationStructure::~VulkanAccelerationStructure()
+    {
+        if (auto owner = this->owner.lock())
+            (*owner)->Retire(*this);
+    }
+
+    VulkanComputePipeline::~VulkanComputePipeline()
     {
         if (auto owner = this->owner.lock())
             (*owner)->Retire(*this);

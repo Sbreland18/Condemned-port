@@ -254,7 +254,7 @@ if(CONDEMNED_RHI_D3D12)
 
     # NVIDIA NRD v4.18.0 (runtime/thirdparty/nrd and its build's helpers in nrd-deps, fetched by
     # tools/fetch_sdks.py; docs/third-party-licenses.md): ReBLUR denoises the ray-traced GI
-    # (rt/rt_denoiser.cpp). Built here as a static library with its shaders as DXIL only, NRI off,
+    # (rt/rt_denoiser.cpp). Built here as a static library with its shaders as DXIL and SPIR-V, NRI off,
     # nothing downloaded at build time; without the files the denoiser option reports itself
     # unavailable.
     set(NRD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/nrd")
@@ -269,7 +269,9 @@ if(CONDEMNED_RHI_D3D12)
         endif()
         set(NRD_STATIC_LIBRARY ON CACHE BOOL "" FORCE)
         set(NRD_NRI OFF CACHE BOOL "" FORCE)
-        set(NRD_EMBEDS_SPIRV_SHADERS OFF CACHE BOOL "" FORCE)
+        # SPIR-V too, for the Vulkan backend (Phase 6), with XenosRecomp's DXC: the Windows SDK's
+        # has no SPIR-V code generator.
+        set(NRD_EMBEDS_SPIRV_SHADERS ON CACHE BOOL "" FORCE)
         set(NRD_EMBEDS_DXBC_SHADERS OFF CACHE BOOL "" FORCE)
         set(NRD_SHADERS_PATH "${CMAKE_BINARY_DIR}/nrd/shaders" CACHE STRING "" FORCE)
         set(FETCHCONTENT_SOURCE_DIR_SHADERMAKE "${NRD_DEPS_DIR}/shadermake" CACHE PATH "" FORCE)
@@ -278,6 +280,7 @@ if(CONDEMNED_RHI_D3D12)
         set(SHADERMAKE_FIND_DXC_VK OFF CACHE BOOL "" FORCE)
         set(SHADERMAKE_FIND_FXC OFF CACHE BOOL "" FORCE)
         set(SHADERMAKE_DXC_PATH "${NRD_DXC}" CACHE FILEPATH "" FORCE)
+        set(SHADERMAKE_DXC_VK_PATH "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxc.exe" CACHE FILEPATH "" FORCE)
         add_subdirectory("${NRD_DIR}" "${CMAKE_BINARY_DIR}/nrd" EXCLUDE_FROM_ALL)
         target_compile_options(NRD PRIVATE /arch:AVX) # MathLib's SSE3/SSSE3 paths; the port requires AVX
         # NRD's front-end HLSL (NRD.hlsli with its configuration inlined), for the shaders that

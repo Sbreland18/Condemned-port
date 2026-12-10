@@ -27,8 +27,10 @@
 
 #include <cctype>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 using Microsoft::WRL::ComPtr;
 
@@ -80,26 +82,60 @@ namespace
     }
 
     // SPIR-V opcodes and decorations used below (SPIR-V 1.6 specification).
-    constexpr uint32_t kOpExtension = 10, kOpVariable = 59, kOpDecorate = 71, kOpDecorateId = 332,
-                       kOpDecorateString = 5632, kOpMemberDecorateString = 5633;
-    constexpr uint32_t kDecorationLocation = 30, kDecorationCounterBuffer = 5634, kDecorationUserSemantic = 5635,
+    constexpr uint32_t kOpExtension = 10, kOpEntryPoint = 15, kOpExecutionMode = 16, kOpCapability = 17, kOpVariable = 59,
+                       kOpDecorate = 71, kOpDecorateId = 332, kOpDecorateString = 5632, kOpMemberDecorateString = 5633;
+    constexpr uint32_t kDecorationBuiltIn = 11, kDecorationLocation = 30, kDecorationOffset = 35, kDecorationXfbBuffer = 36,
+                       kDecorationXfbStride = 37, kDecorationCounterBuffer = 5634, kDecorationUserSemantic = 5635,
                        kDecorationUserType = 5636;
+    constexpr uint32_t kBuiltInPosition = 0, kCapabilityTransformFeedback = 53, kExecutionModeXfb = 11;
     constexpr uint32_t kStorageInput = 1, kStorageOutput = 3;
 
-    bool LinkBySemantic(std::vector<uint8_t>& spirv, std::string& error)
+    bool ReadWords(const std::vector<uint8_t>& spirv, std::vector<uint32_t>& words, std::string& error)
     {
         if (spirv.size() % 4 != 0 || spirv.size() < 20)
         {
-            error = "SPIR-V output of an odd size";
+            error = "SPIR-V of an odd size";
             return false;
         }
-        std::vector<uint32_t> words(spirv.size() / 4);
+        words.resize(spirv.size() / 4);
         std::memcpy(words.data(), spirv.data(), spirv.size());
         if (words[0] != 0x07230203u)
         {
             error = "not SPIR-V (magic number)";
             return false;
         }
+        for (size_t i = 5; i < words.size();)
+        {
+            const uint32_t count = words[i] >> 16;
+            if (count == 0 || i + count > words.size())
+            {
+                error = "malformed SPIR-V instruction";
+                return false;
+            }
+            i += count;
+        }
+        return true;
+    }
+
+    void WriteWords(const std::vector<uint32_t>& words, std::vector<uint8_t>& spirv)
+    {
+        spirv.assign(reinterpret_cast<const uint8_t*>(words.data()), reinterpret_cast<const uint8_t*>(words.data() + words.size()));
+    }
+
+    // A literal string's words (nul-terminated, padded to a word).
+    std::vector<uint32_t> StringWords(const char* text)
+    {
+        const size_t length = std::strlen(text) + 1;
+        std::vector<uint32_t> words((length + 3) / 4, 0);
+        std::memcpy(words.data(), text, length);
+        return words;
+    }
+
+    bool LinkBySemantic(std::vector<uint8_t>& spirv, std::string& error)
+    {
+        std::vector<uint32_t> words;
+        if (!ReadWords(spirv, words, error))
+            return false;
         std::unordered_map<uint32_t, std::string> semantics;
         std::unordered_map<uint32_t, uint32_t> storage;
         std::unordered_map<uint32_t, size_t> location_word; // id -> its Location literal in out
@@ -107,11 +143,6 @@ namespace
         for (size_t i = 5; i < words.size();)
         {
             const uint32_t count = words[i] >> 16, op = words[i] & 0xFFFF;
-            if (count == 0 || i + count > words.size())
-            {
-                error = "malformed SPIR-V instruction";
-                return false;
-            }
             bool drop = false;
             if (op == kOpExtension)
             {
@@ -162,12 +193,191 @@ namespace
                 return false;
             }
         }
-        spirv.assign(reinterpret_cast<const uint8_t*>(out.data()), reinterpret_cast<const uint8_t*>(out.data() + out.size()));
+        WriteWords(out, spirv);
         return true;
     }
 }
 
-bool Rhi::Vulkan::CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& spirv, std::string& error)
+bool Rhi::Vulkan::AddTransformFeedback(std::vector<uint8_t>& spirv, uint32_t stride, std::string& error)
+{
+    std::vector<uint32_t> words;
+    if (!ReadWords(spirv, words, error))
+        return false;
+    std::unordered_map<uint32_t, uint32_t> storage, location;
+    std::vector<uint32_t> builtin_position;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16)
+    {
+        const uint32_t count = words[i] >> 16, op = words[i] & 0xFFFF;
+        if (op == kOpVariable && count >= 4)
+            storage[words[i + 2]] = words[i + 3];
+        else if (op == kOpDecorate && count >= 4 && words[i + 2] == kDecorationBuiltIn && words[i + 3] == kBuiltInPosition)
+            builtin_position.push_back(words[i + 1]);
+        else if (op == kOpDecorate && count >= 4 && words[i + 2] == kDecorationLocation)
+            location[words[i + 1]] = words[i + 3];
+    }
+    auto is_output = [&](uint32_t id) {
+        const auto it = storage.find(id);
+        return it != storage.end() && it->second == kStorageOutput;
+    };
+    uint32_t position = 0, texcoord = 0;
+    for (uint32_t id : builtin_position)
+        if (is_output(id))
+            position = id;
+    for (const auto& [id, n] : location)
+        if (n == 0 && is_output(id))
+            texcoord = id;
+    if (position == 0)
+    {
+        error = "the capture shader writes no position";
+        return false;
+    }
+    std::vector<uint32_t> decorations;
+    for (const auto& [id, offset] : {std::pair{position, 0u}, std::pair{texcoord, 16u}})
+    {
+        if (id == 0)
+            continue; // no TEXCOORD0: its 16 bytes are left as they are
+        const uint32_t d[] = {(4u << 16) | kOpDecorate, id, kDecorationXfbBuffer, 0,
+                              (4u << 16) | kOpDecorate, id, kDecorationXfbStride, stride,
+                              (4u << 16) | kOpDecorate, id, kDecorationOffset, offset};
+        decorations.insert(decorations.end(), std::begin(d), std::end(d));
+    }
+    std::vector<uint32_t> out(words.begin(), words.begin() + 5);
+    bool capability = false, mode = false, decorated = false;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16)
+    {
+        const uint32_t count = words[i] >> 16, op = words[i] & 0xFFFF;
+        if (!decorated && (op == kOpDecorate || op == kOpDecorateId || op == kOpDecorateString))
+        {
+            out.insert(out.end(), decorations.begin(), decorations.end()); // the annotation section
+            decorated = true;
+        }
+        out.insert(out.end(), words.begin() + std::ptrdiff_t(i), words.begin() + std::ptrdiff_t(i + count));
+        if (!capability && op == kOpCapability)
+        {
+            out.insert(out.end(), {(2u << 16) | kOpCapability, kCapabilityTransformFeedback});
+            capability = true;
+        }
+        else if (!mode && op == kOpEntryPoint && count >= 3)
+        {
+            out.insert(out.end(), {(3u << 16) | kOpExecutionMode, words[i + 2], kExecutionModeXfb});
+            mode = true;
+        }
+    }
+    if (!capability || !mode || !decorated)
+    {
+        error = "the capture shader's SPIR-V has no capability, entry point or decoration section";
+        return false;
+    }
+    WriteWords(out, spirv);
+    return true;
+}
+
+bool Rhi::Vulkan::UnknownStorageFormats(std::vector<uint8_t>& spirv, std::string& error)
+{
+    constexpr uint32_t kOpUndef = 1, kOpName = 5, kOpTypeImage = 25, kOpTypeSampledImage = 27, kOpTypeArray = 28,
+                       kOpTypeRuntimeArray = 29, kOpTypePointer = 32, kOpTypeFunction = 33, kOpFunction = 54,
+                       kOpFunctionParameter = 55, kOpFunctionCall = 57, kOpLoad = 61, kOpCompositeExtract = 81, kOpCopyObject = 83,
+                       kOpSelect = 169, kOpPhi = 245;
+    constexpr uint32_t kCapabilityReadWithoutFormat = 55, kCapabilityWriteWithoutFormat = 56;
+    std::vector<uint32_t> words;
+    if (!ReadWords(spirv, words, error))
+        return false;
+    // Storage images (Sampled = 2) to the Unknown format; image types that become alike merge
+    // into the first (SPIR-V allows no two non-aggregate types with the same operands).
+    std::map<std::vector<uint32_t>, uint32_t> images;
+    std::unordered_map<uint32_t, uint32_t> merged;
+    std::unordered_set<uint32_t> capabilities;
+    bool changed = false;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16)
+    {
+        const uint32_t count = words[i] >> 16, op = words[i] & 0xFFFF;
+        if (op == kOpCapability && count >= 2)
+            capabilities.insert(words[i + 1]);
+        if (op != kOpTypeImage || count < 9)
+            continue;
+        if (words[i + 7] == 2 && words[i + 8] != 0)
+        {
+            words[i + 8] = 0;
+            changed = true;
+        }
+        std::vector<uint32_t> key(words.begin() + std::ptrdiff_t(i + 2), words.begin() + std::ptrdiff_t(i + count));
+        const auto [it, made] = images.try_emplace(key, words[i + 1]);
+        if (!made)
+            merged[words[i + 1]] = it->second;
+    }
+    if (!changed)
+        return true;
+    auto remap = [&](uint32_t& id) {
+        if (const auto it = merged.find(id); it != merged.end())
+            id = it->second;
+    };
+    std::vector<uint32_t> out(words.begin(), words.begin() + 5);
+    bool added = false;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16)
+    {
+        const uint32_t count = words[i] >> 16, op = words[i] & 0xFFFF;
+        if (op == kOpTypeImage && merged.count(words[i + 1]) != 0)
+            continue; // merged into an earlier one
+        std::vector<uint32_t> inst(words.begin() + std::ptrdiff_t(i), words.begin() + std::ptrdiff_t(i + count));
+        switch (op)
+        {
+        case kOpName: remap(inst[1]); break;
+        case kOpTypePointer: if (count >= 4) remap(inst[3]); break;
+        case kOpTypeSampledImage:
+        case kOpTypeArray:
+        case kOpTypeRuntimeArray: if (count >= 3) remap(inst[2]); break;
+        case kOpTypeFunction:
+            for (size_t w = 2; w < inst.size(); ++w)
+                remap(inst[w]);
+            break;
+        case kOpUndef: case kOpFunction: case kOpFunctionParameter: case kOpFunctionCall: case kOpLoad: case kOpCompositeExtract:
+        case kOpCopyObject: case kOpSelect: case kOpPhi:
+            if (count >= 2)
+                remap(inst[1]); // the result type
+            break;
+        default: break;
+        }
+        out.insert(out.end(), inst.begin(), inst.end());
+        if (!added && op == kOpCapability)
+        {
+            for (uint32_t c : {kCapabilityReadWithoutFormat, kCapabilityWriteWithoutFormat})
+                if (capabilities.count(c) == 0)
+                    out.insert(out.end(), {(2u << 16) | kOpCapability, c});
+            added = true;
+        }
+    }
+    WriteWords(out, spirv);
+    return true;
+}
+
+bool Rhi::Vulkan::RenameExtension(std::vector<uint8_t>& spirv, const char* from, const char* to)
+{
+    std::vector<uint32_t> words;
+    std::string error;
+    if (!ReadWords(spirv, words, error))
+        return false;
+    std::vector<uint32_t> out(words.begin(), words.begin() + 5);
+    bool found = false;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16)
+    {
+        const uint32_t count = words[i] >> 16, op = words[i] & 0xFFFF;
+        if (op == kOpExtension && LiteralString(words, i + 1, count - 1) == from)
+        {
+            const std::vector<uint32_t> name = StringWords(to);
+            out.push_back((uint32_t(name.size() + 1) << 16) | kOpExtension);
+            out.insert(out.end(), name.begin(), name.end());
+            found = true;
+            continue;
+        }
+        out.insert(out.end(), words.begin() + std::ptrdiff_t(i), words.begin() + std::ptrdiff_t(i + count));
+    }
+    if (found)
+        WriteWords(out, spirv);
+    return found;
+}
+
+bool Rhi::Vulkan::CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& spirv, std::string& error,
+                               const std::vector<std::wstring>& extra)
 {
     spirv.clear();
     if (!LoadCompiler())
@@ -204,6 +414,8 @@ bool Rhi::Vulkan::CompileSpirv(const std::string& hlsl, const wchar_t* profile, 
     }; // (-Qstrip_reflect and -Qstrip_debug are D3D-only: SPIR-V output carries no reflection blob)
     if (graphics)
         args.push_back(L"-fspv-reflect"); // the semantics, for LinkBySemantic
+    for (const std::wstring& a : extra)
+        args.push_back(a.c_str());
     ComPtr<IDxcResult> result;
     if (FAILED(t_compiler->Compile(&source, args.data(), UINT(args.size()), nullptr, IID_PPV_ARGS(&result))))
     {

@@ -409,6 +409,9 @@ namespace Rhi
         bool sampler_linear[4] = {};
         uint32_t resources_register = 0, resources_space = 0;
         uint32_t textures = 0, storage_textures = 0;
+        // The SPIR-V's binding numbers: the register plus the shift for its kind (the library's
+        // own, as its SPIR-V was compiled with; the set is the space).
+        uint32_t spirv_sampler_shift = 0, spirv_texture_shift = 0, spirv_constant_shift = 0, spirv_storage_shift = 0;
     };
     // A dispatch's resources for a FixedComputeDesc pipeline, in register order; every one bound.
     // The storage textures are made with unordered_access. Each dispatch waits for the writes of

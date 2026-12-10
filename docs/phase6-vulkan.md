@@ -16,7 +16,7 @@ D3D12 stays the default and must keep working. `ctest` stays green.
 | 1. Device, swap chain, a cleared window | Done (see "Verification of milestone 1") |
 | 2. Raster: textures, buffers, pipelines, the title's shaders as SPIR-V | Done (see "Verification of milestone 2") |
 | 3. Present pass, HDR10, ImGui overlay, PIX-style markers | Done (see "Verification of milestone 3") |
-| 4. Compute, ray queries, acceleration structures, stream output (Phase 5 on Vulkan) | — |
+| 4. Compute, ray queries, acceleration structures, stream output (Phase 5 on Vulkan) | Done (see "Verification of milestone 4"); Ray Reconstruction and Ray Regeneration come with the upscalers in milestone 5 |
 | 5. Pipeline cache, upscalers and low latency where their SDKs have Vulkan | — |
 | 6. Linux / Steam Deck build | — |
 
@@ -307,6 +307,84 @@ All runs used a scratch config and save folder (`mousetest2.ps1`), never the pla
   host-written upload memory in device-local memory, which D3D12 keeps in system memory. Without
   the extension it reports nothing, and the overlay leaves the line out.
 - **`present_shaders` test:** now also compiles the five present shaders to SPIR-V.
+
+## Milestone 4: what the backend does
+
+Phase 5's ray tracing runs on Vulkan through the same `Rhi::Device` calls as on D3D12;
+`runtime/rt/` did not change apart from passing NRD's SPIR-V binding offsets through.
+
+- **All or nothing.** `RayTracingSupported()` is true only with `VK_KHR_acceleration_structure`,
+  `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and `VK_EXT_transform_feedback`, their
+  features, storage images read and written without a format, and at least 6 descriptor sets.
+  Otherwise the log says which is missing ("Vulkan: no ray tracing: ...") and the game draws
+  as with every `Rt*` setting off, as D3D12 does on a GPU without DXR.
+- **Compute derivatives.** NRD's shaders use quad intrinsics in compute shaders, which need
+  `VK_NV_compute_shader_derivatives` or `VK_KHR_compute_shader_derivatives`. The SPIR-V names
+  one; the backend renames it to the one the device has (`RenameExtension`).
+- **Bindless compute pipelines** (`CreateComputePipeline`, the RT passes' own shaders). Sets 0-3
+  are the bindless textures and samplers, shared with the graphics layout (their stage flags now
+  include compute). Set 4 is the pass's own: constants (b0) at binding 0, the scene (t0) at 1,
+  two structured buffers (t1, t2) at 2-3, six storage images (u0-u5) at 4-9. DXC's
+  `-fvk-bind-register` puts each register there (`ComputeBindArgs`). Each dispatch writes a set
+  from a per-frame descriptor pool, reset when the frame's slot comes round again. Absent
+  bindings get dummies: a buffer, a 1x1 storage image, and a scene with no instances.
+- **Storage image formats.** XenosRecomp's DXC (1.8.2407) types every `RWTexture2D<float4>` as
+  `Rgba32f` and ignores `[[vk::image_format("unknown")]]`, while the textures are RGBA16F,
+  R16G16F, R8, A2B10G10R10 and others. Validation reports that loads and stores would then be
+  undefined. `UnknownStorageFormats` rewrites every storage image type in the SPIR-V to the
+  Unknown format (as a D3D typed UAV), merging types that become alike, and adds the
+  read and write without-format capabilities.
+- **Fixed pipelines** (`CreateFixedComputePipeline`, NRD). NRD's library has SPIR-V built in
+  (`NRD_EMBEDS_SPIRV_SHADERS`, compiled by ShaderMake with XenosRecomp's DXC). Each register
+  space is one set; each register its own binding, at NRD's `spirvBindingOffsets` (sampler,
+  texture, constant, storage shifts in `FixedComputeDesc`). The two samplers are immutable.
+  A pipeline whose bindings would overlap fails with a message rather than binding wrongly.
+- **Acceleration structures.** `BuildBottomLevel` and `BuildTopLevel` record
+  `vkCmdBuildAccelerationStructuresKHR` with "BLAS build" and "TLAS build" debug labels, scratch
+  from a buffer aligned to the device's scratch alignment, and a barrier to the readers. The
+  top level's instances are written to upload memory, which is created with the build-input
+  usage when ray tracing is on.
+- **Ray queries in pixel shaders.** Set 5 of the graphics layout (with ray tracing) is the scene
+  and two buffers for the raster passes that trace (`SetRasterRayBindings`); with nothing bound
+  it holds the empty scene. Pixel shaders that trace are compiled as `ps_6_5`.
+- **Stream output** (the capture of the game's skinned geometry). The capture vertex shader's
+  SPIR-V gets `Xfb` and the offsets added (`AddTransformFeedback`: position at 0, the first
+  output at 16, a 32-byte stride). The pipeline discards rasterization; each capture draw is in
+  its own rendering scope with no attachments, between `vkCmdBeginTransformFeedbackEXT` and
+  `vkCmdEndTransformFeedbackEXT`, with the counter buffer continuing an earlier capture or
+  starting fresh after a reset, and a barrier after it.
+- **Reads without waiting** (`RequestRead` / `FetchRead`, ReSTIR's and the static cache's
+  feedback): copies into host memory fetched once the frame's fence has passed.
+
+## Verification of milestone 4
+
+All runs used a scratch config and save folder (`mousetest2.ps1`), never the player's own:
+New Game into the alley, 1728x720 on the HDR display, RTX 3080 Ti.
+
+- **Build:** clean, with no new warnings (`build413.log`); NRD's 159 shaders built as DXIL and
+  SPIR-V. **ctest:** 9 of 9.
+- **Device:** "Vulkan: ray tracing (acceleration structures, ray queries, transform feedback);
+  NRD's shaders with compute shader derivatives".
+- **Validation** (`--gpu-validation`), 0 validation messages in each of:
+  - `RtShadows`, `RtAo`, `RtGi`, `RtReflections`, `RtStaticCache` on, walking (`buildkrt3.log`):
+    BLAS of up to 13,457 triangles from 43 draws, ReSTIR GI with history, NRD ReBLUR,
+    reflections with 43 draws in the hit table;
+  - `RtPathTracing = on`, `RtBounces = 3` (`buildkpt1.log`): ReBLUR diffuse and specular;
+  - `RtSoftShadows = off`, `RtRestir = off`, `RtNrd = off`, `RtLightRadius = 8` with the four
+    hybrid effects (`buildkrt4.log`).
+
+  The first runs found what is fixed above: NRD's registers sharing one binding, the storage
+  image formats, and the instance buffer's missing build-input usage.
+- **Against D3D12**, back-buffer captures 160 s in, the same view of the alley (`tools/bbuf.py`):
+  - hybrid (shadows, AO, GI, reflections, static cache): mean 3.7 nits (Vulkan) and 3.6
+    (D3D12), 99th percentile 78.1 and 78.0, maximum 416.4 on both; 0.6% of pixels differ by
+    more than 32 of 1023 PQ steps in any channel;
+  - path tracing (3 bounces): mean 4.3 and 3.9 nits, 99th percentile 80.2 and 80.0. The
+    difference is the police light, which flashes and is not in step (path-traced bounce light
+    spreads its red over the back wall): left of it 0.03% of pixels differ by more than 32
+    steps, right of it 0.00%.
+- **Not checked yet:** `RtRayReconstruction` (DLSS) and `RtRayRegeneration` (FSR), which need
+  the upscalers on Vulkan (milestone 5); AMD and Intel GPUs.
 
 ## Verification of milestone 3
 
