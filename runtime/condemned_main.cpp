@@ -44,6 +44,7 @@
 #include "shader_prebuild.h"
 #include "log.h"
 #include "presenter.h"
+#include "graphics_preset.h"
 #include "rt_scene.h"
 #include "runner.h"
 #include "host_audio.h"
@@ -230,6 +231,13 @@ int main(int argc, char** argv)
             check_frame = strtoull(argv[i + 1], nullptr, 10), consumed = 2;
         else if (strcmp(argv[i], "--dump-textures") == 0 && i + 1 < argc)
             texture_dump_dir = argv[i + 1], consumed = 2;
+        else if (strcmp(argv[i], "--simulate-gpu") == 0 && i + 1 < argc)
+        {
+            // Testing graphics_preset.h's detection: Preset = auto picks for that GPU.
+            if (!GraphicsPreset::SetSimulation(argv[i + 1]))
+                LOG_GPU(WARN, "--simulate-gpu %s: unknown (rtx5090, rtx3080ti, rx9070, arcb580, gtx1060, steamdeck)", argv[i + 1]);
+            consumed = 2;
+        }
         if (consumed == 0)
         {
             i++;

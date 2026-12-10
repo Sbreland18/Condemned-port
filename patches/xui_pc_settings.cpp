@@ -105,7 +105,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 52> g_rows = {{
+    std::array<Row, 53> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -116,6 +116,7 @@ namespace
         {kPcPage, "PC_Vulkan", "Backend", false, {}}, // read at the next start (runtime/gpu/presenter.cpp)
         {kPcPage, "PC_PerfOverlay", "PerformanceOverlay", false, {}},
         {kEffectsPage, "FX_Preset", "Preset", true, {}}, // writes other rows' settings (RefreshPages)
+        {kEffectsPage, "FX_Detected", "DetectedGpu", true, {}}, // shown only (graphics_preset.h)
         {kEffectsPage, "FX_Upscaler", "Upscaler", true, {}},
         {kEffectsPage, "FX_UpscalerMode", "UpscalerMode", true, {}},
         {kEffectsPage, "FX_DynamicRes", "DynamicResolution", true, {}},
@@ -269,8 +270,18 @@ namespace
         }
         else if (strcmp(row.setting, "Preset") == 0)
         {
-            ch = {{"Custom", "custom"}, {"Steam Deck", "steam_deck"}};
-            current = c.preset == Port::Config::Preset::SteamDeck ? "steam_deck" : "custom";
+            // Auto shows the level it picks for this GPU (runtime/gpu/graphics_preset.h).
+            const std::string level = Port::DetectedLevel();
+            ch = {{level.empty() ? "Auto" : "Auto (" + level + ")", "auto"}, {"Ultra", "ultra"}, {"High", "high"},
+                  {"Medium", "medium"}, {"Low", "low"}, {"Steam Deck", "steam_deck"}, {"Custom", "custom"}};
+            constexpr const char* kValues[] = {"custom", "steam_deck", "auto", "ultra", "high", "medium", "low"}; // Config::Preset order
+            current = kValues[size_t(c.preset)];
+        }
+        else if (strcmp(row.setting, "DetectedGpu") == 0)
+        {
+            const std::string gpu = Port::DetectedGpu();
+            ch = {{gpu.empty() ? "Unknown" : gpu, kNotAvailable}};
+            current = kNotAvailable;
         }
         else if (row.page == kHdrPage)
         {
@@ -555,10 +566,12 @@ namespace
             return;
         row.shown = value;
         Apply(row, value);
-        if (strcmp(row.setting, "Preset") == 0)
+        // A preset writes other rows; a row a preset sets makes it Custom (port_config.cpp).
+        if (row.page == kEffectsPage || row.page == kRtPage || row.page == kPcPage)
         {
             RefreshPages(s, row.page);
-            Port::RequestBorderless(Port::Config::Get().borderless); // as the Borderless row does
+            if (strcmp(row.setting, "Preset") == 0)
+                Port::RequestBorderless(Port::Config::Get().borderless); // as the Borderless row does
         }
     }
 }

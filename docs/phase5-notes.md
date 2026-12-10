@@ -65,3 +65,51 @@ driver. The same opening scene with ray tracing on looked the same either way.
 
 On the Advanced page, Right on "Rendering tier" wrote `RenderTier = full` and the checkbox
 wrote `AgilitySdk = off` to the scratch graphics.ini ("2 of 2 rows").
+
+## Graphics presets: Auto, Ultra, High, Medium, Low
+
+graphics.ini `Preset`, also on PC Settings > Graphics > "Preset" (`runtime/gpu/graphics_preset.h`).
+The row below it, "Detected GPU", shows the card that was found.
+
+- **auto** (what a new graphics.ini starts with): at every start, while it stays selected, the
+  GPU is read and a level is picked. The menu shows it as "Auto (High)" and so on.
+- **ultra / high / medium / low**: that level's settings, for this GPU (the upscaler follows the
+  vendor).
+- **steam_deck**: the Steam Deck preset from Phase 6. Auto picks it on a Deck.
+- **custom**: changes nothing. Changing any setting a preset writes (upscaler, its mode, dynamic
+  resolution, a ray-traced effect...) makes the preset custom, so a hand-made choice is never
+  overwritten at the next start. A graphics.ini written before this change has no auto line and
+  stays as it was.
+
+What is read (`Rhi::RenderCaps`, from the backend at start): vendor, adapter name, dedicated
+video memory (D3D12 `DedicatedVideoMemory`, Vulkan device-local heaps), and whether the GPU
+traces rays (DXR 1.1 / Vulkan ray query). The DXR 1.2 and SM 6.10 tiers are logged with the
+rendering tier but do not change the level yet: nothing they enable (SER, OMM, NRC, NTC) is on
+by default.
+
+| Level | Picked when | Ray tracing | Denoising | Upscaler mode | Dynamic res. |
+|---|---|---|---|---|---|
+| Ultra | ray tracing, and RTX 50, or RTX 40 with 15 GB+ | all hybrid effects + **path tracing** | NRD + DLSS RR (NVIDIA) / FSR Ray Regeneration (AMD) | Quality | off |
+| High | ray tracing and 9.5 GB+ | shadows (soft), AO, reflections, GI, ReSTIR, static cache | as Ultra | Quality | off |
+| Medium | 5.5 GB+ | shadows and AO (where the GPU traces rays) | NRD | Balanced | 60 fps |
+| Low | anything else | none | none | Performance | 60 fps |
+| Steam Deck | its APU (`Custom GPU 0405` / `0932`) or `SteamDeck=1` | none | none | FSR Quality | 60 fps |
+
+Upscaler: DLSS on NVIDIA where Streamline offers it, XeSS on Intel, FSR on everything else.
+
+Effects that the renderer sets up at start (the ray-traced effects, the upscaler) take effect
+at the next start when a preset is picked in the menu, as they do when changed by hand.
+
+Testing without the hardware: `--simulate-gpu NAME` (rtx5090, rtx3080ti, rx9070, arcb580,
+gtx1060, steamdeck) makes detection use that GPU's capabilities. Everything else still runs on
+the real GPU.
+
+Verified (2026-12-10, scratch config):
+- RTX 3080 Ti (real, 12 GB, D3D12): High, with DLSS Quality and all hybrid effects, no path
+  tracing;
+- simulated: RTX 5090 → Ultra (path tracing on), RX 9070 → High (FSR, Ray Regeneration),
+  GTX 1060 → Medium (no ray tracing), Steam Deck → its own preset (Vulkan, FSR, DRS 60);
+- the menu: "Auto (High)" / "RTX 3080 Ti" (and "Auto (Ultra)" / "RTX 5090" simulated);
+  stepping the row to Ultra, High and Medium wrote each level; changing Upscaler mode by hand
+  turned the row to Custom;
+- `graphics_preset` (ctest): each simulated GPU's level and each level's settings.

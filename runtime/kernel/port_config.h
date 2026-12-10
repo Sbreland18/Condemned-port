@@ -165,7 +165,11 @@ namespace Port
         // 1280 x 800 (16:10) screen: Vulkan, borderless, the display's aspect ratio, 60 fps with
         // VSync, AMD FSR (where the build has it) with dynamic resolution at 60 fps, the
         // ray-traced effects off.
-        enum class Preset : unsigned char { Custom, SteamDeck };
+        // Auto, Ultra, High, Medium, Low (runtime/gpu/graphics_preset.h): chosen from the GPU
+        // (Auto, at every start while it stays selected; a new graphics.ini starts with it) or
+        // by hand; their settings depend on the GPU, so the presenter applies them
+        // (SetPresetApplier). Changing one of a preset's settings afterwards makes it Custom.
+        enum class Preset : unsigned char { Custom, SteamDeck, Auto, Ultra, High, Medium, Low };
         Preset preset = Preset::Custom;
 
         static const Config& Get();
@@ -181,7 +185,16 @@ namespace Port
     // running game reads each frame (frame rate, VSync, background behaviour) take effect at
     // once; AspectRatio and HDR at the next start. Game thread; the presenter reads `vsync`
     // from its own thread (a single bool, read once per present). False if `value` is invalid.
-    bool SetConfigValue(const char* name, const std::string& value);
+    // from_preset: written by a preset (the Preset setting itself is left as it is); otherwise a
+    // change to one of the settings presets write sets Preset = custom.
+    bool SetConfigValue(const char* name, const std::string& value, bool from_preset = false);
+    // The presenter's: writes the settings of Auto (detected), Ultra, High, Medium or Low for
+    // this GPU. Called by SetConfigValue("Preset", ...).
+    void SetPresetApplier(void (*applier)(Config::Preset preset));
+    // What Auto found, for PC Settings > Graphics: the GPU ("RTX 3080 Ti, 12 GB") and the level.
+    void SetDetectedGpu(const std::string& gpu, const std::string& level);
+    std::string DetectedGpu();
+    std::string DetectedLevel();
 
     // Settings kept in the runner's other files (bindings.ini: HostInput, audio.ini: HostAudio),
     // set from the PC Settings pages too. Each file's owner registers itself before the guest

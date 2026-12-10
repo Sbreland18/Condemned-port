@@ -1,4 +1,6 @@
 #include "presenter.h"
+
+#include "graphics_preset.h"
 #include "log.h"
 #include "port_config.h"
 
@@ -175,6 +177,16 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
                                                                    : Rhi::TierRequest::Auto;
         const Rhi::RenderTier tier = Rhi::ChooseTier(caps, request);
         Rhi::SetActiveTier(tier, caps);
+        // Graphics presets (graphics_preset.h): Auto is detected at every start while it is
+        // selected; picking a preset in the menu goes through the same applier.
+        Port::SetPresetApplier([](Port::Config::Preset p) { GraphicsPreset::ApplyPreset(int(p)); });
+        if (Port::Config::Get().preset == Port::Config::Preset::Auto)
+            GraphicsPreset::ApplyPreset(int(Port::Config::Preset::Auto));
+        else
+        {
+            const Rhi::RenderCaps& detect = GraphicsPreset::DetectionCaps();
+            Port::SetDetectedGpu(GraphicsPreset::ShortName(detect), GraphicsPreset::Name(GraphicsPreset::Detect(detect)));
+        }
         std::string text = Rhi::DescribeCaps(caps, tier, request);
         for (size_t start = 0; start < text.size();)
         {

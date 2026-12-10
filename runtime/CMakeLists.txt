@@ -366,6 +366,7 @@ add_library(CondemnedGpu STATIC
     gpu/perf_overlay.cpp
     gpu/achievement_popup.cpp
     gpu/render_caps.cpp
+    gpu/graphics_preset.cpp
     gpu/presenter.cpp
     gpu/scene_buffers.cpp
     gpu/rhi.cpp
@@ -555,6 +556,10 @@ add_executable(ButtonGlyphsTest gpu/button_glyphs_test.cpp)
 target_link_libraries(ButtonGlyphsTest PRIVATE CondemnedGpu CondemnedZlib)
 target_include_directories(ButtonGlyphsTest SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
 add_test(NAME button_glyphs COMMAND ButtonGlyphsTest)
+# Graphics presets (gpu/graphics_preset.h): detection and the settings of each level.
+add_executable(GraphicsPresetTest gpu/graphics_preset_test.cpp)
+target_link_libraries(GraphicsPresetTest PRIVATE CondemnedGpu)
+add_test(NAME graphics_preset COMMAND GraphicsPresetTest)
 
 # The PC Settings page in the game's Options (patches/xui_pc_settings.cpp) is a menu scene
 # added to the player's own copy of the menu package: tools/xui_mod.py reads it from

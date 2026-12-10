@@ -25,6 +25,7 @@ namespace Rhi
         std::string api;     // "D3D12" or "Vulkan"
         std::string adapter; // the adapter's name
         GpuVendor vendor = GpuVendor::Other;
+        uint32_t vram_mb = 0;           // dedicated video memory (D3D12) / device-local heaps (Vulkan)
         bool ray_tracing = false;       // DXR 1.1 / Vulkan ray query: what the port's RT needs
         uint32_t dxr_tier = 0;          // D3D12_RAYTRACING_TIER: 10 = 1.0, 11 = 1.1, 12 = 1.2
         uint32_t shader_model = 0;      // highest, 0x60 = 6.0 ... 0x6A = 6.10 (0: n/a)

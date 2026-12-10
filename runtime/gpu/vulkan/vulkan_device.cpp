@@ -439,6 +439,7 @@ namespace
             Rhi::RenderCaps c;
             c.api = "Vulkan";
             c.adapter = m_adapter_name;
+            c.vram_mb = m_vram_mb;
             c.vendor = m_vendor_id == 0x10DE   ? Rhi::GpuVendor::Nvidia
                        : m_vendor_id == 0x1002 ? Rhi::GpuVendor::Amd
                        : m_vendor_id == 0x8086 ? Rhi::GpuVendor::Intel
@@ -2297,6 +2298,7 @@ namespace
                     m_queue_family = family;
                     m_adapter_name = p.deviceName;
                     m_vendor_id = p.vendorID;
+                    m_vram_mb = uint32_t(memory >> 20);
                     m_api_version = p.apiVersion;
                     m_driver_version = p.driverVersion;
                     auto has_ext = [&](const char* name) {
@@ -5165,6 +5167,7 @@ namespace
         VkDebugUtilsMessengerEXT m_messenger = VK_NULL_HANDLE;
         bool m_debug_utils = false;
         VkPhysicalDevice m_adapter = VK_NULL_HANDLE;
+        uint32_t m_vram_mb = 0; // its device-local heaps
         std::string m_adapter_name;
         uint32_t m_vendor_id = 0;
         uint32_t m_api_version = 0, m_driver_version = 0;

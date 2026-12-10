@@ -177,13 +177,16 @@ ColorFilter = off
 # checkpoint load.
 SubtitleSize = normal
 
-# Settings preset: custom, or steam_deck. Choosing steam_deck in the game (PC Settings > Graphics)
+# Settings preset: auto (from the GPU, at every start: docs/phase5-notes.md "Graphics presets"),
+# ultra, high, medium, low, steam_deck or custom. auto and the four levels set the upscaler, the
+# dynamic resolution and the ray-traced effects for this GPU; changing one of those settings
+# afterwards makes the preset custom. Choosing steam_deck in the game (PC Settings > Graphics)
 # writes the settings it stands for into this file once, for the Steam Deck's 1280x800 (16:10)
 # screen: Backend = vulkan, Borderless = on, AspectRatio = auto, VSync = on, FrameRateLimit = 60,
 # Upscaler = fsr, UpscalerMode = quality, DynamicResolution = 60, the ray-traced effects off,
 # PerformanceOverlay = off. Each can still be changed afterwards. The picture stays 1280x720 on a
 # 16:10 screen (AspectRatio, above).
-Preset = custom
+Preset = auto
 )";
 
         // The settings the Steam Deck preset writes (Config::Preset), as graphics.ini lines.
@@ -476,6 +479,16 @@ Preset = custom
                         c.preset = Config::Preset::Custom;
                     else if (Is(value, "steam_deck"))
                         c.preset = Config::Preset::SteamDeck;
+                    else if (Is(value, "auto"))
+                        c.preset = Config::Preset::Auto;
+                    else if (Is(value, "ultra"))
+                        c.preset = Config::Preset::Ultra;
+                    else if (Is(value, "high"))
+                        c.preset = Config::Preset::High;
+                    else if (Is(value, "medium"))
+                        c.preset = Config::Preset::Medium;
+                    else if (Is(value, "low"))
+                        c.preset = Config::Preset::Low;
                     else
                         ok = false;
                 }
@@ -551,7 +564,42 @@ Preset = custom
         return g_xui_schema_out;
     }
 
-    bool SetConfigValue(const char* name, const std::string& value)
+    namespace
+    {
+        void (*g_preset_applier)(Config::Preset) = nullptr;
+        std::mutex g_detected_mutex;
+        std::string g_detected_gpu, g_detected_level;
+        // The settings the presets write: changing one by hand makes the preset Custom.
+        constexpr const char* kPresetSettings[] = {"Upscaler", "UpscalerMode", "DynamicResolution", "RtShadows", "RtSoftShadows",
+                                                   "RtAo", "RtReflections", "RtGi", "RtRestir", "RtStaticCache", "RtPathTracing",
+                                                   "RtNrd", "RtRayReconstruction", "RtRayRegeneration", "Backend", "Borderless",
+                                                   "AspectRatio", "VSync", "UnlockFrameRate", "FrameRateLimit", "PerformanceOverlay"};
+    }
+
+    void SetPresetApplier(void (*applier)(Config::Preset preset))
+    {
+        g_preset_applier = applier;
+    }
+
+    void SetDetectedGpu(const std::string& gpu, const std::string& level)
+    {
+        std::lock_guard lock(g_detected_mutex);
+        g_detected_gpu = gpu, g_detected_level = level;
+    }
+
+    std::string DetectedGpu()
+    {
+        std::lock_guard lock(g_detected_mutex);
+        return g_detected_gpu;
+    }
+
+    std::string DetectedLevel()
+    {
+        std::lock_guard lock(g_detected_mutex);
+        return g_detected_level;
+    }
+
+    bool SetConfigValue(const char* name, const std::string& value, bool from_preset)
     {
         const std::string line = std::string(name) + " = " + value;
         std::istringstream in(line);
@@ -564,12 +612,28 @@ Preset = custom
         // name is replaced too (Reflex became LowLatency).
         if (!g_config_path.empty())
             WriteIniValue(g_config_path, name, value, Is(name, "LowLatency") ? "Reflex" : nullptr);
+        // A hand-made change to a preset's setting: the preset is Custom from now on.
+        if (!from_preset && g_config.preset != Config::Preset::Custom &&
+            std::any_of(std::begin(kPresetSettings), std::end(kPresetSettings), [&](const char* s) { return Is(name, s); }))
+        {
+            LOG_PATCH(INFO, "Settings preset: %s changed by hand, the preset is now custom", name);
+            SetConfigValue("Preset", "custom");
+        }
+        // The GPU-dependent presets: the presenter's applier writes their settings.
+        if (Is(name, "Preset") && !from_preset && g_config.preset != Config::Preset::Custom &&
+            g_config.preset != Config::Preset::SteamDeck)
+        {
+            if (g_preset_applier != nullptr)
+                g_preset_applier(g_config.preset);
+            else
+                LOG_PATCH(WARN, "Settings preset %s: no renderer to apply it (headless run)", value.c_str());
+        }
         // A preset writes its settings once (Config::Preset).
-        if (Is(name, "Preset") && g_config.preset == Config::Preset::SteamDeck)
+        if (Is(name, "Preset") && !from_preset && g_config.preset == Config::Preset::SteamDeck)
         {
             bool all = true;
             for (const auto& [setting, setting_value] : kSteamDeckPreset)
-                all = SetConfigValue(setting, setting_value) && all;
+                all = SetConfigValue(setting, setting_value, true) && all;
             LOG_PATCH(INFO, "Settings preset: Steam Deck (16:10) applied%s; Backend applies at the next start",
                       all ? "" : " (a setting was not accepted, logged)");
         }

@@ -617,6 +617,7 @@ PC_NOTE = None
 # own effects, each on or off (patches/post_fx.cpp).
 FX_ROWS = [
     ('FX_Preset', 'list', 'Preset'),
+    ('FX_Detected', 'list', 'Detected GPU'),
     ('FX_Upscaler', 'list', 'Upscaler'),
     ('FX_UpscalerMode', 'list', 'Upscaler mode'),
     ('FX_DynamicRes', 'list', 'Dynamic resolution'),

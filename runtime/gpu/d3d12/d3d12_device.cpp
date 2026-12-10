@@ -400,6 +400,7 @@ namespace
                 {
                     m_adapter_name = Narrow(desc.Description);
                     m_vendor_id = desc.VendorId;
+                    m_caps.vram_mb = uint32_t(desc.DedicatedVideoMemory >> 20);
                     adapter_desc = desc;
                     break;
                 }
@@ -526,7 +527,7 @@ namespace
         {
             Rhi::RenderCaps& c = m_caps;
             c.api = "D3D12";
-            c.adapter = m_adapter_name;
+            c.adapter = m_adapter_name; // (vram_mb: set when the adapter was chosen)
             c.vendor = m_vendor_id == 0x10DE   ? Rhi::GpuVendor::Nvidia
                        : m_vendor_id == 0x1002 ? Rhi::GpuVendor::Amd
                        : m_vendor_id == 0x8086 ? Rhi::GpuVendor::Intel
