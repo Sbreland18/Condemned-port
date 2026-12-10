@@ -182,7 +182,7 @@ namespace Rhi
         // Geometry capture for ray tracing (scene_capture.h): the vertex shader's SV_Position
         // (float4) goes to the stream-output buffer (SetStreamOutput) as triangle-list vertices,
         // 16 bytes each; nothing is rasterized and there is no pixel shader (pixel_shader may be
-        // null), no render target and no depth. Not stored in the pipeline cache.
+        // null), no render target and no depth. Cached as the other pipelines are.
         bool stream_output = false;
     };
 
@@ -589,6 +589,14 @@ namespace Rhi
         // The GPU time of the last frame whose work has completed, in milliseconds (timestamps
         // at the start and end of the frame's command list); 0 if not known.
         virtual float GpuFrameMs() const { return 0.0f; }
+        // Time spent making compute pipelines (CreateComputePipeline, CreateFixedComputePipeline)
+        // since the last call, and how many were made: the stutter the pipeline cache removes.
+        // GPU thread.
+        virtual void TakeComputeWork(double& ms, uint32_t& count)
+        {
+            ms = 0;
+            count = 0;
+        }
 
         // Video memory in use by this process and the budget the OS gives it (bytes, the
         // adapter's local memory). False if unknown.

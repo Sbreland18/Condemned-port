@@ -59,8 +59,9 @@ material pack, DirectStorage):
   instances of shared meshes off screen cast no traced shadow.
 - **Path tracing replaces the GI only.** The game's raster direct lighting stays; bounces after
   the first hit are diffuse.
-- **RT pipelines are created on first use**, not in the startup pipeline cache (CLAUDE.md §8).
-  They are created once, only with ray tracing on.
+- **RT pipelines in the startup pipeline cache** (CLAUDE.md §8): done after this page was
+  first written. See phase5-rt.md, "Ray tracing pipelines in the pipeline cache". A first run
+  still compiles the RT compute shaders when first used.
 - **Smaller loose ends** (each listed under its section's Limits):
   - The first-person arms' own camera is not checked against the BVH.
   - A box of two draws around the camera in the intro cutscene is not identified.

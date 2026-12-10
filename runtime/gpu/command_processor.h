@@ -256,8 +256,8 @@ private:
     // disk cache), pipeline state objects (created or loaded from the pipeline library).
     struct ShaderWork
     {
-        double translate_ms = 0, compile_ms = 0, pipeline_ms = 0, wait_ms = 0;
-        uint32_t shaders = 0, pipelines = 0, prefetched = 0;
+        double translate_ms = 0, compile_ms = 0, pipeline_ms = 0, wait_ms = 0, compute_ms = 0;
+        uint32_t shaders = 0, pipelines = 0, prefetched = 0, compute = 0; // compute: ray tracing, NRD, Photo Mode
     } m_work_frame, m_work_total;
     // Vertex shaders being made ahead (PrefetchShader), by microcode hash. GPU thread only; the
     // pool's workers only fill the futures. Declared after everything the jobs use.

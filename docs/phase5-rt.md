@@ -212,8 +212,8 @@ Fixes (`d3d12_device.cpp`):
 - **In the intro cutscene**, two draws (14 triangles) were captured for a long stretch. They
   form a box around the camera, which the traced views show instead of the scene. I have not
   found out what they are yet.
-- **Pipeline cache.** The capture pipelines are not in the pipeline cache. Each is created on
-  first use, and only while ray tracing is on.
+- **Pipeline cache.** (Fixed since: see "Ray tracing pipelines in the pipeline cache".) The
+  capture pipelines were created on first use, outside the pipeline cache.
 - **One-time cache rebuild.** The root signature now allows stream output (version 3), so
   pipelines cached by earlier builds are rebuilt once, on the first run after this change.
 
@@ -305,8 +305,8 @@ Level 1 alley (the lamp over the door and the flashing police light), scripted r
   size) and denoising come with the denoiser milestone.
 - **Object volumes.** (Fixed: see "Object volumes and alpha-tested occluders" below.) Groups
   whose first volume was an object's kept the game's volumes.
-- **Pipeline cache.** The three new pipelines are created on first use and are not in the
-  pipeline cache yet.
+- **Pipeline cache.** (Fixed since: see "Ray tracing pipelines in the pipeline cache".) The
+  new pipelines were created on first use, outside the pipeline cache.
 
 ## Milestone 3: ray-traced ambient occlusion (`RtAo`)
 
@@ -1214,6 +1214,57 @@ example the door frame's edge, since SIGMA has no history here.
   Glossy reflections come with path tracing.
 - **Fireflies with RR.** With path tracing and emissive materials, Ray Reconstruction can leave
   fireflies (above). NRD does not show them.
+
+## Ray tracing pipelines in the pipeline cache
+
+CLAUDE.md §8 asks for every new pipeline to be in the startup pipeline cache. The draw
+pipelines were (`docs/phase4-modern.md`, "Shader and pipeline pre-compilation"); the ray
+tracing ones were not. That covers the compute pipelines (every trace pass, ReSTIR, the NRD
+inputs and composites, NRD's own ReBLUR and SIGMA passes, Photo Mode's depth of field) and the
+geometry-capture pipelines. Each was made on first use, in every run, and the HLSL compute
+shaders were compiled with DXC each time.
+
+**Measured** (level 1, every RT feature on and path tracing, warm caches otherwise; the
+shader-stall log line now also counts compute pipelines):
+- 58 compute pipelines took 435 ms a run. The first ray-traced frame stalled for 351 ms
+  (46 pipelines), the first gameplay frame for 79 ms (11).
+- The capture pipelines were about 1 ms in all.
+
+**What is new** (`runtime/gpu/d3d12/d3d12_device.cpp`):
+- **Compute DXIL on disk.** `CreateComputePipeline` keeps its DXIL in `shader_cache/shaders`
+  as `<XXH3 of the HLSL>_cs65.dxil`, read ahead at launch with the other cached shaders.
+- **Compute pipelines in the library.** Both kinds of compute pipeline (the bindless ones and
+  NRD's fixed-binding ones) are loaded from, or stored in, `pipelines.d3d12lib`.
+  - The library name hashes the DXIL and the root signature, so a changed root signature makes
+    new names.
+  - Fixed-binding root signatures are made once per distinct blob and shared, so that the
+    prebuild and `CreateFixedComputePipeline` use the same object. NRD's tiles share their
+    pipelines' state that way too.
+- **`compute.manifest`** lists each compute pipeline with its DXIL and root signature blob
+  (deduplicated). It is written with the library. At launch the prebuild thread loads each
+  listed pipeline from the library, after the draw pipelines.
+  - Entries made with the bindless compute root of another version are skipped.
+  - The file is used only when the library itself was loaded (same driver and version).
+- **Capture pipelines** (stream output) are in the library and `pipelines.manifest` like the
+  draw pipelines. An entry with no pixel shader is a capture pipeline, rebuilt with the
+  capture stream-output layout.
+- `Rhi::Device::TakeComputeWork` reports the time spent making compute pipelines, for the
+  shader-stall log line.
+
+**Result** (the same run, second launch):
+- Compute pipelines: 58 in 1 ms, down from 435 ms. "pre-built 143 pipelines (29 of them
+  compute) in 486 ms" on the background thread, done before the first menu.
+- The first ray-traced frame logs no stall. The first gameplay frame stalls 3.0 ms, as with ray
+  tracing off.
+- `--gpu-validation`, every RT feature, DLSS Ray Reconstruction: no debug-layer messages apart
+  from the known ID 820 (no 970 / 972 pipeline-library mismatches).
+
+**Limits:**
+- **First run.** A first run on a machine still compiles each RT compute shader with DXC when
+  it is first used, as the vertex shaders are. The RT shaders are not compiled at launch the
+  way the pixel shaders are.
+- **New combinations.** A combination of settings not used before makes its pipelines once:
+  for example the Ray Reconstruction resolve, 102 ms the first time.
 
 ## DirectStorage for /mods/ texture packs (`DirectStorage`)
 

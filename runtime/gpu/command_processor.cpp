@@ -469,19 +469,22 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         m_last_logged = m_frame;
     }
     // Frames in which making shaders or pipelines took more than 1 ms (first 200 logged).
+    m_device->TakeComputeWork(m_work_frame.compute_ms, m_work_frame.compute);
     const ShaderWork& w = m_work_frame;
-    const double work_ms = w.translate_ms + w.compile_ms + w.wait_ms + w.pipeline_ms;
+    const double work_ms = w.translate_ms + w.compile_ms + w.wait_ms + w.pipeline_ms + w.compute_ms;
     m_work_total.translate_ms += w.translate_ms, m_work_total.compile_ms += w.compile_ms, m_work_total.pipeline_ms += w.pipeline_ms;
     m_work_total.wait_ms += w.wait_ms, m_work_total.prefetched += w.prefetched;
     m_work_total.shaders += w.shaders, m_work_total.pipelines += w.pipelines;
+    m_work_total.compute_ms += w.compute_ms, m_work_total.compute += w.compute;
     if (work_ms > 1.0 && m_work_logged < 200)
     {
         m_work_logged++;
         const ShaderWork& t = m_work_total;
         LOG_GPU(INFO, "Shader stall in frame %llu: %.1f ms (%u shaders: translate %.1f, DXIL %.1f, %u made ahead, waited %.1f; "
-                      "%u pipelines %.1f); so far %u shaders %.0f ms, %u pipelines %.0f ms",
+                      "%u pipelines %.1f; %u compute pipelines %.1f); so far %u shaders %.0f ms, %u pipelines %.0f ms, %u compute %.0f ms",
                 static_cast<unsigned long long>(m_frames), work_ms, w.shaders, w.translate_ms, w.compile_ms, w.prefetched, w.wait_ms,
-                w.pipelines, w.pipeline_ms, t.shaders, t.translate_ms + t.compile_ms + t.wait_ms, t.pipelines, t.pipeline_ms);
+                w.pipelines, w.pipeline_ms, w.compute, w.compute_ms, t.shaders, t.translate_ms + t.compile_ms + t.wait_ms, t.pipelines,
+                t.pipeline_ms, t.compute, t.compute_ms);
     }
     m_work_frame = {};
     m_frame = {};

@@ -779,6 +779,14 @@ float4 main(V i) : SV_Target
 
         float GpuFrameMs() const override { return m_gpu_frame_ms.load(); }
 
+        void TakeComputeWork(double& ms, uint32_t& count) override
+        {
+            ms = m_compute_work_ms;
+            count = m_compute_work_count;
+            m_compute_work_ms = 0;
+            m_compute_work_count = 0;
+        }
+
         bool QueryVideoMemory(uint64_t& used, uint64_t& budget) override
         {
             if (m_adapter3 == nullptr && FAILED(m_factory->EnumAdapterByLuid(m_device->GetAdapterLuid(), IID_PPV_ARGS(&m_adapter3))))
@@ -868,7 +876,7 @@ float4 main(V i) : SV_Target
             if (m_capture_buffer)
                 WriteBackBufferCapture(f.fence_value);
             // New pipelines are written to the disk cache at most every 300 frames (and at exit).
-            if ((m_library_dirty || m_manifest_dirty) && ++m_frames_since_save >= 300)
+            if ((m_library_dirty || m_manifest_dirty || m_compute_dirty) && ++m_frames_since_save >= 300)
                 SavePipelineLibrary(), m_frames_since_save = 0;
             if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)
             {
@@ -1063,7 +1071,9 @@ float4 main(V i) : SV_Target
                     m_library.Reset();
             }
             LOG_GPU(INFO, "D3D12: disk cache in %s (pipeline library %zu bytes loaded)", dir.c_str(), m_library_blob.size());
-            StartPrebuild(m_library != nullptr && !m_library_blob.empty() ? LoadManifest() : std::vector<ManifestEntry>{});
+            const bool loaded = m_library != nullptr && !m_library_blob.empty();
+            std::vector<ManifestEntry> entries = loaded ? LoadManifest() : std::vector<ManifestEntry>{};
+            StartPrebuild(std::move(entries), loaded ? LoadComputeManifest() : std::vector<ComputeEntry>{});
         }
 
         // Shader pre-compilation (CLAUDE.md §5.3). pipelines.manifest lists every pipeline in
@@ -1097,12 +1107,206 @@ float4 main(V i) : SV_Target
 
         struct ManifestEntry
         {
-            uint64_t name = 0, vs = 0, ps = 0;             // library name; XXH3 of the VS and PS DXIL
+            uint64_t name = 0, vs = 0, ps = 0;             // library name; XXH3 of the VS and PS DXIL (ps 0: stream output, no PS)
             std::vector<std::array<uint32_t, 4>> elements; // semantic index, format, slot, offset
             ManifestState state{};
         };
 
         using ShaderBlobs = std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>>; // XXH3 of DXIL -> DXIL
+
+        // compute.manifest: the compute pipelines in the library (ray tracing, NRD, Photo Mode),
+        // each with its DXIL and root signature (both kept by XXH3, deduplicated). Their
+        // library names hash both, so a changed root signature makes new names; entries made
+        // with the bindless compute root of another version are skipped.
+        static constexpr uint32_t kComputeManifestMagic = 0x504D4F43; // "COMP"
+        static constexpr uint32_t kComputeManifestVersion = 1;
+        struct ComputeEntry
+        {
+            uint64_t name = 0, cs = 0, root = 0; // library name; XXH3 of the DXIL and of the root signature blob
+            uint32_t bindless = 0;              // 1: made with m_compute_root (CreateComputePipeline), 0: fixed bindings
+        };
+
+        static uint64_t ComputeName(uint64_t root, const void* cs, size_t size)
+        {
+            XXH3_state_t* state = XXH3_createState();
+            XXH3_64bits_reset(state);
+            const char tag[] = "compute";
+            XXH3_64bits_update(state, tag, sizeof(tag));
+            XXH3_64bits_update(state, &root, sizeof(root));
+            XXH3_64bits_update(state, cs, size);
+            const uint64_t name = XXH3_64bits_digest(state);
+            XXH3_freeState(state);
+            return name;
+        }
+
+        std::vector<ComputeEntry> LoadComputeManifest()
+        {
+            std::vector<ComputeEntry> entries;
+            std::ifstream in(m_cache_dir / "compute.manifest", std::ios::binary);
+            if (!in)
+                return entries;
+            auto u32 = [&in]() { uint32_t v = 0; in.read(reinterpret_cast<char*>(&v), sizeof(v)); return v; };
+            auto u64 = [&in]() { uint64_t v = 0; in.read(reinterpret_cast<char*>(&v), sizeof(v)); return v; };
+            if (u32() != kComputeManifestMagic || u32() != kComputeManifestVersion)
+            {
+                LOG_GPU(INFO, "D3D12: compute pipeline manifest is from another version; rebuilding it");
+                return entries;
+            }
+            ShaderBlobs blobs;
+            for (uint32_t i = 0, n = u32(); i < n && in; ++i)
+            {
+                const uint64_t hash = u64();
+                const uint32_t size = u32();
+                if (!in || size > (64u << 20))
+                    break;
+                auto bytes = std::make_shared<std::vector<uint8_t>>(size);
+                in.read(reinterpret_cast<char*>(bytes->data()), size);
+                blobs[hash] = std::move(bytes);
+            }
+            for (uint32_t i = 0, n = u32(); i < n && in; ++i)
+            {
+                ComputeEntry e;
+                e.name = u64();
+                e.cs = u64();
+                e.root = u64();
+                e.bindless = u32();
+                if (!in || blobs.count(e.cs) == 0 || blobs.count(e.root) == 0)
+                    break;
+                entries.push_back(e);
+            }
+            if (!in)
+            {
+                LOG_GPU(WARN, "D3D12: compute pipeline manifest is damaged; kept %zu entries", entries.size());
+                m_compute_dirty = true;
+            }
+            std::lock_guard lock(m_library_mutex);
+            for (const auto& e : entries)
+            {
+                m_compute_names.insert(e.name);
+                m_compute_entries.push_back(e);
+                m_compute_blobs[e.cs] = blobs[e.cs];
+                m_compute_blobs[e.root] = blobs[e.root];
+            }
+            return entries;
+        }
+
+        // Called with m_library_mutex held.
+        void RecordCompute(uint64_t name, uint64_t root, const std::shared_ptr<const std::vector<uint8_t>>& root_blob, const void* cs,
+                           size_t size)
+        {
+            if (!m_compute_names.insert(name).second)
+                return;
+            ComputeEntry e;
+            e.name = name;
+            e.root = root;
+            e.cs = XXH3_64bits(cs, size);
+            e.bindless = root == m_compute_root_hash ? 1 : 0;
+            auto& slot = m_compute_blobs[e.cs];
+            if (slot == nullptr)
+            {
+                const auto* bytes = static_cast<const uint8_t*>(cs);
+                slot = std::make_shared<const std::vector<uint8_t>>(bytes, bytes + size);
+            }
+            m_compute_blobs[root] = root_blob;
+            m_compute_entries.push_back(e);
+            m_compute_dirty = true;
+        }
+
+        // Called with m_library_mutex held.
+        void SaveComputeManifest()
+        {
+            if (!m_compute_dirty || m_cache_dir.empty())
+                return;
+            const auto path = m_cache_dir / "compute.manifest", temp = m_cache_dir / "compute.manifest.tmp";
+            {
+                std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+                auto u32 = [&out](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+                auto u64 = [&out](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+                u32(kComputeManifestMagic);
+                u32(kComputeManifestVersion);
+                u32(uint32_t(m_compute_blobs.size()));
+                for (const auto& [hash, bytes] : m_compute_blobs)
+                {
+                    u64(hash);
+                    u32(uint32_t(bytes->size()));
+                    out.write(reinterpret_cast<const char*>(bytes->data()), std::streamsize(bytes->size()));
+                }
+                u32(uint32_t(m_compute_entries.size()));
+                for (const auto& e : m_compute_entries)
+                {
+                    u64(e.name);
+                    u64(e.cs);
+                    u64(e.root);
+                    u32(e.bindless);
+                }
+                if (!out)
+                {
+                    LOG_GPU(WARN, "D3D12: compute pipeline manifest could not be written");
+                    return;
+                }
+            }
+            std::error_code ec;
+            std::filesystem::rename(temp, path, ec);
+            if (ec)
+                LOG_GPU(WARN, "D3D12: compute pipeline manifest could not be replaced (%s)", ec.message().c_str());
+            m_compute_dirty = false;
+        }
+
+        // The root signature of a serialized blob, made once (fixed-binding compute pipelines,
+        // so that the prebuild and CreateFixedComputePipeline share it). Thread-safe.
+        ComPtr<ID3D12RootSignature> FixedRoot(uint64_t hash, const void* blob, size_t size)
+        {
+            std::lock_guard lock(m_prebuilt_mutex);
+            auto& root = m_fixed_roots[hash];
+            if (root == nullptr && FAILED(m_device->CreateRootSignature(0, blob, size, IID_PPV_ARGS(&root))))
+                root.Reset();
+            return root;
+        }
+
+        // A compute pipeline: taken from the prebuild, else loaded from the library, else
+        // created (and stored in the library and compute.manifest). GPU thread.
+        ComPtr<ID3D12PipelineState> ComputeState(ID3D12RootSignature* root, uint64_t root_hash,
+                                                 const std::shared_ptr<const std::vector<uint8_t>>& root_blob, const void* cs, size_t size)
+        {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = root;
+            pd.CS = {cs, size};
+            ComPtr<ID3D12PipelineState> state;
+            if (m_library == nullptr)
+            {
+                if (!Check(m_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&state)), "CreateComputePipelineState"))
+                    state.Reset();
+                return state;
+            }
+            const uint64_t name = ComputeName(root_hash, cs, size);
+            wchar_t library_name[24];
+            swprintf(library_name, 24, L"c%016llx", static_cast<unsigned long long>(name));
+            {
+                std::lock_guard lock(m_prebuilt_mutex);
+                if (auto it = m_prebuilt.find(name); it != m_prebuilt.end())
+                {
+                    state = std::move(it->second);
+                    m_prebuilt.erase(it);
+                    m_library_hits++, m_prebuilt_hits++;
+                    return state;
+                }
+            }
+            {
+                std::lock_guard lock(m_library_mutex);
+                if (m_compute_names.count(name) != 0 && SUCCEEDED(m_library->LoadComputePipeline(library_name, &pd, IID_PPV_ARGS(&state))))
+                {
+                    m_library_hits++;
+                    return state;
+                }
+            }
+            if (!Check(m_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&state)), "CreateComputePipelineState"))
+                return nullptr;
+            std::lock_guard lock(m_library_mutex);
+            if (SUCCEEDED(m_library->StorePipeline(library_name, state.Get())))
+                m_library_misses++, m_library_dirty = true;
+            RecordCompute(name, root_hash, root_blob, cs, size);
+            return state;
+        }
 
         static ManifestState StateOf(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& pd)
         {
@@ -1167,7 +1371,7 @@ float4 main(V i) : SV_Target
                 e.elements.resize(count);
                 in.read(reinterpret_cast<char*>(e.elements.data()), std::streamsize(count * sizeof(e.elements[0])));
                 in.read(reinterpret_cast<char*>(&e.state), sizeof(e.state));
-                if (!in || shaders.count(e.vs) == 0 || shaders.count(e.ps) == 0)
+                if (!in || shaders.count(e.vs) == 0 || (e.ps != 0 && shaders.count(e.ps) == 0))
                     break;
                 entries.push_back(std::move(e));
             }
@@ -1181,7 +1385,8 @@ float4 main(V i) : SV_Target
                 m_manifest_names.insert(e.name);
                 m_manifest_entries.push_back(e);
                 m_manifest_shaders[e.vs] = shaders[e.vs];
-                m_manifest_shaders[e.ps] = shaders[e.ps];
+                if (e.ps != 0)
+                    m_manifest_shaders[e.ps] = shaders[e.ps];
             }
             return entries;
         }
@@ -1204,7 +1409,7 @@ float4 main(V i) : SV_Target
                 return hash;
             };
             e.vs = shader(pd.VS);
-            e.ps = shader(pd.PS);
+            e.ps = pd.PS.BytecodeLength != 0 ? shader(pd.PS) : 0;
             for (UINT i = 0; i < pd.InputLayout.NumElements; ++i)
             {
                 const auto& el = pd.InputLayout.pInputElementDescs[i];
@@ -1261,9 +1466,15 @@ float4 main(V i) : SV_Target
         // Background prebuild: first the DXIL cache into memory (CompileShader takes from it),
         // then every manifest pipeline from the library into m_prebuilt (CreatePipeline takes
         // from it). The library calls share m_library_mutex with the render thread's.
-        void StartPrebuild(std::vector<ManifestEntry> entries)
+        void StartPrebuild(std::vector<ManifestEntry> entries, std::vector<ComputeEntry> compute)
         {
-            m_prebuild = std::thread([this, entries = std::move(entries), shaders = m_manifest_shaders]() {
+            ShaderBlobs compute_blobs;
+            {
+                std::lock_guard lock(m_library_mutex);
+                compute_blobs = m_compute_blobs;
+            }
+            m_prebuild = std::thread([this, entries = std::move(entries), shaders = m_manifest_shaders, compute = std::move(compute),
+                                      compute_blobs = std::move(compute_blobs)]() {
                 const auto start = std::chrono::steady_clock::now();
                 size_t files = 0;
                 std::error_code ec;
@@ -1292,11 +1503,16 @@ float4 main(V i) : SV_Target
                         elements[i] = {"TEXCOORD", e.elements[i][0], DXGI_FORMAT(e.elements[i][1]), e.elements[i][2], e.elements[i][3],
                                        D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
                     const auto& vs = *shaders.at(e.vs);
-                    const auto& ps = *shaders.at(e.ps);
                     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
                     pd.pRootSignature = m_root_signature.Get();
                     pd.VS = {vs.data(), vs.size()};
-                    pd.PS = {ps.data(), ps.size()};
+                    if (e.ps != 0)
+                    {
+                        const auto& ps = *shaders.at(e.ps);
+                        pd.PS = {ps.data(), ps.size()};
+                    }
+                    else
+                        SetCaptureStreamOutput(pd);
                     pd.BlendState = e.state.blend;
                     pd.SampleMask = e.state.sample_mask;
                     pd.RasterizerState = e.state.rasterizer;
@@ -1324,9 +1540,52 @@ float4 main(V i) : SV_Target
                     m_prebuilt.emplace(e.name, std::move(state));
                     ++built;
                 }
+                // Compute pipelines (ray tracing, NRD, Photo Mode): their root signature is the
+                // bindless compute root or a fixed-binding one made from its stored blob.
+                uint32_t built_compute = 0;
+                for (const auto& e : compute)
+                {
+                    if (m_prebuild_stop)
+                        return;
+                    const auto& root_blob = *compute_blobs.at(e.root);
+                    ComPtr<ID3D12RootSignature> root;
+                    if (e.bindless != 0)
+                    {
+                        if (e.root != m_compute_root_hash || m_compute_root == nullptr)
+                            continue; // another version's bindless root: never asked for
+                        root = m_compute_root;
+                    }
+                    else
+                        root = FixedRoot(e.root, root_blob.data(), root_blob.size());
+                    if (root == nullptr)
+                    {
+                        ++failed;
+                        continue;
+                    }
+                    const auto& cs = *compute_blobs.at(e.cs);
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+                    pd.pRootSignature = root.Get();
+                    pd.CS = {cs.data(), cs.size()};
+                    wchar_t name[24];
+                    swprintf(name, 24, L"c%016llx", static_cast<unsigned long long>(e.name));
+                    ComPtr<ID3D12PipelineState> state;
+                    HRESULT hr;
+                    {
+                        std::lock_guard lock(m_library_mutex);
+                        hr = m_library->LoadComputePipeline(name, &pd, IID_PPV_ARGS(&state));
+                    }
+                    if (FAILED(hr))
+                    {
+                        ++failed;
+                        continue;
+                    }
+                    std::lock_guard lock(m_prebuilt_mutex);
+                    m_prebuilt.emplace(e.name, std::move(state));
+                    ++built, ++built_compute;
+                }
                 auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-                LOG_GPU(INFO, "D3D12: pre-built %u pipelines in %.1f ms (%u not loadable) after reading %zu cached shaders in %.1f ms",
-                        built, ms(read, std::chrono::steady_clock::now()), failed, files, ms(start, read));
+                LOG_GPU(INFO, "D3D12: pre-built %u pipelines (%u of them compute) in %.1f ms (%u not loadable) after reading %zu cached shaders in %.1f ms",
+                        built, built_compute, ms(read, std::chrono::steady_clock::now()), failed, files, ms(start, read));
             });
         }
 
@@ -1334,6 +1593,7 @@ float4 main(V i) : SV_Target
         {
             std::lock_guard lock(m_library_mutex);
             SaveManifest();
+            SaveComputeManifest();
             if (m_library == nullptr || !m_library_dirty)
                 return;
             std::vector<uint8_t> data(m_library->GetSerializedSize());
@@ -1445,6 +1705,11 @@ float4 main(V i) : SV_Target
                 m_list4.Reset();
                 return;
             }
+            m_compute_root_hash = XXH3_64bits(blob->GetBufferPointer(), blob->GetBufferSize());
+            {
+                const auto* bytes = static_cast<const uint8_t*>(blob->GetBufferPointer());
+                m_compute_root_blob = std::make_shared<const std::vector<uint8_t>>(bytes, bytes + blob->GetBufferSize());
+            }
             LOG_GPU(INFO, "D3D12: DXR ray tracing tier %d.%d available", int(o5.RaytracingTier) / 10, int(o5.RaytracingTier) % 10);
             D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_5};
             m_ray_query_shaders = SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
@@ -1511,18 +1776,10 @@ float4 main(V i) : SV_Target
             for (const auto& e : desc.elements)
                 elements.push_back({"TEXCOORD", e.semantic_index, ToDxgi(e.format), e.slot, e.offset,
                                     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
-            // Per vertex: the capture variant's position, then TEXCOORD0 as the vertex shader
-            // wrote it (Rhi::kCapturedVertexBytes).
-            const D3D12_SO_DECLARATION_ENTRY entries[] = {{0, "SV_Position", 0, 0, 4, 0}, {0, "TEXCOORD", 0, 0, 4, 0}};
-            const UINT stride = Rhi::kCapturedVertexBytes;
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
             pd.pRootSignature = m_root_signature.Get();
             pd.VS = {desc.vertex_shader->data(), desc.vertex_shader->size()};
-            pd.StreamOutput.pSODeclaration = entries;
-            pd.StreamOutput.NumEntries = UINT(std::size(entries));
-            pd.StreamOutput.pBufferStrides = &stride;
-            pd.StreamOutput.NumStrides = 1;
-            pd.StreamOutput.RasterizedStream = D3D12_SO_NO_RASTERIZED_STREAM;
+            SetCaptureStreamOutput(pd);
             pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 0;
             pd.SampleMask = UINT_MAX;
             pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -1533,12 +1790,72 @@ float4 main(V i) : SV_Target
             p->topology = desc.topology == Rhi::Topology::TriangleStrip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
                                                                         : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
             pd.SampleDesc.Count = 1;
+            // In the pipeline library and its manifest as the draw pipelines are (a manifest
+            // entry without a pixel shader is a capture pipeline); the name hashes a tag, the
+            // vertex shader and the input layout, the only parts that vary.
+            wchar_t library_name[24] = {};
+            uint64_t library_hash = 0;
+            if (m_library != nullptr)
+            {
+                XXH3_state_t* state = XXH3_createState();
+                XXH3_64bits_reset(state);
+                const char tag[] = "stream output";
+                XXH3_64bits_update(state, tag, sizeof(tag));
+                XXH3_64bits_update(state, &kRootSignatureVersion, sizeof(kRootSignatureVersion));
+                XXH3_64bits_update(state, desc.vertex_shader->data(), desc.vertex_shader->size());
+                for (const auto& e : elements)
+                {
+                    const uint32_t fields[4] = {e.SemanticIndex, uint32_t(e.Format), e.InputSlot, e.AlignedByteOffset};
+                    XXH3_64bits_update(state, fields, sizeof(fields));
+                }
+                library_hash = XXH3_64bits_digest(state);
+                XXH3_freeState(state);
+                swprintf(library_name, 24, L"%016llx", static_cast<unsigned long long>(library_hash));
+                {
+                    std::lock_guard lock(m_prebuilt_mutex);
+                    if (auto it = m_prebuilt.find(library_hash); it != m_prebuilt.end())
+                    {
+                        p->state = std::move(it->second);
+                        m_prebuilt.erase(it);
+                        m_library_hits++, m_prebuilt_hits++;
+                        return p;
+                    }
+                }
+                std::lock_guard lock(m_library_mutex);
+                if (m_manifest_names.count(library_hash) != 0 &&
+                    SUCCEEDED(m_library->LoadGraphicsPipeline(library_name, &pd, IID_PPV_ARGS(&p->state))))
+                {
+                    m_library_hits++;
+                    return p;
+                }
+            }
             if (!Check(m_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&p->state)), "CreateGraphicsPipelineState (stream output)"))
             {
                 DrainDebugMessages();
                 return nullptr;
             }
+            if (m_library != nullptr)
+            {
+                std::lock_guard lock(m_library_mutex);
+                if (SUCCEEDED(m_library->StorePipeline(library_name, p->state.Get())))
+                    m_library_misses++, m_library_dirty = true;
+                RecordManifest(library_hash, pd);
+            }
             return p;
+        }
+
+        // Geometry capture (CreateStreamOutputPipeline): per vertex, the capture variant's
+        // position, then TEXCOORD0 as the vertex shader wrote it (Rhi::kCapturedVertexBytes);
+        // nothing rasterized.
+        static void SetCaptureStreamOutput(D3D12_GRAPHICS_PIPELINE_STATE_DESC& pd)
+        {
+            static const D3D12_SO_DECLARATION_ENTRY entries[] = {{0, "SV_Position", 0, 0, 4, 0}, {0, "TEXCOORD", 0, 0, 4, 0}};
+            static const UINT stride = Rhi::kCapturedVertexBytes;
+            pd.StreamOutput.pSODeclaration = entries;
+            pd.StreamOutput.NumEntries = UINT(std::size(entries));
+            pd.StreamOutput.pBufferStrides = &stride;
+            pd.StreamOutput.NumStrides = 1;
+            pd.StreamOutput.RasterizedStream = D3D12_SO_NO_RASTERIZED_STREAM;
         }
 
         std::unique_ptr<Rhi::Buffer> CreateStreamOutputBuffer(uint32_t size, const char* name) override
@@ -1716,19 +2033,46 @@ float4 main(V i) : SV_Target
 
         std::unique_ptr<Rhi::ComputePipeline> CreateComputePipeline(const std::string& hlsl, const char* name, std::string& error) override
         {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto p = MakeComputePipeline(hlsl, name, error);
+            m_compute_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            m_compute_work_count++;
+            return p;
+        }
+
+        std::unique_ptr<Rhi::ComputePipeline> MakeComputePipeline(const std::string& hlsl, const char* name, std::string& error)
+        {
             if (m_compute_root == nullptr)
             {
                 error = "no ray tracing on this device";
                 return nullptr;
             }
+            // DXIL from the disk cache (read ahead by the prebuild) when there, as CompileShader.
             std::vector<uint8_t> bytecode;
-            if (!Rhi::CompileD3D12ShaderProfile(hlsl, L"cs_6_5", bytecode, error))
-                return nullptr;
+            char file[48];
+            snprintf(file, sizeof(file), "%016llx_cs65.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())));
+            if (!m_cache_dir.empty())
+            {
+                std::lock_guard lock(m_prebuilt_mutex);
+                if (auto it = m_dxil.find(file); it != m_dxil.end())
+                {
+                    bytecode = std::move(it->second);
+                    m_dxil.erase(it);
+                }
+            }
+            if (bytecode.empty() && !m_cache_dir.empty())
+                if (std::ifstream in(m_cache_dir / "shaders" / file, std::ios::binary); in)
+                    bytecode.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            if (bytecode.empty())
+            {
+                if (!Rhi::CompileD3D12ShaderProfile(hlsl, L"cs_6_5", bytecode, error))
+                    return nullptr;
+                if (!m_cache_dir.empty())
+                    WriteCachedShader(file, bytecode);
+            }
             auto p = std::make_unique<D3D12ComputePipeline>();
-            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-            pd.pRootSignature = m_compute_root.Get();
-            pd.CS = {bytecode.data(), bytecode.size()};
-            if (!Check(m_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&p->state)), "CreateComputePipelineState"))
+            p->state = ComputeState(m_compute_root.Get(), m_compute_root_hash, m_compute_root_blob, bytecode.data(), bytecode.size());
+            if (p->state == nullptr)
             {
                 error = "CreateComputePipelineState failed";
                 return nullptr;
@@ -1806,6 +2150,15 @@ float4 main(V i) : SV_Target
 
         std::unique_ptr<Rhi::ComputePipeline> CreateFixedComputePipeline(const Rhi::FixedComputeDesc& desc, std::string& error) override
         {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto p = MakeFixedComputePipeline(desc, error);
+            m_compute_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            m_compute_work_count++;
+            return p;
+        }
+
+        std::unique_ptr<Rhi::ComputePipeline> MakeFixedComputePipeline(const Rhi::FixedComputeDesc& desc, std::string& error)
+        {
             if (desc.dxil == nullptr || desc.dxil_size == 0 || desc.sampler_count > 4 ||
                 desc.textures + desc.storage_textures > kFixedViewCount)
             {
@@ -1856,17 +2209,23 @@ float4 main(V i) : SV_Target
             rs.pStaticSamplers = samplers;
             auto p = std::make_unique<D3D12ComputePipeline>();
             ComPtr<ID3DBlob> blob, errors;
-            if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-                !Check(m_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&p->root)),
-                       "CreateRootSignature (fixed compute)"))
+            if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)))
             {
-                error = errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "CreateRootSignature failed";
+                error = errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "D3D12SerializeRootSignature failed";
                 return nullptr;
             }
-            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-            pd.pRootSignature = p->root.Get();
-            pd.CS = {desc.dxil, desc.dxil_size};
-            if (!Check(m_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&p->state)), "CreateComputePipelineState (fixed)"))
+            const uint64_t root_hash = XXH3_64bits(blob->GetBufferPointer(), blob->GetBufferSize());
+            p->root = FixedRoot(root_hash, blob->GetBufferPointer(), blob->GetBufferSize());
+            if (p->root == nullptr)
+            {
+                error = "CreateRootSignature (fixed compute) failed";
+                return nullptr;
+            }
+            const auto* root_bytes = static_cast<const uint8_t*>(blob->GetBufferPointer());
+            p->state = ComputeState(p->root.Get(), root_hash,
+                                    std::make_shared<const std::vector<uint8_t>>(root_bytes, root_bytes + blob->GetBufferSize()),
+                                    desc.dxil, desc.dxil_size);
+            if (p->state == nullptr)
             {
                 error = "CreateComputePipelineState failed";
                 return nullptr;
@@ -3357,6 +3716,8 @@ float4 main(V i) : SV_Target
         std::vector<uint8_t> m_library_blob;       // backs m_library while it lives
         bool m_library_dirty = false;
         uint32_t m_library_hits = 0, m_library_misses = 0, m_frames_since_save = 0, m_prebuilt_hits = 0;
+        double m_compute_work_ms = 0; // TakeComputeWork
+        uint32_t m_compute_work_count = 0;
         std::mutex m_library_mutex;                 // m_library calls and the manifest (render thread vs prebuild)
         std::unordered_set<uint64_t> m_manifest_names;
         std::vector<ManifestEntry> m_manifest_entries;
@@ -3365,6 +3726,15 @@ float4 main(V i) : SV_Target
         std::mutex m_prebuilt_mutex;                // m_prebuilt and m_dxil
         std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> m_prebuilt; // library name -> pipeline, taken on first use
         std::unordered_map<std::string, std::vector<uint8_t>> m_dxil;         // "<hash>_vs.dxil" -> DXIL, taken on first use
+        // Compute pipelines in the library (compute.manifest; ComputeState). m_compute_* with
+        // m_library_mutex held; m_fixed_roots with m_prebuilt_mutex.
+        std::unordered_set<uint64_t> m_compute_names;
+        std::vector<ComputeEntry> m_compute_entries;
+        ShaderBlobs m_compute_blobs; // compute DXIL and root signatures, by XXH3
+        bool m_compute_dirty = false;
+        uint64_t m_compute_root_hash = 0; // XXH3 of m_compute_root's serialized form
+        std::shared_ptr<const std::vector<uint8_t>> m_compute_root_blob;
+        std::unordered_map<uint64_t, ComPtr<ID3D12RootSignature>> m_fixed_roots; // fixed-binding roots, by XXH3 of their blob
         std::thread m_prebuild;
         std::atomic<bool> m_prebuild_stop{false};
         ComPtr<IDXGIFactory6> m_factory;

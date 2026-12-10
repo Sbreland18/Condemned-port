@@ -1793,7 +1793,12 @@ void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, 
     Append(pkey, desc.topology);
     auto [pipeline_it, made] = m_capture_pipelines.try_emplace(pkey);
     if (made)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
         pipeline_it->second = m_device->CreatePipeline(desc);
+        m_work_frame.pipeline_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        m_work_frame.pipelines++;
+    }
     if (pipeline_it->second == nullptr)
         return;
 
