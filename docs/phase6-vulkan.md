@@ -18,7 +18,7 @@ D3D12 stays the default and must keep working. `ctest` stays green.
 | 3. Present pass, HDR10, ImGui overlay, PIX-style markers | Done (see "Verification of milestone 3") |
 | 4. Compute, ray queries, acceleration structures, stream output (Phase 5 on Vulkan) | Done (see "Verification of milestone 4"); Ray Reconstruction and Ray Regeneration come with the upscalers in milestone 5 |
 | 5. Pipeline cache, upscalers and low latency where their SDKs have Vulkan | Done (see "Verification of milestone 5"); FSR Ray Regeneration stays D3D12-only (no Vulkan denoiser in FSR SDK v2.4.0) |
-| 6. Linux / Steam Deck build | Code ready, checked on Windows (see "Verification of milestone 6"); the Linux compile and tests run in the cloud build |
+| 6. Linux / Steam Deck build | Done (see "Verification of milestone 6"): Linux host-only build and tests pass (cloud build); the game itself not yet run on Linux |
 
 ## The `Backend` setting
 
@@ -430,6 +430,24 @@ so HDR requests present SDR there, as on Windows when the display cannot be read
   the patches, `Condemned` and `CondemnedHeadless` and the boot / windowed tests are not.
 - On Linux the Vulkan backend's headers (Vulkan-Headers, volk, VMA) still come from
   `tools/fetch_sdks.py`, as on Windows; without them only the backend's entry point is built.
+- **Linux packages.** SDL3 is built from source and needs its video and audio back ends' dev
+  packages, or it builds without them. On Ubuntu 24.04 the cloud build installed the X11,
+  Wayland, ALSA and PulseAudio ones; something like `libx11-dev libxext-dev libxrandr-dev
+  libxcursor-dev libxi-dev libxss-dev libxkbcommon-dev libwayland-dev wayland-protocols
+  libegl-dev libasound2-dev libpulse-dev` (names differ by distribution). Also clang 18+,
+  CMake 3.20+, Ninja and Python 3 for `tools/fetch_sdks.py`.
+- **Linux-only build fixes** (found by the first Linux compile, commit 3efce6a):
+  - FFmpeg uses `config-linux/config.h`, written by FFmpeg n9.1's `configure
+    --target-os=linux` with the same options as the Windows one (only `config.h` differs);
+    `/utf-8` is passed only to MSVC-style compilers; `libavcodec/file_open.c` is left out (it
+    is for Windows DLL builds); it links Threads and libm.
+  - DXC's `dxcapi.h` (`WinAdapter.h`) needs `-fms-extensions` outside Windows
+    (`CondemnedXenosRecomp`, public, and `CondemnedGpuVulkan`).
+  - `host_compat.h` takes `LARGE_INTEGER` and `FILETIME` from `WinAdapter.h` when that header
+    is on the include path, rather than defining clashing ones.
+  - Saves on Linux go to `$XDG_DATA_HOME/CondemnedPort/save` (or
+    `~/.local/share/CondemnedPort/save`), where Windows uses `%LOCALAPPDATA%`.
+  - `VK_ADD_LAYER_PATH` (for `--gpu-validation`) is set with `setenv` outside Windows.
 
 **Steam Deck preset** (`graphics.ini Preset = steam_deck`; PC Settings > Graphics > "Preset",
 the first row; `Port::Config::preset`). Choosing it writes, once: `Backend = vulkan`,
@@ -463,10 +481,18 @@ On Windows (RTX 3080 Ti), as the earlier milestones:
   layer. With `--gpu-validation`: only AMD's known SPD storage-format warnings (milestone 5).
 - **D3D12 with the same settings:** the intro film and the title render as before, at 60 fps.
 
-**Not checked here:** anything on Linux. The cloud build is the first compile of the POSIX
-halves (`host_os.cpp`, `host_file.cpp`, the `guest_memory.cpp` mapping, `sdl_output.cpp`, the
-SDL surface path); running the game on Linux needs the local game data and a Linux machine or
-a Steam Deck.
+**Linux (cloud build of 6bfceda plus 3efce6a):** Ubuntu 24.04, clang 18.1.3, CMake 3.28,
+Ninja, host-only (the cloud has no game data), with Vulkan-Headers, volk and VMA at their pinned
+versions. No errors and no warnings in the port's own code; `ctest` 4 of 4 (`present_shaders`
+compiles the present shaders to SPIR-V through the submodule's `libdxcompiler.so`).
+
+**After merging 3efce6a, on Windows:** clean build with no warnings (`b435.log`), `ctest` 9 of 9
+(91.6 s), and New Game into the alley on Vulkan and on D3D12 with the preset's settings: the
+same picture on both at 160 s, at the 60 fps cap, exit code 4 on both.
+
+**Not checked:** the game on Linux. The POSIX halves of the host layer, guest memory, SDL audio
+and the SDL Vulkan surface compile and link there, but none has run with the game: that needs
+the game data and a Linux machine or a Steam Deck.
 
 ## Verification of milestone 5
 
