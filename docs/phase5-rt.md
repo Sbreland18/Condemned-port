@@ -948,3 +948,74 @@ Level 1 alley, by script (`F9`, `W`, mouse, `=`, `B`, `H`, `F9`), with screensho
   scene, so this is not seen yet.
 - In scripted scenes with a camera of their own, the free camera takes over only the views
   drawn from the frozen camera's eye.
+
+## Material overrides (`MaterialOverrides`)
+
+A mod can replace any of the game's textures and give its surface a physically based material,
+without repacking the archives. The files go in a `materials` folder of the mods folder
+(`mods\materials` next to the executable, or `--mods-dir DIR`). It is on by default
+(`MaterialOverrides = on`, PC Settings > Ray tracing > Material overrides (mods)) and applies at
+once: switching it re-uploads every texture with or without its replacement.
+
+Each texture is named by its **identity**: 16 hexadecimal digits, a hash of its texels as the
+renderer uploads them (de-tiled, byte-swapped, top level) seeded with its format and size. The
+identity is the same on every run and PC. `--dump-textures DIR` writes every 2D texture the game
+uploads to `DIR\<identity>.dds`, once each, so a modder can find the one to change.
+
+| File | What it does |
+|---|---|
+| `<identity>.dds` | Replaces the texture. Any size; BC1, BC2, BC3, BC5, BC7 (DX10 header) or 32-bit RGBA / BGRA; the top level is used. The game's channel swizzle still applies, so start from the dumped file. |
+| `<identity>.ini` | The surface's material: `Roughness` (0 mirror .. 1 matte, default 1), `Metallic` (0 .. 1, default 0), `Emissive = r g b` (or one value; default 0) and `EmissiveStrength` (a multiplier, default 1). `#` and `;` start comments. |
+
+A texture with no `.ini` keeps the defaults: fully rough, not metallic, not emissive. There is
+no automatic guess from the game's own specular or normal maps.
+
+### How it works
+
+- **Replacement** (`runtime/gpu/material_overrides.h/.cpp`; `CommandProcessor::BindTexture`).
+  When a 2D guest texture is uploaded, the identity of its first slice is computed and looked
+  up once (the result, file or none, is kept). A replacement makes a texture of its own size and
+  format in place of the guest's; the sampler and swizzle are the game's. Textures that keep
+  changing (dynamic) are matched as well, but not dumped.
+- **Materials to the ray tracer.** A texture whose `.ini` gave it a material records it against
+  its bindless index; each captured draw (`CapturedDraw`) takes the material of its first
+  texture. The hit table (`RtScene::BuildHitTable`) holds, after the draws, four values per
+  draw: the emitted light (float3) and roughness and metallic as 16-bit fractions
+  (`DrawEmissive`, `DrawRoughnessMetallic` in the trace shaders).
+- **Emissive.** A global-illumination ray that hits an emissive surface (the ReSTIR sample
+  pass and the plain GI pass) brings back texture x (engine light + Emissive), so the surface
+  lights what is around it. The surface's own pixels are drawn by the game's shaders and do
+  not get brighter; a replacement texture can do that.
+- **Roughness and metallic** go to DLSS Ray Reconstruction's guides: the pixel's surface is
+  found by a ray along the view (as for its texture), the normal guide carries its roughness,
+  the diffuse albedo is texture x (1 - metallic) and the specular albedo is
+  lerp(4%, texture, metallic).
+
+### Verification
+
+Level 1 alley, by script, with the scratch mods folders outside the repository:
+
+- **Dump.** `--dump-textures` wrote 521 textures (BC1 233, DXN 103, BC3 98, RGBA 51, BC2 25,
+  R8 11).
+- **Replacement.** 64 x 64 checkerboards for 10, then 18 of the dumped identities: each file
+  logs "texture ... replaced", and the alley's walls, the taped doorway's inside, the board on
+  the left wall and the far building are drawn with the checkerboards at the game's UVs.
+- **Emissive.** `RtGi = on`, `Emissive = 1 0.15 0.05`, `EmissiveStrength = 8` on the texture
+  inside the doorway (also used by the debris by the left wall): a red glow around the debris,
+  absent with `MaterialOverrides = off`. With `Emissive = 0.1 1 0.1` the glow is green, so it
+  is not the police light. The same with NRD and with DLSS Ray Reconstruction.
+- **Debug layer.** The Ray Reconstruction run with the D3D12 debug layer shows only the
+  clear-value performance warning that earlier runs show too.
+- **Tests.** ctest 9/9, with the new material_overrides test: DDS written and read back (BC1,
+  RGBA, BGRA swapped, DX10 BC7), unsupported and truncated files refused, material keys,
+  clamping and errors, identities.
+
+### Limits
+
+- Only 2D textures; cube maps and volume textures are not matched.
+- A draw's material comes from its first texture (fetch constant 0), as its colour does.
+- Roughness and metallic reach only DLSS Ray Reconstruction's guides. The game's own lighting
+  and the raster reflections do not use them yet.
+- The emissive light reaches other surfaces only through the ray-traced GI (`RtGi`); with it
+  off, emissive does nothing.
+- Switching the option in game was not tried in a run; the start-up path that applies it was.

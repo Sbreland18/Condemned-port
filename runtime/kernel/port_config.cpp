@@ -101,6 +101,10 @@ RtNrd = on
 # For RtGi with RtRestir and Upscaler = dlss (GeForce RTX): DLSS Ray Reconstruction denoises the
 # bounce light as it upscales, in place of NRD.
 RtRayReconstruction = on
+# Texture replacements and PBR materials (roughness, metallic, emissive) from mods\materials,
+# named by each texture's identity (--dump-textures DIR lists them; docs/phase5-rt.md
+# "Material overrides"). Applied at once.
+MaterialOverrides = on
 
 # Temporal upscaler: off, fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12 GPU, or dlss
 # (NVIDIA DLSS, GeForce RTX only). It replaces the jagged edges of the original picture.
@@ -277,6 +281,8 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.rt_nrd);
                 else if (Is(name, "RtRayReconstruction"))
                     ok = ParseBool(value, c.rt_ray_reconstruction);
+                else if (Is(name, "MaterialOverrides"))
+                    ok = ParseBool(value, c.material_overrides);
                 else if (Is(name, "Upscaler"))
                 {
                     ok = true;

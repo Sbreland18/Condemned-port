@@ -27,6 +27,8 @@
 //                      next to the executable (scripted test runs keep the player's own files)
 //   --dump-xui-schema NAMES@OUT  write the XUI classes named in NAMES (one per line) and their
 //                      property definitions to OUT (patches/xui_schema_dump.cpp, tools/xui_mod.py)
+//   --dump-textures DIR  write each 2D texture the title uploads to DIR as <identity>.dds, the
+//                      names material overrides use (runtime/gpu/material_overrides.h)
 // Closing the window ends the process with exit code 0.
 
 #include "audio_sink.h"
@@ -41,6 +43,7 @@
 #include "runner.h"
 #include "host_audio.h"
 #include "port_config.h"
+#include "vfs.h"
 
 #define SDL_MAIN_HANDLED // console program: plain main(), SDL_SetMainReady below
 #include <SDL3/SDL_filesystem.h>
@@ -108,6 +111,7 @@ int main(int argc, char** argv)
     std::vector<double> capture_seconds;
     bool mute = false;
     std::string config_dir; // empty: next to the executable
+    std::string texture_dump_dir;
     for (int i = 1; i < argc;)
     {
         int consumed = 0;
@@ -185,6 +189,8 @@ int main(int argc, char** argv)
         }
         else if (strcmp(argv[i], "--check-frame") == 0 && i + 1 < argc)
             check_frame = strtoull(argv[i + 1], nullptr, 10), consumed = 2;
+        else if (strcmp(argv[i], "--dump-textures") == 0 && i + 1 < argc)
+            texture_dump_dir = argv[i + 1], consumed = 2;
         if (consumed == 0)
         {
             i++;
@@ -235,6 +241,7 @@ int main(int argc, char** argv)
     CommandProcessor command_processor(&presenter.GetDevice());
     command_processor.SetDrawTrace(trace_draw_frames, trace_draw_first);
     command_processor.SetShaderDumpDir(shader_dump_dir);
+    command_processor.ConfigureMaterials(Vfs::ModsDirectory(), texture_dump_dir);
     command_processor.SetShowResolve(show_resolve);
     command_processor.SetShowDraw(show_draw);
     command_processor.SetSceneDebugView(scene_view);

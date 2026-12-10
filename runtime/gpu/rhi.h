@@ -53,6 +53,8 @@ namespace Rhi
         R16_UINT,
         R16G16B16A16_UNORM,
         R16G16B16A16_SNORM,
+        // Material overrides' textures (runtime/gpu/material_overrides.h)
+        BC7_UNORM,
     };
     uint32_t FormatBytes(Format format); // bytes per texel / element, per 4x4 block for BCn (rhi.cpp)
     bool IsBlockCompressed(Format format);

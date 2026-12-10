@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -333,7 +334,8 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 const float hit_t = q.CommittedRayT();
                 const uint prim = Prim(q.CommittedInstanceID(), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex());
-                const uint4 draw = FindDraw(prim);
+                const uint index = FindDrawIndex(prim);
+                const uint4 draw = DrawEntry(index);
                 if ((draw.w & 1u) != 0u)
                 {
                     const float3 pa = Corner(prim, 0);
@@ -341,7 +343,8 @@ void main(uint3 id : SV_DispatchThreadID)
                     if (dot(hn, dir) > 0.0)
                         hn = -hn;
                     const float3 albedo = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), hit_t * 0.5).rgb;
-                    L = albedo * DirectLight(origin + dir * hit_t, hn, Random(rng));
+                    // Lit by an engine light, and glowing if its material says so.
+                    L = albedo * (DirectLight(origin + dir * hit_t, hn, Random(rng)) + DrawEmissive(index));
                     x = origin + dir * hit_t - g_EyeShift.xyz;
                 }
             }
@@ -393,15 +396,23 @@ void main(uint3 id : SV_DispatchThreadID)
     constexpr char kRestirResolveMain[] = R"HLSL(
 #ifdef RESTIR_RR
 // Diffuse albedo (the pixel's texture; grey for a surface whose texture is unknown, black for
-// none), world normal with roughness 1 (the GI is diffuse), specular albedo (a dielectric's 4%).
+// none), world normal with its roughness, specular albedo: a dielectric's 4%, or a metal's
+// texture colour (with no diffuse). Roughness and metallic come from the material overrides
+// (default rough, not metallic).
 void WriteGuides(int2 p, float4 info)
 {
     float4 c;
     float3 n;
     const bool surface = Surface(p, c, n);
-    g_ReservoirA[p] = float4(info.r >= 0.0 ? info.rgb : (surface ? 0.5 : 0.0), 1.0);
-    g_ReservoirB[p] = float4(surface ? n : float3(0.0, 0.0, 0.0), 1.0);
-    g_ReservoirC[p] = float4(0.04, 0.04, 0.04, 1.0);
+    float3 albedo = info.r >= 0.0 ? info.rgb : (surface ? 0.5 : 0.0);
+    float2 rm = float2(1.0, 0.0);
+    float3 colour;
+    uint index;
+    if (surface && g_TableInfo.x > 0 && PixelTexture(c.xyz, colour, index))
+        rm = DrawRoughnessMetallic(index);
+    g_ReservoirA[p] = float4(albedo * (1.0 - rm.y), 1.0);
+    g_ReservoirB[p] = float4(surface ? n : float3(0.0, 0.0, 0.0), rm.x);
+    g_ReservoirC[p] = float4(lerp(float3(0.04, 0.04, 0.04), albedo, rm.y), 1.0);
 }
 #endif
 #ifdef RESTIR_NRD
@@ -585,8 +596,8 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     // in at HIT_HELPERS by Source): they use g_TableInfo, g_Vertices, g_Table, g_Textures and
     // g_Samplers, which those shaders declare.
     constexpr char kHitHelpers[] = R"HLSL(
-// The draw a triangle came from: uint4 (first triangle, texture, sampler, flags).
-uint4 FindDraw(uint prim)
+// The index of the draw a triangle came from.
+uint FindDrawIndex(uint prim)
 {
     uint lo = 0, hi = g_TableInfo.x; // the last draw whose first triangle is <= prim
     while (hi - lo > 1u)
@@ -597,7 +608,18 @@ uint4 FindDraw(uint prim)
         else
             hi = mid;
     }
-    return g_Table.Load4((g_TableInfo.y + lo * 4u) * 4u);
+    return lo;
+}
+// Draw index's entry: uint4 (first triangle, texture, sampler, flags).
+uint4 DrawEntry(uint index) { return g_Table.Load4((g_TableInfo.y + index * 4u) * 4u); }
+uint4 FindDraw(uint prim) { return DrawEntry(FindDrawIndex(prim)); }
+// Its material (material overrides; after the draws, four values each): the light it emits
+// (times its texture), and its roughness and metallic.
+float3 DrawEmissive(uint index) { return asfloat(g_Table.Load3((g_TableInfo.y + (g_TableInfo.x + index) * 4u) * 4u)); }
+float2 DrawRoughnessMetallic(uint index)
+{
+    const uint v = g_Table.Load((g_TableInfo.y + (g_TableInfo.x + index) * 4u + 3u) * 4u);
+    return float2(float(v & 0xFFFFu), float(v >> 16)) / 65535.0;
 }
 uint Prim(uint instance, uint geometry, uint primitive)
 {
@@ -947,9 +969,10 @@ float3 DirectLight(float3 p, float3 n, float u)
 
 // The texture of the surface the eye sees at view (relative to this frame's eye); false if the
 // structures have no textured surface there.
-bool PixelTexture(float3 view, out float3 colour)
+bool PixelTexture(float3 view, out float3 colour, out uint index)
 {
     colour = 0.0;
+    index = 0;
     const float dist = length(view);
     const float tolerance = 1.0 + 0.01 * dist;
     RayDesc ray;
@@ -970,11 +993,17 @@ bool PixelTexture(float3 view, out float3 colour)
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         return false;
     const uint prim = Prim(q.CommittedInstanceID(), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex());
-    const uint4 draw = FindDraw(prim);
+    index = FindDrawIndex(prim);
+    const uint4 draw = DrawEntry(index);
     if ((draw.w & 1u) == 0u)
         return false;
     colour = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), dist * g_Footprint.x).rgb;
     return true;
+}
+bool PixelTexture(float3 view, out float3 colour)
+{
+    uint index;
+    return PixelTexture(view, colour, index);
 }
 
 [numthreads(8, 8, 1)]
@@ -1031,7 +1060,8 @@ void main(uint3 id : SV_DispatchThreadID)
                 if (!textured)
                     continue;
                 const uint prim = Prim(q.CommittedInstanceID(), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex());
-                const uint4 draw = FindDraw(prim);
+                const uint index = FindDrawIndex(prim);
+                const uint4 draw = DrawEntry(index);
                 if ((draw.w & 1u) == 0u)
                     continue;
                 const float3 pa = Corner(prim, 0);
@@ -1040,7 +1070,7 @@ void main(uint3 id : SV_DispatchThreadID)
                     hn = -hn;
                 const float3 albedo = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), hit_t * cone).rgb;
                 const float pick = float(Hash(seed + i * 0x9E3779B9u) & 0xFFFF) / 65536.0;
-                gathered += albedo * DirectLight(origin + dir * hit_t, hn, pick);
+                gathered += albedo * (DirectLight(origin + dir * hit_t, hn, pick) + DrawEmissive(index));
             }
             if (g_Params.w > 0.0)
                 open = 1.0 - blocked / float(rays);
@@ -1564,6 +1594,15 @@ void RtScene::BuildHitTable(const CapturedScene& scene)
         data.push_back(d.texture);
         data.push_back(d.sampler);
         data.push_back((d.has_texture ? 1u : 0u) | (d.alpha_test ? 2u : 0u));
+    }
+    // Then each draw's material (DrawEmissive, DrawRoughnessMetallic): emitted light (float3),
+    // roughness and metallic as 16-bit fractions.
+    for (const CapturedDraw& d : scene.draws)
+    {
+        for (float e : d.emissive)
+            data.push_back(std::bit_cast<uint32_t>(e));
+        const auto fraction = [](float v) { return uint32_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 65535.0f)); };
+        data.push_back(fraction(d.roughness) | fraction(d.metallic) << 16);
     }
     m_hit_draws = uint32_t(scene.draws.size());
     m_hit_lights_at = uint32_t(data.size());

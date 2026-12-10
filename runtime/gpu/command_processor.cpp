@@ -6,6 +6,7 @@
 #include "command_processor.h"
 #include "guest_memory.h"
 #include "log.h"
+#include "port_config.h"
 
 #include <ppc_config.h>
 
@@ -429,6 +430,17 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         m_scaled_surface = 0;
         m_last_swap = swap_index;
         m_frame_started = false;
+    }
+    // Material overrides switched on or off (graphics.ini MaterialOverrides): every texture is
+    // uploaded again, with or without its replacement.
+    const bool materials = Port::Config::Get().material_overrides && m_materials.HasOverrides();
+    if (materials != m_materials_on)
+    {
+        m_materials_on = materials;
+        for (auto& [key, gt] : m_guest_textures)
+            gt.uploaded = false, gt.checked_frame = ~0ull;
+        m_texture_materials.clear();
+        LOG_GPU(INFO, "Material overrides %s", materials ? "on" : "off");
     }
     m_frames++;
     const bool changed = !(m_frame == m_last_logged);

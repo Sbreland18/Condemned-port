@@ -37,6 +37,9 @@ struct CapturedDraw
     // their colour from it (texture coordinates TEXCOORD0).
     bool has_texture = false;
     uint32_t texture = 0, sampler = 0;
+    // Its texture's material (material_overrides.h; defaults without an override).
+    float roughness = 1.0f, metallic = 0.0f;
+    float emissive[3] = {};
 };
 
 struct CapturedScene

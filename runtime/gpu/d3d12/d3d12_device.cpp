@@ -157,6 +157,7 @@ namespace
         case Rhi::Format::BC2_UNORM: return DXGI_FORMAT_BC2_UNORM;
         case Rhi::Format::BC3_UNORM: return DXGI_FORMAT_BC3_UNORM;
         case Rhi::Format::BC5_UNORM: return DXGI_FORMAT_BC5_UNORM;
+        case Rhi::Format::BC7_UNORM: return DXGI_FORMAT_BC7_UNORM;
         case Rhi::Format::D32_FLOAT_S8: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         case Rhi::Format::R8_UINT: return DXGI_FORMAT_R8_UINT;
         case Rhi::Format::R16_FLOAT: return DXGI_FORMAT_R16_FLOAT;

@@ -24,6 +24,8 @@ namespace Vfs
     void SetModsDirectory(const std::filesystem::path& dir);
     // True if the mods directory has a regular file at `relative` ('/' or '' separators).
     bool HasModFile(const std::string& relative);
+    // The mods directory (empty: no mods). Set before the title starts.
+    std::filesystem::path ModsDirectory();
     void SetSaveDirectory(const std::filesystem::path& dir);
     // %LOCALAPPDATA%\CondemnedPort\save (or .\save if LOCALAPPDATA is not set).
     std::filesystem::path DefaultSaveDirectory();

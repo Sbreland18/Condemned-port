@@ -95,6 +95,11 @@ namespace Vfs
         LOG_KERNEL(INFO, "VFS: mods %s (%zu files override the disc)", std::filesystem::absolute(dir).string().c_str(), files);
     }
 
+    std::filesystem::path ModsDirectory()
+    {
+        return g_mods_dir;
+    }
+
     bool HasModFile(const std::string& relative)
     {
         if (g_mods_dir.empty() || relative.empty())

@@ -41,6 +41,7 @@ uint32_t Rhi::FormatBytes(Format format)
     case Format::BC2_UNORM:
     case Format::BC3_UNORM: return 16;
     case Format::BC5_UNORM: return 16;
+    case Format::BC7_UNORM: return 16;
     case Format::Unknown: break;
     }
     return 0;
@@ -49,5 +50,5 @@ uint32_t Rhi::FormatBytes(Format format)
 bool Rhi::IsBlockCompressed(Format format)
 {
     return format == Format::BC1_UNORM || format == Format::BC2_UNORM || format == Format::BC3_UNORM ||
-           format == Format::BC5_UNORM;
+           format == Format::BC5_UNORM || format == Format::BC7_UNORM;
 }

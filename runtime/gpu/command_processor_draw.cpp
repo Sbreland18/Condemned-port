@@ -1296,19 +1296,30 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
         LogOnce("DXT texture %ux%u is not a whole number of blocks: stored padded to %ux%u", width, height, blocks_w * 4,
                 blocks_h * 4);
     GuestTexture& gt = m_guest_textures[{base, d[0], d[1], d[2]}];
-    if (gt.texture == nullptr)
-    {
+    // The texture as the guest describes it, or (material overrides) its replacement's.
+    auto create = [&](const MaterialOverrides::Image* image) {
         Rhi::TextureDesc td;
-        td.width = blocks_w * block;
-        td.height = blocks_h * block;
-        td.format = host_format;
+        td.width = image != nullptr ? image->width : blocks_w * block;
+        td.height = image != nullptr ? image->height : blocks_h * block;
+        td.format = image != nullptr ? image->format : host_format;
         td.kind = volume ? Rhi::TextureKind::Texture3D : dimension == 3 ? Rhi::TextureKind::Cube : Rhi::TextureKind::Texture2D;
         td.depth = volume ? slices : 1;
-        td.name = "guest texture";
+        td.name = image != nullptr ? "guest texture (replaced)" : "guest texture";
         gt.texture = m_device->CreateTexture(td);
-        if (gt.texture == nullptr)
-            return 0;
-    }
+        gt.replacement = image;
+        return gt.texture != nullptr;
+    };
+    if (gt.texture == nullptr && !create(nullptr))
+        return 0;
+    // The bindless index, noting the material of a texture an override gave one.
+    auto bound = [&]() {
+        const uint32_t index = m_device->TextureIndex(*gt.texture, swizzle);
+        if (gt.material.custom)
+            m_texture_materials[index] = gt.material;
+        else if (!m_texture_materials.empty())
+            m_texture_materials.erase(index);
+        return index;
+    };
     // Checked once per frame: re-uploaded only when the guest bytes' hash changes.
     if (gt.checked_frame != m_frames)
     {
@@ -1333,12 +1344,12 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
         const size_t bytes = size_t(slice_stride) * (slices - 1) + extent;
         const uint64_t sampled = SampledHash(src, bytes);
         if (gt.uploaded && !gt.dynamic && sampled == gt.sampled && m_frames < gt.full_frame + kFullCheckFrames)
-            return m_device->TextureIndex(*gt.texture, swizzle);
+            return bound();
         const uint64_t hash = XXH3_64bits(src, bytes);
         gt.full_frame = m_frames;
         gt.sampled = sampled;
         if (gt.uploaded && hash == gt.hash)
-            return m_device->TextureIndex(*gt.texture, swizzle);
+            return bound();
         if (!gt.uploaded)
         {
             const uint64_t spread = (base >> 12) % kFullCheckFrames; // spread the full checks over frames
@@ -1361,10 +1372,33 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
                     for (uint32_t b = 0; b < bpp; b++)
                         texels[(size_t(y) * blocks_w + x) * bpp + b] = slice[(offset + b) ^ x_or];
                 }
+            // Material overrides (2D textures): the top level's identity names its replacement
+            // and material; --dump-textures writes it out (not a texture that keeps changing).
+            const MaterialOverrides::Image* image = nullptr;
+            gt.material = {};
+            if (z == 0 && dimension == 1 && m_materials.Active())
+            {
+                const uint64_t identity = MaterialOverrides::Identity(host_format, blocks_w * block, blocks_h * block, texels.data(), texels.size());
+                if (!gt.dynamic)
+                    m_materials.Dump(identity, host_format, blocks_w * block, blocks_h * block, texels.data(), texels.size());
+                if (m_materials_on)
+                {
+                    const MaterialOverrides::Entry& e = m_materials.Find(identity);
+                    image = e.replacement.get();
+                    gt.material = e.material;
+                }
+            }
+            if (z == 0 && image != gt.replacement && !create(image))
+                return 0;
+            if (image != nullptr)
+            {
+                m_device->UploadTexture(*gt.texture, image->data.data(), image->row_pitch, 0);
+                break; // a 2D texture's replacement: its one slice
+            }
             m_device->UploadTexture(*gt.texture, texels.data(), blocks_w * bpp, z);
         }
     }
-    return m_device->TextureIndex(*gt.texture, swizzle);
+    return bound();
 }
 
 // Resolve (eDRAM mode copy): the rectangle is the bounding box of the draw's rectangle-list
@@ -1791,6 +1825,12 @@ void CommandProcessor::CaptureDraw(const Geometry& g, const CompiledShader& vs, 
     d.texture = shared[0];
     d.sampler = shared[48];
     d.has_texture = d.texture != 0;
+    if (const auto m = m_texture_materials.find(d.texture); d.has_texture && m != m_texture_materials.end())
+    {
+        d.roughness = m->second.roughness;
+        d.metallic = m->second.metallic;
+        std::memcpy(d.emissive, m->second.emissive, sizeof(d.emissive));
+    }
     m_captured.draws.push_back(d);
     m_captured.vertex_count += vertices;
 }

@@ -10,6 +10,7 @@
 // texture is the frame to present.
 
 #include "kernel_video.h"
+#include "material_overrides.h"
 #include "rhi.h"
 #include "scene_buffers.h"
 #include "scene_capture.h"
@@ -46,6 +47,12 @@ public:
     void SetShowDraw(uint32_t draw) { m_show_draw = draw; }
     bool Tracing() const { return m_frames >= m_trace_first && m_frames - m_trace_first < m_trace_frames; }
     void SetShaderDumpDir(std::string dir) { m_shader_dump_dir = std::move(dir); }
+    // PBR material overrides (material_overrides.h): from <mods_dir>\materials, used while
+    // graphics.ini MaterialOverrides is on; dump_dir (--dump-textures) receives every texture.
+    void ConfigureMaterials(const std::filesystem::path& mods_dir, const std::filesystem::path& dump_dir)
+    {
+        m_materials.Configure(mods_dir, dump_dir);
+    }
     // Debugging (--scene-view): present a scene buffer (scene_buffers.h) instead of the frame.
     void SetSceneDebugView(SceneBuffers::DebugView view) { m_scene.SetDebugView(view); }
     // Sub-pixel camera jitter for temporal upscalers (see m_jitter below); also the runner's
@@ -199,6 +206,10 @@ private:
         uint64_t hash = 0;              // XXH3 of the guest bytes last uploaded
         uint64_t sampled = 0;           // SampledHash of them
         bool uploaded = false, dynamic = false;
+        // Material overrides: the replacement in the texture (null: the guest's texels) and the
+        // surface's material (its top level's identity's).
+        const MaterialOverrides::Image* replacement = nullptr;
+        MaterialOverrides::Material material;
     };
     struct ResolvedTexture
     {
@@ -270,6 +281,10 @@ private:
         }
     };
     std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, GuestTexture, KeyHash> m_guest_textures; // by base + fetch constant
+    MaterialOverrides m_materials;
+    bool m_materials_on = false; // overrides applied (graphics.ini MaterialOverrides and a materials folder)
+    // Bindless texture index -> its material, for textures whose material an .ini set (CaptureDraw).
+    std::unordered_map<uint32_t, MaterialOverrides::Material> m_texture_materials;
     std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, GuestBuffer, KeyHash> m_guest_buffers; // kind, phys, size/count, flags, layout
     std::map<uint32_t, ResolvedTexture> m_resolved;                       // by physical base
     std::map<std::string, std::unique_ptr<Rhi::Pipeline>> m_pipelines;    // by pipeline description

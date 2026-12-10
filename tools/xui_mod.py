@@ -633,6 +633,7 @@ RT_ROWS = [
     ('RT_Restir', 'check', 'ReSTIR bounce light'),
     ('RT_Nrd', 'check', 'Denoiser (NRD)'),
     ('RT_RayRecon', 'check', 'DLSS Ray Reconstruction'),
+    ('RT_Materials', 'check', 'Material overrides (mods)'),
 ]
 RT_NOTE = 'Applied at the next start.'
 

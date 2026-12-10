@@ -93,7 +93,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 36> g_rows = {{
+    std::array<Row, 37> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -130,6 +130,7 @@ namespace
         {kRtPage, "RT_Restir", "RtRestir", false, {}},
         {kRtPage, "RT_Nrd", "RtNrd", false, {}},
         {kRtPage, "RT_RayRecon", "RtRayReconstruction", false, {}},
+        {kRtPage, "RT_Materials", "MaterialOverrides", false, {}},
     }};
     // Each page's scene while it is (or was last) open: the Effects page opens on top of the
     // PC Settings page, which stays and is used again after Back.
@@ -293,6 +294,8 @@ namespace
             return c.rt_nrd;
         if (strcmp(row.setting, "RtRayReconstruction") == 0)
             return c.rt_ray_reconstruction;
+        if (strcmp(row.setting, "MaterialOverrides") == 0)
+            return c.material_overrides;
         return c.hdr;
     }
 

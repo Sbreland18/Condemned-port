@@ -174,6 +174,7 @@ if(CONDEMNED_RHI_D3D12)
     add_library(CondemnedGpu STATIC
         gpu/command_processor.cpp
         gpu/command_processor_draw.cpp
+        gpu/material_overrides.cpp
         gpu/perf_overlay.cpp
         gpu/presenter.cpp
         gpu/scene_buffers.cpp
@@ -305,6 +306,11 @@ if(CONDEMNED_RHI_D3D12)
     target_include_directories(PresentShaderTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     add_dependencies(PresentShaderTest Condemned)
     add_test(NAME present_shaders COMMAND PresentShaderTest WORKING_DIRECTORY "$<TARGET_FILE_DIR:Condemned>")
+
+    # Material overrides (gpu/material_overrides.h): DDS files, material text, texture identities.
+    add_executable(MaterialOverridesTest gpu/material_overrides_test.cpp)
+    target_link_libraries(MaterialOverridesTest PRIVATE CondemnedGpu)
+    add_test(NAME material_overrides COMMAND MaterialOverridesTest)
 
     # The PC Settings page in the game's Options (patches/xui_pc_settings.cpp) is a menu scene
     # added to the player's own copy of the menu package: tools/xui_mod.py reads it from
