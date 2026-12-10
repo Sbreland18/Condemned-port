@@ -31,6 +31,10 @@ namespace GuestMemory
     // The 0x18-byte execution info header (0x00040006) as stored in the file (big-endian);
     // empty if absent.
     const std::vector<uint8_t>& XexExecutionInfo();
+    // A resource of the loaded XEX (XEX_HEADER_RESOURCE_INFO, 0x000002FF: u32 header size, then
+    // 16-byte entries of an 8-character name, the guest address and the size). Condemned has
+    // one, named after its title id ("534507D2"): the title's XDBF/SPA data. False if absent.
+    bool FindXexResource(const std::string& name, uint32_t& address, uint32_t& size);
 
     // Fill the indirect-call table: every code slot gets `unmapped`, then each
     // recompiled function start gets its host function.

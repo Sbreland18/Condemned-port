@@ -77,6 +77,7 @@ namespace
     {
         uint32_t item_size = 0, items_per_enumerate = 0, current = 0;
         std::vector<uint8_t> items;
+        Xam::EnumeratorWriter writer; // if set, writes the items instead of copying `items`
     };
     std::mutex g_enum_mutex;
     std::map<uint32_t, std::shared_ptr<Enumerator>> g_enumerators;
@@ -335,12 +336,14 @@ namespace Xam
         CompleteOverlapped(overlapped, result, result, result == 0 ? 0 : 0xFFFFFFFF);
     }
 
-    uint32_t CreateEnumerator(uint32_t item_size, uint32_t items_per_enumerate, std::vector<uint8_t> items)
+    uint32_t CreateEnumerator(uint32_t item_size, uint32_t items_per_enumerate, std::vector<uint8_t> items,
+                              EnumeratorWriter writer)
     {
         auto e = std::make_shared<Enumerator>();
         e->item_size = item_size;
         e->items_per_enumerate = items_per_enumerate;
         e->items = std::move(items);
+        e->writer = std::move(writer);
         std::lock_guard lock(g_enum_mutex);
         const uint32_t handle = g_next_enum_handle;
         g_next_enum_handle += 4;
@@ -379,7 +382,10 @@ PPC_FUNC(__imp__XamEnumerate)
             result = Xam::X_ERROR_NO_MORE_FILES;
         else
         {
-            memcpy(base + buffer, e->items.data() + size_t(e->current) * e->item_size, size_t(count) * e->item_size);
+            if (e->writer)
+                e->writer(buffer, e->current, count);
+            else
+                memcpy(base + buffer, e->items.data() + size_t(e->current) * e->item_size, size_t(count) * e->item_size);
             e->current += count;
             result = Xam::X_ERROR_SUCCESS;
         }

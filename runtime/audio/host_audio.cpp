@@ -1,5 +1,7 @@
 #include "host_audio.h"
 
+#include "ui_sound.h"
+
 #include "log.h"
 #ifdef _WIN32
 #include "spatial_output.h"
@@ -137,6 +139,7 @@ namespace Audio
         std::memcpy(m_frame.data(), interleaved, sizeof(m_frame));
         m_dynamics.Process(m_frame.data(), Kernel::kAudioFrameSamples, Kernel::kAudioFrameChannels, kLfeChannel,
                            TargetGain());
+        UiSound::MixInto(m_frame.data(), Kernel::kAudioFrameSamples, Kernel::kAudioFrameChannels, TargetGain());
         m_backend->Submit(m_frame.data());
     }
 }

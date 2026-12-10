@@ -70,6 +70,9 @@ add_library(CondemnedKernel STATIC
     kernel/kernel_video_info.cpp
     kernel/kernel_xam_content.cpp
     kernel/kernel_xam_misc.cpp
+    kernel/achievements.cpp
+    kernel/achievements_xex.cpp
+    kernel/achievement_list.cpp
     kernel/kernel_xam_user.cpp
     kernel/kernel_xma.cpp
     kernel/port_config.cpp
@@ -77,6 +80,7 @@ add_library(CondemnedKernel STATIC
     kernel/photo_mode.cpp
     kernel/game_archive.cpp
     audio/xma_codec.cpp
+    audio/ui_sound.cpp
     kernel/host_file.cpp
     kernel/host_os.cpp
     kernel/vfs.cpp
@@ -346,6 +350,7 @@ add_library(CondemnedGpu STATIC
     gpu/command_processor_draw.cpp
     gpu/material_overrides.cpp
     gpu/perf_overlay.cpp
+    gpu/achievement_popup.cpp
     gpu/presenter.cpp
     gpu/scene_buffers.cpp
     gpu/rhi.cpp
@@ -603,3 +608,12 @@ if(NOT WIN32)
     target_compile_options(GamePauseTest PRIVATE "${CONDEMNED_HOST_COMPAT}")
 endif()
 add_test(NAME game_pause_clocks COMMAND GamePauseTest)
+
+# Achievements (kernel/achievements.h): XDBF parsing and the per-profile unlock file, with a
+# made-up XDBF built in the test (no game data needed).
+add_executable(AchievementsTest kernel/achievements_test.cpp kernel/achievements.cpp kernel/log.cpp)
+target_include_directories(AchievementsTest PRIVATE kernel)
+if(NOT WIN32)
+    target_compile_options(AchievementsTest PRIVATE "${CONDEMNED_HOST_COMPAT}")
+endif()
+add_test(NAME achievements COMMAND AchievementsTest)

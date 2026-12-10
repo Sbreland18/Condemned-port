@@ -30,6 +30,12 @@ namespace
     RangeHeap g_physical(0, GuestMemory::kPhysicalSize);
     std::mutex g_views_mutex;
     uint32_t g_title_id = 0;
+    struct XexResource
+    {
+        std::string name;
+        uint32_t address = 0, size = 0;
+    };
+    std::vector<XexResource> g_xex_resources;
     uint32_t g_xex_system_flags = 0;
     std::vector<uint8_t> g_xex_execution_info;
     std::map<uint32_t, uint32_t> g_physical_views; // physical start -> view base
@@ -158,6 +164,17 @@ namespace GuestMemory
         return g_base;
     }
 
+    bool FindXexResource(const std::string& name, uint32_t& address, uint32_t& size)
+    {
+        for (const XexResource& r : g_xex_resources)
+            if (r.name == name)
+            {
+                address = r.address, size = r.size;
+                return true;
+            }
+        return false;
+    }
+
     uint32_t TitleId()
     {
         return g_title_id;
@@ -208,6 +225,20 @@ namespace GuestMemory
                 g_xex_execution_info.assign(d.begin() + value, d.begin() + value + 0x18);
             }
             else if (key == 0x00030000) g_xex_system_flags = value;
+            else if (key == 0x000002FF && value + 4 <= d.size())
+            {
+                const uint32_t length = BE32(&d[value]);
+                for (uint32_t at = value + 4; at + 16 <= value + length && at + 16 <= d.size(); at += 16)
+                {
+                    XexResource r;
+                    for (int c = 0; c < 8 && d[at + c] != 0; c++)
+                        r.name.push_back(char(d[at + c]));
+                    r.address = BE32(&d[at + 8]);
+                    r.size = BE32(&d[at + 12]);
+                    LOG_KERNEL(INFO, "XEX resource \"%s\": %08X, %u bytes", r.name.c_str(), r.address, r.size);
+                    g_xex_resources.push_back(std::move(r));
+                }
+            }
         }
 
         LOG_KERNEL(INFO, "XEX title id %08X, system flags %08X", g_title_id, g_xex_system_flags);

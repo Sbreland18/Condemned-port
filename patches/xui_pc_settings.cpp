@@ -8,7 +8,7 @@
 // mouse and gamepad options of bindings.ini and the audio.ini settings, which go through
 // their owners (Port::SetOwnedSetting: runtime/input/host_input.h, runtime/audio/host_audio.h)
 // instead of graphics.ini. Controls & Audio's last row opens Accessibility
-// (frontEnd_PCAcc.xur: colour filter, subtitle size). PC Settings also opens Ray Tracing
+// (frontEnd_PCAcc.xur: colour filter, subtitle size, achievement pop-ups). PC Settings also opens Ray Tracing
 // (frontEnd_PCRt.xur: the ray-traced effects, docs/phase5-rt.md). All pages work the same way.
 // Its rows are plain XUI checkboxes and choice lists with the Ids below and no class override
 // (the game's own option classes would write its profile settings). This file gives them
@@ -93,7 +93,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 43> g_rows = {{
+    std::array<Row, 46> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -124,6 +124,9 @@ namespace
         {kInputPage, "IN_MuteUnfocused", "MuteOnFocusLoss", false, {}},
         {kAccessPage, "ACC_ColorFilter", "ColorFilter", true, {}},
         {kAccessPage, "ACC_SubtitleSize", "SubtitleSize", true, {}},
+        {kAccessPage, "ACC_AchPopups", "AchievementPopups", false, {}},
+        {kAccessPage, "ACC_AchPosition", "AchievementPosition", true, {}},
+        {kAccessPage, "ACC_AchSound", "AchievementSound", false, {}},
         {kRtPage, "RT_Shadows", "RtShadows", false, {}}, // applied at the next start (condemned_main.cpp)
         {kRtPage, "RT_SoftShadows", "RtSoftShadows", false, {}},
         {kRtPage, "RT_Ao", "RtAo", false, {}},
@@ -228,6 +231,14 @@ namespace
             ch = {{"Normal", "normal"}, {"Large", "large"}, {"Extra large", "extra_large"}};
             current = c.subtitle_size == S::Large ? "large" : c.subtitle_size == S::ExtraLarge ? "extra_large" : "normal";
         }
+        else if (strcmp(row.setting, "AchievementPosition") == 0)
+        {
+            ch = {{"Bottom centre", "bottom_center"}, {"Bottom left", "bottom_left"}, {"Bottom right", "bottom_right"},
+                  {"Top left", "top_left"},           {"Top centre", "top_center"},   {"Top right", "top_right"}};
+            static constexpr const char* kNames[] = {"bottom_center", "bottom_left", "bottom_right",
+                                                     "top_left",      "top_center",  "top_right"};
+            current = kNames[size_t(c.achievement_position)];
+        }
         else if (strcmp(row.setting, "Preset") == 0)
         {
             ch = {{"Custom", "custom"}, {"Steam Deck", "steam_deck"}};
@@ -289,6 +300,10 @@ namespace
             return c.photo_mode;
         if (strcmp(row.setting, "PerformanceOverlay") == 0)
             return c.performance_overlay;
+        if (strcmp(row.setting, "AchievementPopups") == 0)
+            return c.achievement_popups;
+        if (strcmp(row.setting, "AchievementSound") == 0)
+            return c.achievement_sound;
         if (strcmp(row.setting, "RtShadows") == 0)
             return c.rt_shadows;
         if (strcmp(row.setting, "RtAo") == 0)

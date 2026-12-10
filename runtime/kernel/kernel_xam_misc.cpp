@@ -9,13 +9,16 @@
 #include "kernel_video.h"
 #include "log.h"
 #include "xam_common.h"
+#include "achievements.h"
 
 #include <ppc_context.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace
@@ -41,6 +44,72 @@ namespace
     // XamSessionRefObjByHandle (0x82CD1B80, 0x82CD1E44); 0xB0014 0x82CD2144, which retried it
     // thousands of times while it failed; 0x7001A sub_82CD61D0 (0x82CD6230) and 0x7001B
     // (0x82CD62B8), which turn a failure into an error code. Others return `handled` false.
+    // UTF-8 (the SPA string tables) to UTF-16; malformed bytes become U+FFFD.
+    std::u16string Utf8ToUtf16(const std::string& in)
+    {
+        std::u16string out;
+        for (size_t i = 0; i < in.size();)
+        {
+            const unsigned char c = static_cast<unsigned char>(in[i]);
+            const int extra = c < 0x80 ? 0 : (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : -1;
+            uint32_t cp = extra == 0 ? c : extra == 1 ? (c & 0x1F) : extra == 2 ? (c & 0x0F) : (c & 0x07);
+            bool ok = extra >= 0 && i + size_t(extra) < in.size() + (extra == 0 ? 1 : 0);
+            for (int k = 1; ok && k <= extra; k++)
+            {
+                const unsigned char t = static_cast<unsigned char>(in[i + size_t(k)]);
+                ok = (t & 0xC0) == 0x80;
+                cp = cp << 6 | (t & 0x3F);
+            }
+            if (!ok)
+            {
+                out.push_back(u'\uFFFD');
+                i++;
+                continue;
+            }
+            i += size_t(extra) + 1;
+            if (cp >= 0x10000)
+            {
+                cp -= 0x10000;
+                out.push_back(char16_t(0xD800 + (cp >> 10)));
+                out.push_back(char16_t(0xDC00 + (cp & 0x3FF)));
+            }
+            else
+                out.push_back(char16_t(cp));
+        }
+        return out;
+    }
+
+    // XGI 0xB0008 (XUserWriteAchievements): buffer {u32 count, u32 pointer} (8 bytes), the
+    // pointer to `count` entries of {u32 user index, u32 achievement id}. Layout from the
+    // title's sender sub_82A17278: count 1 (li r3,1), the entry at its object +36 (the user
+    // index, the word at 0x8320D928: lis -31967, addi -23256, lwz 13312) and +40 (the id, its
+    // argument r29),
+    // passed to sub_82B5A538, which stores both words at r1+80 and sends 8 bytes (li r7,8).
+    uint32_t WriteAchievements(uint32_t buffer, uint32_t length)
+    {
+        if (buffer == 0 || length < 8)
+        {
+            LOG_KERNEL(WARN, "XUserWriteAchievements (XGI 0xB0008): buffer %08X, %u bytes; expected 8", buffer, length);
+            return Xam::X_E_INVALIDARG;
+        }
+        const uint32_t count = GuestMemory::Read32(buffer), entries = GuestMemory::Read32(buffer + 4);
+        if (count > 0 && entries == 0)
+            return Xam::X_E_INVALIDARG;
+        for (uint32_t i = 0; i < std::min(count, 64u); i++)
+        {
+            const uint32_t user = GuestMemory::Read32(entries + i * 8), id = GuestMemory::Read32(entries + i * 8 + 4);
+            if (user != 0)
+                LOG_KERNEL(WARN, "XUserWriteAchievements: user %u (only user 0 is signed in); kept for this profile", user);
+            if (id > 0xFFFF)
+            {
+                LOG_KERNEL(WARN, "XUserWriteAchievements: achievement id %u out of range", id);
+                continue;
+            }
+            Achievements::Unlock(uint16_t(id));
+        }
+        return X_STATUS_SUCCESS;
+    }
+
     uint32_t HandleMessage(uint32_t app, uint32_t message, uint32_t buffer, uint32_t length, bool& handled)
     {
         handled = true;
@@ -48,7 +117,9 @@ namespace
         {
             switch (message)
             {
-            case 0x000B0006: case 0x000B0007: case 0x000B0008: case 0x000B0010: case 0x000B0011:
+            case 0x000B0008:
+                return WriteAchievements(buffer, length);
+            case 0x000B0006: case 0x000B0007: case 0x000B0010: case 0x000B0011:
             case 0x000B0012: case 0x000B0014: case 0x000B0015: case 0x000B0071:
                 return X_STATUS_SUCCESS;
             case 0x000B0041:
@@ -245,23 +316,66 @@ PPC_FUNC(__imp__XamSessionRefObjByHandle)
 //                                        u32* buffer_size, u32* handle)
 // Xenia: X_ERROR_INVALID_PARAMETER for count 0, null outputs or user >= 4; otherwise
 // *buffer_size = count * (36 + (flags & 7 ? 464 : 0)) and *handle = an enumerator over the
-// title's achievements. This runtime has no achievement data (the XDBF is not parsed), so the
-// enumerator is empty and the first XamEnumerate returns X_ERROR_NO_MORE_FILES. sub_82B5AAA8
-// (0x82B5AB28) returns the result to its caller; the old stub returned success with no handle.
+// title's achievements (achievements.h). Condemned's caller sub_82A16B68 (through
+// sub_82B5AAA8) asks for 50 with every detail flag (-1), enumerates into a 25000-byte buffer
+// and treats the list as loaded when 50 come back; it then reads each 36-byte item's id (+0)
+// and flags (+32): bit 0x20000 (earned) in sub_82A16C48, 0x8 in sub_82A16D10.
+//
+// X_ACHIEVEMENT_DETAILS (36 bytes, big-endian, Xenia xam_user.cc): +0 id, +4 label, +8
+// description, +12 unachieved description (guest pointers to UTF-16BE strings, 0 if not
+// asked for), +16 image id, +20 Gamerscore, +24 unlock time (FILETIME, high word first),
+// +32 flags. The items are packed at the start of the buffer and the strings follow them.
 PPC_FUNC(__imp__XamUserCreateAchievementEnumerator)
 {
     (void)base;
     IMPORT_ENTER(XamUserCreateAchievementEnumerator);
-    const uint32_t user_index = ctx.r4.u32, flags = ctx.r6.u32, count = ctx.r8.u32, buffer_size = ctx.r9.u32,
-                   handle = ctx.r10.u32;
+    const uint32_t title_id = ctx.r3.u32, user_index = ctx.r4.u32, flags = ctx.r6.u32, offset = ctx.r7.u32,
+                   count = ctx.r8.u32, buffer_size = ctx.r9.u32, handle = ctx.r10.u32;
     if (count == 0 || buffer_size == 0 || handle == 0 || user_index >= 4)
     {
         ctx.r3.u64 = Xam::X_ERROR_INVALID_PARAMETER;
         return;
     }
-    const uint32_t item_size = 36 + ((flags & 7) != 0 ? 464 : 0);
-    GuestMemory::Write32(buffer_size, item_size * count);
-    GuestMemory::Write32(handle, Xam::CreateEnumerator(item_size, count, {}));
+    if (title_id != 0 && title_id != GuestMemory::TitleId())
+        LOG_KERNEL(WARN, "XamUserCreateAchievementEnumerator: title %08X (not this title); listing this title's", title_id);
+    constexpr uint32_t kItem = 36, kStrings = 464;
+    const bool details = (flags & 7) != 0;
+    GuestMemory::Write32(buffer_size, (kItem + (details ? kStrings : 0)) * count);
+
+    std::vector<Achievements::Info> list = Achievements::List();
+    list.erase(list.begin(), list.begin() + std::min<size_t>(offset, list.size()));
+    const uint32_t total = uint32_t(list.size());
+    auto writer = [list = std::move(list), flags](uint32_t buffer, uint32_t first, uint32_t n) {
+        uint32_t strings = buffer + n * kItem;
+        auto put = [&](bool wanted, const std::string& utf8) -> uint32_t {
+            if (!wanted)
+                return 0;
+            const uint32_t at = strings;
+            for (const char16_t c : Utf8ToUtf16(utf8))
+                GuestMemory::Write16(strings, uint16_t(c)), strings += 2;
+            GuestMemory::Write16(strings, 0), strings += 2;
+            return at;
+        };
+        for (uint32_t i = 0; i < n; i++)
+        {
+            const Achievements::Info& a = list[first + i];
+            const uint32_t item = buffer + i * kItem;
+            const uint64_t time = Achievements::UnlockTime(a.id);
+            GuestMemory::Write32(item + 0, a.id);
+            GuestMemory::Write32(item + 4, put((flags & 1) != 0, a.name));
+            GuestMemory::Write32(item + 8, put((flags & 2) != 0, a.unlocked_desc));
+            GuestMemory::Write32(item + 12, put((flags & 4) != 0, a.locked_desc));
+            GuestMemory::Write32(item + 16, a.image_id);
+            GuestMemory::Write32(item + 20, a.gamerscore);
+            GuestMemory::Write32(item + 24, uint32_t(time >> 32));
+            GuestMemory::Write32(item + 28, uint32_t(time));
+            GuestMemory::Write32(item + 32, time != 0 ? (a.flags | Achievements::kFlagEarned) : a.flags);
+        }
+    };
+    GuestMemory::Write32(handle, Xam::CreateEnumerator(kItem, count, std::vector<uint8_t>(size_t(total) * kItem),
+                                                       std::move(writer)));
+    LOG_KERNEL(INFO, "XamUserCreateAchievementEnumerator: %u achievements from %u, %u per call, detail flags %X", total,
+               offset, count, flags);
     ctx.r3.u64 = Xam::X_ERROR_SUCCESS;
 }
 

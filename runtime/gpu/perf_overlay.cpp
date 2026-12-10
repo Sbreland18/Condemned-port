@@ -55,7 +55,11 @@ void PerfOverlay::OnFrame(uint64_t now_ns)
     if (setting != m_setting)
         m_setting = setting, m_toggled = false;
     const bool shown = setting != m_toggled.load();
-    if (!shown || m_failed)
+    std::vector<OverlayPanel*> wanted;
+    for (OverlayPanel* panel : m_panels)
+        if (panel->Wanted(now_ns))
+            wanted.push_back(panel);
+    if ((!shown && wanted.empty()) || m_failed)
     {
         m_device.SetOverlay(nullptr);
         return;
@@ -71,10 +75,12 @@ void PerfOverlay::OnFrame(uint64_t now_ns)
         if (!m_device.InitOverlay())
         {
             m_failed = true;
-            LOG_GPU(WARN, "Performance overlay: not available with this device");
+            LOG_GPU(WARN, "Overlay (performance, achievements): not available with this device");
             return;
         }
-        LOG_GPU(INFO, "Performance overlay on (Dear ImGui %s)", IMGUI_VERSION);
+        LOG_GPU(INFO, "Overlay ready (Dear ImGui %s)", IMGUI_VERSION);
+        for (OverlayPanel* panel : m_panels)
+            panel->OnContextCreated();
     }
     if (now_ns - m_stats_ns >= kSecond / 2)
         UpdateStats(now_ns);
@@ -83,7 +89,10 @@ void PerfOverlay::OnFrame(uint64_t now_ns)
     // Text about 1/60 of the window's height (13 px base font: 1.0 at 780 px and below).
     ImGui::GetStyle().FontScaleMain = std::max(1.0f, ImGui::GetIO().DisplaySize.y / 780.0f);
     ImGui::NewFrame();
-    Build();
+    if (shown)
+        Build();
+    for (OverlayPanel* panel : wanted)
+        panel->Build(now_ns);
     ImGui::Render();
     m_device.SetOverlay(ImGui::GetDrawData());
 }

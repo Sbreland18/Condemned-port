@@ -19,6 +19,21 @@
 #include <cstdint>
 #include <vector>
 
+// Something else drawn with the overlay's Dear ImGui context (achievement_popup.h). The
+// context exists while any panel is wanted or the performance overlay is shown; panels are
+// called on the GPU thread.
+class OverlayPanel
+{
+public:
+    virtual ~OverlayPanel() = default;
+    // Once, right after the context is made (fonts, textures).
+    virtual void OnContextCreated() {}
+    // Each frame: whether the panel has anything to draw now.
+    virtual bool Wanted(uint64_t now_ns) = 0;
+    // Between NewFrame and Render, when Wanted said so.
+    virtual void Build(uint64_t now_ns) = 0;
+};
+
 class PerfOverlay
 {
 public:
@@ -33,6 +48,10 @@ public:
 
     // F3 (main thread): flip whether it is shown, against the setting.
     void Toggle() { m_toggled = !m_toggled; }
+
+    // Draw `panel` with the overlay too (not owned; it must outlive this or be removed first
+    // by destroying this). Before the first OnFrame.
+    void AddPanel(OverlayPanel* panel) { m_panels.push_back(panel); }
 
 private:
     void UpdateStats(uint64_t now_ns);
@@ -56,4 +75,5 @@ private:
     float m_fps = 0, m_ms = 0, m_low1 = 0, m_low01 = 0;
     uint64_t m_vram_used = 0, m_vram_budget = 0;
     bool m_vram = false;
+    std::vector<OverlayPanel*> m_panels;
 };

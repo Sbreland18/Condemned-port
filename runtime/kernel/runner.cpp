@@ -13,6 +13,7 @@
 // 4 = watchdog timeout; 77 = the xex does not exist (ctest: skipped, no local game data).
 
 #include "runner.h"
+#include "achievements.h"
 #include "guest_memory.h"
 #include "imports.h"
 #include "kernel_objects.h"
@@ -220,6 +221,7 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
     const uint32_t entry = GuestMemory::LoadXex(xex);
     if (entry == 0)
         return 1;
+    Achievements::Load();
     GuestMemory::InstallFunctionTable(PPCFuncMappings, UnmappedIndirectCall);
     Imports::InstallVariableImports();
     if (!g_trace_lrs.empty())

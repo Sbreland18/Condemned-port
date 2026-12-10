@@ -222,6 +222,8 @@ void HostInput::HandleEvent(const SDL_Event& e)
                     OnGyro(user, e.gsensor.data, e.gsensor.sensor_timestamp);
         return;
     case SDL_EVENT_MOUSE_MOTION:
+        if (Port::AchievementList::IsOpen())
+            return; // the list has the screen; the player's view stays still
         if (m_captured && Port::Photo::Active())
         {
             const float scale = kMouseDegreesPerCount * m_bindings.mouse_sensitivity;
@@ -241,14 +243,54 @@ void HostInput::HandleEvent(const SDL_Event& e)
             SetMouseCaptured(true); // the capturing click is not passed on
         return;
     case SDL_EVENT_MOUSE_WHEEL:
-        if (Port::Photo::Active())
+        if (Port::AchievementList::IsOpen())
+            Port::AchievementList::Move(e.wheel.y > 0 ? -1 : e.wheel.y < 0 ? 1 : 0);
+        else if (Port::Photo::Active())
             m_photo_pending.zoom += e.wheel.y;
         return;
     case SDL_EVENT_KEY_DOWN:
         if (e.key.scancode == SDL_SCANCODE_F10)
             SetMouseCaptured(false);
+        if (Port::AchievementList::IsOpen())
+        {
+            // The list takes the keyboard (repeats too, for holding a key down the list).
+            switch (e.key.scancode)
+            {
+            case SDL_SCANCODE_UP:
+                Port::AchievementList::Move(-1);
+                break;
+            case SDL_SCANCODE_DOWN:
+                Port::AchievementList::Move(1);
+                break;
+            case SDL_SCANCODE_PAGEUP:
+                Port::AchievementList::Move(-kListPage);
+                break;
+            case SDL_SCANCODE_PAGEDOWN:
+                Port::AchievementList::Move(kListPage);
+                break;
+            case SDL_SCANCODE_HOME:
+                Port::AchievementList::Move(-1'000'000);
+                break;
+            case SDL_SCANCODE_END:
+                Port::AchievementList::Move(1'000'000);
+                break;
+            case SDL_SCANCODE_F4:
+            case SDL_SCANCODE_ESCAPE:
+                if (!e.key.repeat)
+                    Port::AchievementList::RequestToggle();
+                break;
+            default:
+                break;
+            }
+            return;
+        }
         if (e.key.repeat)
             return;
+        if (e.key.scancode == SDL_SCANCODE_F4 && !Port::Photo::Active())
+        {
+            Port::AchievementList::RequestToggle();
+            return;
+        }
         if (e.key.scancode == SDL_SCANCODE_F9 || (e.key.scancode == SDL_SCANCODE_ESCAPE && Port::Photo::Active()))
         {
             if (e.key.scancode == SDL_SCANCODE_F9 || Port::Photo::Active())
@@ -305,7 +347,7 @@ bool HostInput::TakeLookDelta(float& yaw_degrees, float& pitch_degrees)
     std::lock_guard lock(m_mutex); // m_bindings changes under it (ApplyBindings)
     if (!m_bindings.mouse_aim_direct && !m_bindings.gyro_aim)
         return false;
-    if (Port::Photo::Active()) // the free camera has the mouse; the player's view stays still
+    if (Port::Photo::Active() || Port::AchievementList::IsOpen()) // the player's view stays still
     {
         yaw_degrees = pitch_degrees = 0;
         m_look_dx = m_look_dy = 0;
@@ -453,8 +495,10 @@ void HostInput::Update()
         if (m_pads[user] != nullptr)
             gamepads[user] = ReadGamepad(m_pads[user]);
     UpdatePhotoMode(gamepads, seconds);
-    // In Photo Mode the title sees idle pads (held buttons are released as keystrokes).
-    const bool active = Port::Photo::Active();
+    UpdateAchievementList(gamepads, now_ns);
+    // In Photo Mode and while the achievement list is open the title sees idle pads (held
+    // buttons are released as keystrokes).
+    const bool active = Port::Photo::Active() || Port::AchievementList::IsOpen();
     if (m_photo_was_active && !active)
         m_photo_release = true;
     m_photo_was_active = active;
@@ -498,6 +542,53 @@ void HostInput::Update()
         // DualSense triggers: resistance while the game has focus, vibrating while it rumbles.
         if (m_pads[user] != nullptr && m_bindings.adaptive_triggers)
             SetTriggerEffect(user, !m_focused ? kTriggerOff : m_vibration[user] != 0 ? kTriggerVibrate : kTriggerResist);
+    }
+}
+
+void HostInput::UpdateAchievementList(const std::array<Kernel::PadState, kUsers>& pads, uint64_t now_ns)
+{
+    // Back + left stick click opens or closes it; while open: d-pad or left stick up / down
+    // (repeating every 120 ms after 350 ms held), bumpers a page, B closes.
+    int direction = 0;
+    for (uint32_t user = 0; user < kUsers; user++)
+    {
+        const uint16_t now = pads[user].buttons, before = m_list_buttons[user];
+        const uint16_t pressed = now & ~before;
+        m_list_buttons[user] = now;
+        const uint16_t combo = kBack | kLeftThumb;
+        if ((now & combo) == combo && (before & combo) != combo && !Port::Photo::Active())
+        {
+            Port::AchievementList::RequestToggle();
+            continue;
+        }
+        if (!Port::AchievementList::IsOpen())
+            continue;
+        if (pressed & kB)
+            Port::AchievementList::RequestToggle();
+        if (pressed & kLeftShoulder)
+            Port::AchievementList::Move(-kListPage);
+        if (pressed & kRightShoulder)
+            Port::AchievementList::Move(kListPage);
+        if ((now & kUp) != 0 || pads[user].thumb_ly > 16000)
+            direction = -1;
+        else if ((now & kDown) != 0 || pads[user].thumb_ly < -16000)
+            direction = 1;
+    }
+    if (!Port::AchievementList::IsOpen() || direction == 0)
+    {
+        m_list_direction = 0;
+        return;
+    }
+    if (direction != m_list_direction)
+    {
+        Port::AchievementList::Move(direction);
+        m_list_direction = direction;
+        m_list_repeat_ns = now_ns + 350'000'000ull;
+    }
+    else if (now_ns >= m_list_repeat_ns)
+    {
+        Port::AchievementList::Move(direction);
+        m_list_repeat_ns = now_ns + 120'000'000ull;
     }
 }
 

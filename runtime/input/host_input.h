@@ -17,6 +17,7 @@
 
 #include "bindings.h"
 #include "input_provider.h"
+#include "achievement_list.h"
 #include "photo_mode.h"
 #include "port_config.h"
 
@@ -71,6 +72,7 @@ private:
     // it is on the free camera's controls from the keyboard, mouse and gamepads. pads: the
     // users' gamepad states this update.
     void UpdatePhotoMode(const std::array<Kernel::PadState, kUsers>& pads, float seconds);
+    void UpdateAchievementList(const std::array<Kernel::PadState, kUsers>& pads, uint64_t now_ns);
 
     SDL_Window* m_window = nullptr;
     std::string m_bindings_path;
@@ -87,6 +89,10 @@ private:
     // Photo Mode (main thread): the gamepad buttons of the last update, and the key presses,
     // mouse motion and wheel steps since the last update.
     std::array<uint16_t, kUsers> m_photo_buttons{};
+    std::array<uint16_t, kUsers> m_list_buttons{}; // the achievement list's previous buttons
+    int m_list_direction = 0;                       // held up (-1) or down (1)
+    uint64_t m_list_repeat_ns = 0;
+    static constexpr int kListPage = 6;             // rows a page key moves
     Port::Photo::Controls m_photo_pending;
     // Left Photo Mode: the title keeps seeing idle pads until every button and key is up, so
     // the key that left (Escape, B) does not reach the game as a press.

@@ -3,6 +3,7 @@
 // layouts follow Xenia (xbox.h, kernel_state.cc, xenumerator.cc).
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 struct PPCContext;
@@ -49,7 +50,12 @@ namespace Xam
     // Enumerators (XamEnumerate): a list of fixed-size guest items handed out
     // `items_per_enumerate` at a time. Handles are a runtime choice (0xFA000004 upward, 4
     // apart), disjoint from file (0xF8...) and kernel object (0xF9...) handles.
-    uint32_t CreateEnumerator(uint32_t item_size, uint32_t items_per_enumerate, std::vector<uint8_t> items);
+    // `writer`, if given, writes items [first, first + count) to the guest buffer itself (for
+    // items that point into the buffer, such as achievement strings); `items` then only
+    // sizes the list (item_size bytes per item).
+    using EnumeratorWriter = std::function<void(uint32_t buffer, uint32_t first, uint32_t count)>;
+    uint32_t CreateEnumerator(uint32_t item_size, uint32_t items_per_enumerate, std::vector<uint8_t> items,
+                              EnumeratorWriter writer = {});
     // NtClose of an enumerator handle; false if `handle` is not one.
     bool CloseHandle(uint32_t handle);
 }

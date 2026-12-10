@@ -53,6 +53,14 @@ namespace Port
         // Performance overlay (runtime/gpu/perf_overlay.h): frame rate, frame-time graph, 1% and
         // 0.1% lows, video memory. F3 shows or hides it for the session.
         bool performance_overlay = false;
+        // Achievement pop-ups (runtime/gpu/achievement_popup.h, CLAUDE.md §5.5): a toast when an
+        // achievement unlocks, where AchievementPosition says, with a chime unless
+        // AchievementSound is off. Unlocks are kept whatever these say. graphics.ini
+        // AchievementPopups, AchievementPosition, AchievementSound; take effect at once.
+        bool achievement_popups = true;
+        enum class PopupPosition : unsigned char { BottomCenter, BottomLeft, BottomRight, TopLeft, TopCenter, TopRight };
+        PopupPosition achievement_position = PopupPosition::BottomCenter;
+        bool achievement_sound = true;
         // Ray-traced shadows (Phase 5, docs/phase5-rt.md "Milestone 3"): the shadows of the
         // game's lights come from rays traced through the scene instead of its stencil shadow
         // volumes. Needs DirectX Raytracing 1.1; ignored without it.

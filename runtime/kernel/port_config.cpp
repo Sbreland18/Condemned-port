@@ -83,6 +83,13 @@ PhotoMode = on
 # memory. F3 shows or hides it while playing.
 PerformanceOverlay = off
 
+# Achievement pop-ups: on or off. AchievementPosition: bottom_center (the Xbox 360's),
+# bottom_left, bottom_right, top_left, top_center or top_right. AchievementSound: the unlock chime,
+# on or off. Achievements unlock and are kept either way; F4 lists them.
+AchievementPopups = on
+AchievementPosition = bottom_center
+AchievementSound = on
+
 # Ray-traced shadows (GPUs with DirectX Raytracing 1.1): the lights' shadows are traced
 # through the scene instead of drawn with the game's shadow volumes. on or off.
 RtShadows = off
@@ -302,6 +309,21 @@ Preset = custom
                     ok = ParseBool(value, c.photo_mode);
                 else if (Is(name, "PerformanceOverlay"))
                     ok = ParseBool(value, c.performance_overlay);
+                else if (Is(name, "AchievementPopups"))
+                    ok = ParseBool(value, c.achievement_popups);
+                else if (Is(name, "AchievementSound"))
+                    ok = ParseBool(value, c.achievement_sound);
+                else if (Is(name, "AchievementPosition"))
+                {
+                    using P = Config::PopupPosition;
+                    static constexpr std::pair<const char*, P> kPositions[] = {
+                        {"bottom_center", P::BottomCenter}, {"bottom_left", P::BottomLeft}, {"bottom_right", P::BottomRight},
+                        {"top_left", P::TopLeft},           {"top_center", P::TopCenter},   {"top_right", P::TopRight}};
+                    ok = false;
+                    for (const auto& [text, position] : kPositions)
+                        if (Is(value, text))
+                            c.achievement_position = position, ok = true;
+                }
                 else if (Is(name, "RtShadows"))
                     ok = ParseBool(value, c.rt_shadows);
                 else if (Is(name, "RtAo"))

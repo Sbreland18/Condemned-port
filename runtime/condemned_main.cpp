@@ -24,6 +24,9 @@
 //                      (enough distinct colours and lit pixels, see CheckFrame), 6 if not
 //   --capture-output PREFIX@S1,S2,...  write the back buffer as presented (HDR10: PQ / Rec.2020)
 //                      to PREFIX-S.bbuf at S seconds after the window opens (tools/bbuf.py reads it)
+//   --test-achievement ID@S[,ID@S...]  unlock achievement ID at S seconds after the window
+//                      opens, as the title would (for checking the pop-up and the list; it is
+//                      kept in the profile like any unlock: use with a scratch save folder)
 //   --config-dir DIR   read and write graphics.ini, bindings.ini and audio.ini in DIR instead of
 //                      next to the executable (scripted test runs keep the player's own files)
 //   --dump-xui-schema NAMES@OUT  write the XUI classes named in NAMES (one per line) and their
@@ -32,6 +35,7 @@
 //                      names material overrides use (runtime/gpu/material_overrides.h)
 // Closing the window ends the process with exit code 0.
 
+#include "achievements.h"
 #include "audio_sink.h"
 #include "command_processor.h"
 #include "host_input.h"
@@ -115,6 +119,7 @@ int main(int argc, char** argv)
     bool mute = false;
     std::string config_dir; // empty: next to the executable
     std::string texture_dump_dir;
+    std::vector<std::pair<uint16_t, double>> test_achievements; // --test-achievement
     for (int i = 1; i < argc;)
     {
         int consumed = 0;
@@ -163,6 +168,23 @@ int main(int argc, char** argv)
         }
         else if (strcmp(argv[i], "--mute") == 0)
             mute = true, consumed = 1;
+        else if (strcmp(argv[i], "--test-achievement") == 0 && i + 1 < argc)
+        {
+            for (const char* p = argv[i + 1]; *p != 0;)
+            {
+                char* end = nullptr;
+                const unsigned long id = strtoul(p, &end, 10);
+                if (end == p || *end != '@')
+                    break;
+                const double at = strtod(end + 1, &end);
+                test_achievements.emplace_back(uint16_t(id), at);
+                p = *end == ',' ? end + 1 : end;
+                if (*end != ',')
+                    break;
+            }
+            LOG_KERNEL(INFO, "--test-achievement: %zu unlock(s) scheduled", test_achievements.size());
+            consumed = 2;
+        }
         else if (strcmp(argv[i], "--capture-output") == 0 && i + 1 < argc)
         {
             const std::string arg = argv[i + 1];
@@ -338,6 +360,16 @@ int main(int argc, char** argv)
             LOG_KERNEL(INFO, "Window closed; exiting");
             ExitProcess(0); // guest threads are still running; end them with the process
         }
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        for (auto it = test_achievements.begin(); it != test_achievements.end();)
+            if (elapsed >= it->second)
+            {
+                LOG_KERNEL(INFO, "--test-achievement: unlocking %u", it->first);
+                Achievements::Unlock(it->first);
+                it = test_achievements.erase(it);
+            }
+            else
+                ++it;
         if (Kernel::WaitMainThread(5))
             return Runner::ReportExit();
         if (timeout_ms != INFINITE && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(timeout_ms))

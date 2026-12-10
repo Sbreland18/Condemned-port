@@ -1563,3 +1563,94 @@ row of Controls & Audio. It has two rows, both stored in graphics.ini.
   - The HUD's subtitles have no background element.
   - The game passes only the line's text: no speaker and no direction.
   - These would need new data the game does not have, so they were not added.
+
+## Achievements (added with the revised CLAUDE.md, §5.2 and §5.5)
+
+Added after Phase 6, when CLAUDE.md gained the achievement items. Code:
+`runtime/kernel/achievements.*` (list, unlocks, file), `runtime/kernel/achievement_list.*` (the
+list's open state), `runtime/kernel/kernel_xam_misc.cpp` (the xam calls),
+`runtime/gpu/achievement_popup.*` (pop-up and list), `runtime/audio/ui_sound.*` (chime).
+
+**Where the list comes from.** The XEX's resource table (header 0x000002FF) has one resource,
+"534507D2" (the title id), at guest 0x833D2100, 423985 bytes: an XDBF/SPA database. Its 'XACH'
+entry lists 50 achievements (970 Gamerscore in all), each with English strings from the
+'XSTR' table of language 1 and a 64x64 RGBA PNG icon (33 distinct images; the bird awards share
+two). Layouts as XenonRecomp's `xdbf.h`, read with every offset checked
+(`Achievements::ParseXdbf`). Locked descriptions are empty in Condemned's table.
+
+**How the title uses it** (checked in the recompiled code):
+- **Unlock:** sub_82A17278 builds one {user index, achievement id} entry and sub_82B5A538 sends
+  XGI message 0xB0008 (XUserWriteAchievements) with an 8-byte buffer {count, pointer}. The
+  runtime now unlocks each id, where it used to accept the message and do nothing.
+- **Earned state:** sub_82A16B68 opens XamUserCreateAchievementEnumerator for 50 with every
+  detail flag and a 25000-byte buffer (50 x (36 + 464)), takes the list as loaded when 50 come
+  back, and later tests bit 0x20000 of an item's flags (+32) before unlocking again
+  (sub_82A16C48). The enumerator now returns the 50 X_ACHIEVEMENT_DETAILS: id, string pointers
+  (UTF-16BE, written after the items), image id, Gamerscore, unlock time, flags, with 0x20000
+  set on earned ones. It returned an empty list before.
+
+**Unlocks** are saved per profile in `<save dir>\profile\534507D2\achievements.json` (written to a
+`.tmp` file, then moved over the old one), next to the profile settings: each earned id, its
+name and the time (FILETIME and UTC). The Phase 7 launcher's profiles get their own save folders,
+and so their own file.
+
+**Pop-up:** described in `achievement_popup.h`. The icon square grows in, the panel opens out
+from it, it stays, then closes. It shows the icon, "ACHIEVEMENT UNLOCKED", the title, the
+description and the Gamerscore, in the SCU palette with scanlines, grain and a vignette. It is
+sized from the window height, at least 0.85x of the 1080p size, so the description stays
+readable at 720p. Fonts are the system's Bahnschrift and Consolas (DejaVu Sans Condensed and
+Mono on Linux); no font is shipped. The chime is synthesised (`ui_sound.h`): about 2.2 s, peak
+-12 dBFS. It is mixed after the dynamic-range preset at the master gain, so Volume, `--mute`
+and mute-on-focus-loss apply to it.
+
+**List:** F4, or a gamepad's Back + left stick click, opens the overlay's Achievements tab over
+the dimmed game:
+- what it shows: "CASE FILE // SCU EVIDENCE LOCKER", the earned count and Gamerscore, then one
+  row per achievement. Each row has its icon (grey while locked), title, description ("Locked"
+  until earned), Gamerscore and the local time it was earned;
+- while it is open, the world stands still as in Photo Mode, and the title sees idle pads and
+  no mouse look;
+- to move: Up/Down, Page Up/Down, Home/End, the mouse wheel, the d-pad, the left stick or the
+  bumpers;
+- to close: F4, Escape or B. It does not open while Photo Mode is on.
+
+**Settings** (graphics.ini, and rows on PC Settings > Controls & Audio > Accessibility, which now
+has 5 rows):
+- `AchievementPopups = on` ("Achievement pop-ups"): set to off for no pop-ups. Unlocks still
+  happen and are kept.
+- `AchievementPosition = bottom_center` ("Pop-up position"): also bottom_left, bottom_right,
+  top_left, top_center or top_right.
+- `AchievementSound = on` ("Pop-up sound").
+
+All three take effect at once.
+
+**Testing without playing to an unlock:** `--test-achievement ID@S[,ID@S...]` unlocks ID at S
+seconds after start, as the title would. The unlock is kept in the profile, so use a scratch
+save folder.
+
+### Verification
+
+Scratch config and save folders; RTX 3080 Ti, window 1728x720:
+- **Build:** no new warnings (`b438.log`). **ctest:** 10/10 (new `achievements`: a made-up XDBF
+  is parsed in two languages, damaged input is refused, unlocks are saved and read back, a
+  repeat unlock is not new, an unknown id is refused, a damaged file keeps its readable
+  entries).
+- **Boot log:** "XEX resource "534507D2": 833D2100, 423985 bytes"; "Achievements: 50 in the
+  title's XDBF (970 Gamerscore, 50 with icons); 0 earned". At the main menu the title opens the
+  enumerator: "50 achievements from 0, 50 per call, detail flags FFFFFFFF".
+- **Pop-ups** (`--test-achievement 33@45,27@46,48@47`):
+  - three toasts one after the other, each with its own icon from the XDBF ("Chapter 1
+    Completion Award" 10 G, "Gold Detective Badge" 50 G, "Chapter 1 Bronze Bird Award" 10 G);
+  - the icon-first opening was caught mid-way;
+  - with `AchievementPosition = top_right` the toast sat in the top-right corner;
+  - `achievements.json` had both ids with their times.
+- **List:** F4 opened it ("world frozen"). It showed "3 / 50 EARNED 70 / 970 G", the earned
+  rows with amber frames and their times, and the locked rows greyed. Down x3 and Page Down
+  moved the selection and scrolled the list. F4 closed it, and the clocks restarted after 8.0 s.
+- **Settings page:** Accessibility opened with "5 of 5 rows". Right on "Pop-up position" wrote
+  `AchievementPosition = bottom_left` to the scratch graphics.ini.
+
+**Not checked:** an unlock reached by playing. The unlocks above came from the test flag, which
+calls the same unlock as the XGI message. The message's layout is from the title's sender
+(above), but no chapter was finished in these runs. Also not checked: the chime by ear (it was
+mixed, but no recording was made), and a 4K or ultrawide window.

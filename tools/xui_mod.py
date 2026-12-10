@@ -661,6 +661,9 @@ IN_ROWS = [
 ACC_ROWS = [
     ('ACC_ColorFilter', 'list', 'Colour filter'),
     ('ACC_SubtitleSize', 'list', 'Subtitle size'),
+    ('ACC_AchPopups', 'check', 'Achievement pop-ups'),
+    ('ACC_AchPosition', 'list', 'Pop-up position'),
+    ('ACC_AchSound', 'check', 'Pop-up sound'),
 ]
 
 

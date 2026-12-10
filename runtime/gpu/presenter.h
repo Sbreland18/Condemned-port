@@ -5,6 +5,7 @@
 
 #include "kernel_video.h"
 #include "port_config.h"
+#include "achievement_popup.h"
 #include "perf_overlay.h"
 #include "rhi.h"
 
@@ -55,6 +56,8 @@ public:
 private:
     SDL_Window* m_window = nullptr;
     std::unique_ptr<PerfOverlay> m_overlay; // F3 / PerformanceOverlay
+    std::unique_ptr<AchievementPopup> m_achievement_popup; // drawn by m_overlay; destroyed before it
+    std::unique_ptr<AchievementList> m_achievement_list;   // F4; uses the pop-up's icons
     std::unique_ptr<Rhi::Device> m_device;
     std::atomic<uint32_t> m_pending_width{0}, m_pending_height{0}; // resize requested by the main thread
     std::atomic<uint64_t> m_presented{0};
