@@ -15,12 +15,22 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/sources.cmake")
 list(TRANSFORM FFMPEG_LIBAVUTIL_SOURCES PREPEND "${FFMPEG_DIR}/")
 list(TRANSFORM FFMPEG_LIBAVCODEC_SOURCES PREPEND "${FFMPEG_DIR}/")
 
+if(NOT WIN32)
+    # libavcodec/file_open.c only wraps libavutil's file_open on Windows DLL builds.
+    list(FILTER FFMPEG_LIBAVCODEC_SOURCES EXCLUDE REGEX "libavcodec/file_open\\.c$")
+endif()
+
 add_library(CondemnedFFmpeg STATIC ${FFMPEG_LIBAVUTIL_SOURCES} ${FFMPEG_LIBAVCODEC_SOURCES})
 # config/ first: it supplies config.h and the generated files FFmpeg's sources include.
 target_include_directories(CondemnedFFmpeg BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/config"
     "${FFMPEG_DIR}"
     "${FFMPEG_DIR}/compat/stdbit")
+if(NOT WIN32)
+    # Linux: the config.h FFmpeg's configure wrote for --target-os=linux with the same options
+    # (pthreads, posix_memalign, unistd.h); every other generated file is identical.
+    target_include_directories(CondemnedFFmpeg BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/config-linux")
+endif()
 target_include_directories(CondemnedFFmpeg SYSTEM INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/config"
     "${FFMPEG_DIR}")
@@ -31,5 +41,10 @@ target_compile_definitions(CondemnedFFmpeg PRIVATE
     _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS PIC)
 # Third-party code: built with FFmpeg's own language level and without our warning set.
 set_target_properties(CondemnedFFmpeg PROPERTIES C_STANDARD 17 C_STANDARD_REQUIRED ON)
-target_compile_options(CondemnedFFmpeg PRIVATE -w /utf-8)
-target_link_libraries(CondemnedFFmpeg PUBLIC bcrypt user32 ole32)
+target_compile_options(CondemnedFFmpeg PRIVATE -w $<$<STREQUAL:${CMAKE_C_COMPILER_FRONTEND_VARIANT},MSVC>:/utf-8>)
+if(WIN32)
+    target_link_libraries(CondemnedFFmpeg PUBLIC bcrypt user32 ole32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(CondemnedFFmpeg PUBLIC Threads::Threads m)
+endif()

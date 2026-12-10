@@ -2163,7 +2163,13 @@ namespace
                 // nothing is registered on the system.
                 const auto layer_dir = FindValidationLayer();
                 if (!layer_dir.empty())
+                {
+#ifdef _WIN32
                     SetEnvironmentVariableW(L"VK_ADD_LAYER_PATH", layer_dir.wstring().c_str());
+#else
+                    setenv("VK_ADD_LAYER_PATH", layer_dir.string().c_str(), 1);
+#endif
+                }
                 uint32_t layer_count = 0;
                 vkEnumerateInstanceLayerProperties(&layer_count, nullptr);
                 std::vector<VkLayerProperties> props(layer_count);

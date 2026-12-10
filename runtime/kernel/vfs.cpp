@@ -75,11 +75,20 @@ namespace Vfs
         char* appdata = nullptr;
         size_t len = 0;
         std::filesystem::path root = ".";
+#ifdef _WIN32
         if (_dupenv_s(&appdata, &len, "LOCALAPPDATA") == 0 && appdata != nullptr)
         {
             root = appdata;
             free(appdata);
         }
+#else
+        (void)appdata;
+        (void)len;
+        if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && *xdg != '\0')
+            root = xdg;
+        else if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0')
+            root = std::filesystem::path(home) / ".local" / "share";
+#endif
         return root / "CondemnedPort" / "save";
     }
 

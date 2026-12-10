@@ -65,6 +65,9 @@ inline void Sleep(uint32_t milliseconds)
 }
 
 // QueryPerformanceCounter / Frequency: CLOCK_MONOTONIC in nanoseconds.
+#if __has_include("WinAdapter.h")
+#include "WinAdapter.h"
+#else
 union LARGE_INTEGER
 {
     struct
@@ -74,6 +77,7 @@ union LARGE_INTEGER
     };
     int64_t QuadPart;
 };
+#endif
 inline int QueryPerformanceFrequency(LARGE_INTEGER* frequency)
 {
     frequency->QuadPart = 1000000000LL;
@@ -88,11 +92,13 @@ inline int QueryPerformanceCounter(LARGE_INTEGER* counter)
 }
 
 // The time of day as Windows' FILETIME: 100 ns units since 1601-01-01 UTC.
+#if !__has_include("WinAdapter.h")
 struct FILETIME
 {
     uint32_t dwLowDateTime;
     uint32_t dwHighDateTime;
 };
+#endif
 inline void GetSystemTimeAsFileTime(FILETIME* ft)
 {
     timespec ts{};

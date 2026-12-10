@@ -154,6 +154,9 @@ target_link_libraries(CondemnedXenosRecomp PUBLIC fmt::fmt)
 target_compile_definitions(CondemnedXenosRecomp PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX)
 target_precompile_headers(CondemnedXenosRecomp PRIVATE "${XENOS_RECOMP_DIR}/XenosRecomp/pch.h")
 target_compile_options(CondemnedXenosRecomp PRIVATE -w)
+if(NOT WIN32)
+    target_compile_options(CondemnedXenosRecomp PUBLIC -fms-extensions)
+endif()
 if(TARGET fmt)
     target_compile_options(fmt PRIVATE -w)
 endif()
@@ -287,6 +290,10 @@ if(EXISTS "${VULKAN_SDK_DIR}/headers/include/vulkan/vulkan_core.h" AND EXISTS "$
     add_library(CondemnedGpuVulkan STATIC gpu/vulkan/vulkan_device.cpp gpu/vulkan/vulkan_libs.cpp
                                           gpu/vulkan/vulkan_shader_compiler.cpp gpu/vulkan/vulkan_upscaler_fsr.cpp
                                           gpu/vulkan/vulkan_upscaler_xess.cpp gpu/vulkan/vulkan_streamline.cpp)
+if(NOT WIN32)
+    # DXC's dxcapi.h (WinAdapter.h) needs Microsoft extensions outside Windows.
+    target_compile_options(CondemnedGpuVulkan PRIVATE -fms-extensions)
+endif()
     target_include_directories(CondemnedGpuVulkan SYSTEM PRIVATE "${VULKAN_SDK_DIR}/headers/include" "${VULKAN_SDK_DIR}/volk"
                                                            "${VULKAN_SDK_DIR}/vma/include"
                                                            "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
