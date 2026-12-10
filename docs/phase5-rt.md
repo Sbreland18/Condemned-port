@@ -1203,7 +1203,8 @@ example the door frame's edge, since SIGMA has no history here.
 - There are no Streamline or debug-layer errors with the hit-distance guide tagged.
 - With an emissive test material, RR shows blocky green fireflies around the emissive debris.
   They are the same with the guide left out (checked with a temporary switch, since removed),
-  so they come from path tracing's emissive samples, not from the guide.
+  so they come from path tracing's emissive samples, not from the guide. (Fixed since: see
+  "Ray Reconstruction: no blur before it" below.)
 
 ### Limits
 
@@ -1212,8 +1213,27 @@ example the door frame's edge, since SIGMA has no history here.
 - **One light size.** Every light gets the same radius; the game's lights carry no size.
 - **Glossy hybrid reflections.** `RtReflections` stays a mirror (traced in the game's shaders).
   Glossy reflections come with path tracing.
-- **Fireflies with RR.** With path tracing and emissive materials, Ray Reconstruction can leave
-  fireflies (above). NRD does not show them.
+- **Fireflies with RR.** (Fixed since: see "Ray Reconstruction: no blur before it" below.)
+
+### Ray Reconstruction: no blur before it
+
+**What was wrong:**
+- The blocky green fireflies around the emissive debris (path tracing, Ray Reconstruction, an
+  emissive test material) were squares of about 5 pixels.
+- The pass that applies the ray-traced light to the frame ("Ray-traced global illumination:
+  apply") averages the light over 5x5 neighbours of a similar depth. With NRD the light is
+  already denoised, and without a denoiser the average is the denoiser. With Ray
+  Reconstruction the light is raw, so a rare bright sample became a 5x5 square. Ray
+  Reconstruction kept it as detail.
+
+**The fix:** with Ray Reconstruction (`TraceQuery::guides`) the apply pass takes each pixel's
+own value. Ray Reconstruction then gets per-pixel noise, which is what it denoises.
+
+**Verified** (level 1, the same scratch material pack):
+- Path tracing with Ray Reconstruction: no blocks around the debris. The glow is smooth, with a
+  fine grain.
+- Hybrid GI and AO with Ray Reconstruction (`--gpu-validation`): no visible change in noise
+  against the earlier run, and no debug-layer messages apart from ID 820.
 
 ## Ray tracing pipelines in the pipeline cache
 

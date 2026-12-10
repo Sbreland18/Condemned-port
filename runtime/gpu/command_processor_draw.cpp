@@ -2840,7 +2840,10 @@ void CommandProcessor::RtAoDraw(bool base_pass, bool blended, const Rhi::Rect& s
         // Full-screen triangle; the colour target becomes colour * occlusion + indirect light
         // (SceneObserver::TraceAmbientOcclusion / TraceIndirect), each averaged over the pixel's
         // neighbours of a similar depth (the rays are few per pixel): the occlusion over 3x3,
-        // the indirect light, which changes slowly over a surface, over 5x5.
+        // the indirect light, which changes slowly over a surface, over 5x5. Not with DLSS Ray
+        // Reconstruction (g_Raw), which denoises the frame and needs each pixel's own value:
+        // averaged, a pixel's rare bright sample (a glowing surface found by one ray) became a
+        // 5x5 square that it kept as detail.
         static const char kVertex[] = R"HLSL(
 float4 main(uint id : SV_VertexID) : SV_Position
 {
@@ -2852,11 +2855,14 @@ float4 main(uint id : SV_VertexID) : SV_Position
 cbuffer SharedConstants : register(b2, space4)
 {
     uint g_Ao, g_Depth, g_Width, g_Height;
+    uint g_Raw, g_Pad0, g_Pad1, g_Pad2;
 };
 Texture2D<float4> g_Textures[] : register(t0, space0);
 float4 main(float4 pos : SV_Position) : SV_Target
 {
     const int2 p = int2(pos.xy), size = int2(g_Width, g_Height) - 1;
+    if (g_Raw != 0)
+        return g_Textures[g_Ao].Load(int3(p, 0));
     const float d = g_Textures[g_Depth].Load(int3(p, 0)).r;
     float3 light = 0.0;
     float open = 0.0, near = 0.0, all = 0.0;
@@ -2913,8 +2919,8 @@ float4 main(float4 pos : SV_Position) : SV_Target
     if (ao == nullptr)
         return;
     Rhi::ScopedMarker marker(*m_device, m_rt_gi ? "Ray-traced global illumination: apply" : "Ray-traced ambient occlusion: apply");
-    const uint32_t shared[4] = {m_device->TextureIndex(*ao, Rhi::Swizzle{}), m_device->TextureIndex(*query.depth, Rhi::Swizzle{}),
-                                uint32_t(width), uint32_t(height)};
+    const uint32_t shared[8] = {m_device->TextureIndex(*ao, Rhi::Swizzle{}), m_device->TextureIndex(*query.depth, Rhi::Swizzle{}),
+                                uint32_t(width), uint32_t(height), query.guides ? 1u : 0u, 0, 0, 0};
     m_device->SetRenderTarget(*m_rt, m_depth.get());
     m_device->SetViewport(0.0f, 0.0f, width, height);
     m_device->SetScissor(m_ao_rect.left, m_ao_rect.top, m_ao_rect.right, m_ao_rect.bottom);

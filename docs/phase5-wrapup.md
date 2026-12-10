@@ -68,8 +68,8 @@ material pack, DirectStorage):
   - Materials and reflections use the texture at fetch constant 0.
   - Soft shadows have no history (a faint shimmer at penumbra edges) and one light size for
     every light.
-  - With path tracing, Ray Reconstruction and emissive materials, fireflies show around the
-    emissive surfaces.
+  - (Fixed since) Blocky fireflies around emissive surfaces with path tracing and Ray
+    Reconstruction: see phase5-rt.md, "Ray Reconstruction: no blur before it".
   - DirectStorage reads to memory, with no GPU decompression (GDeflate).
   - Photo Mode does not pause sound.
 
