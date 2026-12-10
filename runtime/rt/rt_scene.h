@@ -149,13 +149,32 @@ private:
     bool m_nrd = false, m_nrd_failed = false, m_nrd_checked = false;
     // Soft shadows (TraceShadows with TraceQuery::soft): the penumbra pass writes SIGMA's
     // inputs for the light's rectangle, one SIGMA instance (no history) denoises it, and the
-    // apply pass writes the fraction blocked into the full-size mask. nullptr: use hard shadows.
+    // apply pass blends it with the light's own history (ShadowHistory) and writes the fraction
+    // blocked into the full-size mask. nullptr: use hard shadows.
     Rhi::Texture* TraceSoftShadows(const TraceQuery& query, const float (&params)[4]);
     float m_soft_radius = 0.0f;
     TracePass m_soft_shadow_pass, m_shadow_apply_pass;
     std::unique_ptr<NrdDenoiser> m_sigma;
     bool m_sigma_failed = false;
     uint64_t m_soft_queries = 0;
+    // A light's soft shadow of the last frames (red: lit, green: the frame it was written,
+    // modulo 255, as n / 255), found again by the light's position. Two full-size R8G8
+    // textures (2 x 2.5 MB at 1728x720): each frame's queries of the light (one per tile) read
+    // the last frame's and write this frame's. Those not used for kShadowHistoryFrames frames
+    // are freed; at most kShadowHistories (the least recently used is recycled).
+    static constexpr size_t kShadowHistories = 8;
+    static constexpr uint64_t kShadowHistoryFrames = 30;
+    struct ShadowHistory
+    {
+        float position[3] = {};
+        uint64_t frame = UINT64_MAX, prev_frame = UINT64_MAX; // m_frames of the two textures' writes
+        std::unique_ptr<Rhi::Texture> texture[2];
+        uint32_t current = 0;           // the texture this frame writes (frame's)
+        Video::SceneCamera camera_prev; // the camera of prev_frame
+        Video::SceneCamera camera;      // of frame
+    };
+    std::vector<ShadowHistory> m_shadow_history;
+    uint64_t m_shadow_history_used = 0, m_shadow_history_queries = 0;
     // Static geometry cache (docs/phase5-rt.md "Static geometry cache"). The frame's BVH holds
     // only what the camera drew, so geometry off screen casts no shadow. Every frame a compute
     // pass finds each captured draw's world bounds, read back a few frames later. A draw whose

@@ -886,7 +886,12 @@ cbuffer TraceConstants : register(b0)
     float4 g_Footprint;
 #if defined(SOFT_SHADOWS) || defined(SHADOW_APPLY)
     float4 g_ViewZ;          // eye-relative world -> linear view depth (a row of world_to_view)
-    float4 g_Soft;           // x: the light's radius (world units), y: the view depth marking no surface
+    float4 g_Soft;           // x: the light's radius (world units), y: the view depth marking no surface,
+                             // z: the history's frame stamp to accept, w: the weight of this frame
+#endif
+#if defined(SHADOW_APPLY)
+    float4 g_PrevClip[4];    // this frame's eye-relative world -> the history's clip
+    uint4 g_History;         // x: SIGMA's output, y: the light's history, z: 1 if it is usable, w: this frame's stamp (0-254)
 #endif
 };
 RaytracingAccelerationStructure g_Scene : register(t0);
@@ -1007,16 +1012,58 @@ void main(uint3 id : SV_DispatchThreadID)
     g_NrdViewZ[t] = abs(dot(g_ViewZ.xyz, c.xyz) + g_ViewZ.w);
 }
 #elif defined(SHADOW_APPLY)
-// Soft shadows: SIGMA's denoised shadow (texture g_Info.x, tile-local) into the full-size
-// mask, red = the fraction blocked.
+// Soft shadows: SIGMA's denoised shadow (texture g_History.x, tile-local), blended with the
+// light's history where the surface was in it, into the full-size mask (red = the fraction
+// blocked) and the new history (u1). SIGMA keeps no history of its own (one instance serves
+// every light), so one ray a pixel would shimmer: the history averages it over frames. It is
+// clamped to the range of SIGMA's 3x3 neighbourhood, so what moved or was uncovered does not
+// leave a trail.
+RWTexture2D<float4> g_ShadowHistory : register(u1);
+float SigmaLit(int2 t)
+{
+    t = clamp(t, int2(0, 0), int2(g_Rect.zw - g_Rect.xy) - 1);
+    return saturate(SIGMA_BackEnd_UnpackShadow(g_Textures[g_History.x].Load(int3(t, 0)).r));
+}
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(g_Rect.xy + id.xy);
     if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
         return;
-    const float lit = saturate(SIGMA_BackEnd_UnpackShadow(g_Textures[g_Info.x].Load(int3(id.xy, 0)).r));
+    const int2 t = int2(id.xy);
+    float lit = SigmaLit(t);
+    if (g_History.z != 0u)
+    {
+        const float4 c = ShadowViewPos(p);
+        if (c.w > 0.0)
+        {
+            const float4 h = float4(c.xyz, 1.0);
+            const float4 pc = float4(dot(g_PrevClip[0], h), dot(g_PrevClip[1], h), dot(g_PrevClip[2], h), dot(g_PrevClip[3], h));
+            if (pc.w > 0.0)
+            {
+                const float2 ndc = pc.xy / pc.w;
+                const int2 q = int2(floor(float2(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * float2(g_Info.yz)));
+                if (all(q >= 0) && all(q < int2(g_Info.yz)))
+                {
+                    const float4 old = g_Textures[g_History.y].Load(int3(q, 0));
+                    if (abs(old.g * 255.0 - g_Soft.z) < 0.5)
+                    {
+                        float lo = lit, hi = lit;
+                        for (int y = -1; y <= 1; y++)
+                            for (int x = -1; x <= 1; x++)
+                            {
+                                const float s = SigmaLit(t + int2(x, y));
+                                lo = min(lo, s);
+                                hi = max(hi, s);
+                            }
+                        lit = lerp(clamp(old.r, lo, hi), lit, g_Soft.w);
+                    }
+                }
+            }
+        }
+    }
     g_Output[p] = float4(1.0 - lit, 0.0, 0.0, 1.0);
+    g_ShadowHistory[p] = float4(lit, float(g_History.w) / 255.0, 0.0, 0.0);
 }
 #else
 [numthreads(8, 8, 1)]
@@ -1053,6 +1100,9 @@ void main(uint3 id : SV_DispatchThreadID)
     // depth gives, rays over the hemisphere about the normal (from the neighbours' positions);
     // red: the fraction of the hemisphere open within the radius, nearer hits weighing more.
     constexpr float kAoRadius = 48.0f; // world units
+    // Soft shadows: the weight of this frame's SIGMA output against the light's history (an
+    // average over about 1 / weight frames where nothing changes).
+    constexpr float kShadowHistoryWeight = 0.1f;
     constexpr uint32_t kAoRays = 12;
     constexpr char kAoShader[] = R"HLSL(
 static const uint kSolidMask = 1 | 4; // as the shadow shader's
@@ -2535,7 +2585,9 @@ Rhi::Texture* RtScene::TraceSoftShadows(const TraceQuery& query, const float (&p
     {
         TraceConstants trace;
         float view_z[4]; // eye-relative world to linear view depth
-        float soft[4];   // the light's radius, the view depth marking no surface
+        float soft[4];   // the light's radius, the view depth marking no surface, the history's stamp, this frame's weight
+        float prev_clip[16];  // the apply pass: this frame's eye-relative world to the history's clip
+        uint32_t history[4];  // the apply pass: SIGMA's output, the history, usable, this frame's stamp
     };
     static const std::string penumbra_source = std::string(kNrdHlsl) + "\n#define SOFT_SHADOWS 1\n" + Source(kShadowShader);
     static const std::string apply_source = std::string(kNrdHlsl) + "\n#define SHADOW_APPLY 1\n" + Source(kShadowShader);
@@ -2640,17 +2692,91 @@ Rhi::Texture* RtScene::TraceSoftShadows(const TraceQuery& query, const float (&p
         m_sigma_failed = true;
         return nullptr;
     }
-    c.trace.info[0] = m_device.TextureIndex(*out->shadow, Rhi::Swizzle{});
+    // The light's history: found by its position (within a world unit), made or recycled if
+    // there is none. Usable if written in the last frame at this size.
+    std::erase_if(m_shadow_history,
+                  [&](const ShadowHistory& h) { return h.frame != UINT64_MAX && h.frame + kShadowHistoryFrames < m_frames; });
+    ShadowHistory* history = nullptr;
+    for (ShadowHistory& h : m_shadow_history)
+        if (std::abs(h.position[0] - query.light.position[0]) < 1.0f && std::abs(h.position[1] - query.light.position[1]) < 1.0f &&
+            std::abs(h.position[2] - query.light.position[2]) < 1.0f)
+        {
+            history = &h;
+            break;
+        }
+    if (history == nullptr)
+    {
+        if (m_shadow_history.size() < kShadowHistories)
+            history = &m_shadow_history.emplace_back();
+        else
+            history = &*std::min_element(m_shadow_history.begin(), m_shadow_history.end(),
+                                         [](const ShadowHistory& a, const ShadowHistory& b) { return a.frame < b.frame; });
+        *history = ShadowHistory{};
+    }
+    auto make_history = [&](std::unique_ptr<Rhi::Texture>& t) {
+        if (t != nullptr && t->Width() == width && t->Height() == height)
+            return true;
+        Rhi::TextureDesc td;
+        td.width = width;
+        td.height = height;
+        td.format = Rhi::Format::R8G8_UNORM;
+        td.unordered_access = true;
+        td.name = "Ray-traced soft shadows: a light's history";
+        t = m_device.CreateTexture(td);
+        return t != nullptr;
+    };
+    if (!make_history(history->texture[0]) || !make_history(history->texture[1]))
+    {
+        m_sigma_failed = true;
+        return nullptr;
+    }
+    if (history->frame != m_frames) // the light's first query this frame: the textures swap
+    {
+        history->prev_frame = history->frame;
+        history->camera_prev = history->camera;
+        history->current ^= 1u;
+        history->frame = m_frames;
+        history->camera = query.camera;
+        std::memcpy(history->position, query.light.position, sizeof(history->position));
+    }
+    const bool usable = history->prev_frame != UINT64_MAX && history->prev_frame + 1 == m_frames;
+    Rhi::Texture& read = *history->texture[history->current ^ 1u];
+    Rhi::Texture& write = *history->texture[history->current];
+    if (usable)
+    {
+        // The history's clip from this frame's eye-relative world (as ReSTIR's, in double).
+        const float* m = history->camera_prev.world_to_clip;
+        for (int r = 0; r < 4; r++)
+        {
+            double tr = m[r * 4 + 3];
+            for (int k = 0; k < 3; k++)
+            {
+                c.prev_clip[r * 4 + k] = m[r * 4 + k];
+                tr += double(m[r * 4 + k]) * double(query.camera.eye[k]);
+            }
+            c.prev_clip[r * 4 + 3] = float(tr);
+        }
+        m_shadow_history_used++;
+    }
+    m_shadow_history_queries++;
+    c.soft[2] = float((m_frames + 254) % 255);
+    c.soft[3] = kShadowHistoryWeight;
+    c.history[0] = m_device.TextureIndex(*out->shadow, Rhi::Swizzle{});
+    c.history[1] = m_device.TextureIndex(read, Rhi::Swizzle{});
+    c.history[2] = usable ? 1u : 0u;
+    c.history[3] = uint32_t(m_frames % 255);
     bind.output = apply.output.get();
-    bind.more_outputs[0] = bind.more_outputs[1] = nullptr;
+    bind.more_outputs[0] = &write;
+    bind.more_outputs[1] = nullptr;
     {
         Rhi::ScopedMarker marker(m_device, "Ray-traced soft shadows: apply");
         m_device.Dispatch(*apply.pipeline, bind, groups_x, groups_y, 1);
     }
     if ((m_soft_queries++ % 3000) == 0)
-        LOG_RT(INFO, "Soft shadows: query %llu, rectangle %u,%u-%u,%u of %ux%u, light radius %.1f",
+        LOG_RT(INFO, "Soft shadows: query %llu, rectangle %u,%u-%u,%u of %ux%u, light radius %.1f; history used for %llu of %llu queries, %zu lights kept",
                static_cast<unsigned long long>(m_soft_queries), c.trace.rect[0], c.trace.rect[1], c.trace.rect[2], c.trace.rect[3],
-               width, height, double(m_soft_radius));
+               width, height, double(m_soft_radius), static_cast<unsigned long long>(m_shadow_history_used),
+               static_cast<unsigned long long>(m_shadow_history_queries), m_shadow_history.size());
     return apply.output.get();
 #else
     (void)query, (void)params;

@@ -66,8 +66,9 @@ material pack, DirectStorage):
   - The first-person arms' own camera is not checked against the BVH.
   - A box of two draws around the camera in the intro cutscene is not identified.
   - Materials and reflections use the texture at fetch constant 0.
-  - Soft shadows have no history (a faint shimmer at penumbra edges) and one light size for
-    every light.
+  - Soft shadows use one light size for every light. Their shimmer was cut by a history per
+    light, added after this page was first written (phase5-rt.md, "Soft shadows: a history
+    per light").
   - (Fixed since) Blocky fireflies around emissive surfaces with path tracing and Ray
     Reconstruction: see phase5-rt.md, "Ray Reconstruction: no blur before it".
   - DirectStorage reads to memory, with no GPU decompression (GDeflate).

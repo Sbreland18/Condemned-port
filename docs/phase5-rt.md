@@ -1188,7 +1188,8 @@ are compared, not the brightness.
 
 **Noise.** The mean change between frames a second apart on the lit floor was 0.06 with hard
 shadows and 0.9 (of 255) with soft. It shows as a faint shimmer at penumbra edges, for
-example the door frame's edge, since SIGMA has no history here.
+example the door frame's edge, since SIGMA has no history here. (Reduced since: see "Soft
+shadows: a history per light" below.)
 
 **Cost.** With VSync off, at the same spot: 67.8 / 69.9 fps hard, 66.7 fps soft. That is about
 0.3 ms, mostly the two copies a light.
@@ -1208,12 +1209,60 @@ example the door frame's edge, since SIGMA has no history here.
 
 ### Limits
 
-- **No history for soft shadows.** One ray a pixel, denoised spatially, so penumbrae shimmer
-  slightly. A per-light history would need a SIGMA instance per light and tile.
+- **No history for soft shadows.** (Reduced since: see "Soft shadows: a history per light"
+  below.) One ray a pixel, denoised spatially, so penumbrae shimmered slightly.
 - **One light size.** Every light gets the same radius; the game's lights carry no size.
 - **Glossy hybrid reflections.** `RtReflections` stays a mirror (traced in the game's shaders).
   Glossy reflections come with path tracing.
 - **Fireflies with RR.** (Fixed since: see "Ray Reconstruction: no blur before it" below.)
+
+### Soft shadows: a history per light
+
+SIGMA's own history stays off, so one instance can still serve every light. Instead the
+apply pass ("Ray-traced soft shadows: apply") keeps a history of each light's result.
+
+**How it works:**
+- Each light (`RtScene::ShadowHistory`) has two full-size R8G8 textures. Red holds how lit the
+  pixel is; green holds the frame it was written, modulo 255.
+- A light is found again by its position, within a world unit.
+- At a light's first query each frame, the two textures swap. That query, and the light's other
+  queries that frame (one per GI tile), read last frame's texture and write this frame's.
+- For each pixel:
+  - The surface is reprojected into last frame's view, with the camera saved with the history.
+  - If that pixel was written last frame, its value is clamped to the range of SIGMA's 3x3
+    neighbourhood, then blended in: 0.1 of this frame's SIGMA output, 0.9 of the history
+    (`kShadowHistoryWeight`).
+  - The clamp keeps whatever moved, or was uncovered, from leaving a trail.
+- A light not traced for 30 frames loses its history, and at most 8 lights keep one. Past 8,
+  the least recently used is recycled.
+- Memory: 5 MB a light at 1728x720, 40 MB at most. At 3840x2160 it is 33 MB a light, 265 MB
+  at most.
+
+**Measured** (level 1, the lamp over the doorway; the mean change between two frames a second
+apart, of 255, with the camera still):
+
+| | lit floor | wall | doorway area |
+|---|---|---|---|
+| hard shadows | 0.065 | 0.005 | 0.062 |
+| soft, no history (before) | 0.90 | 0.045 | 0.30 |
+| soft, history weight 0.2 | 0.46 | 0.022 | 0.15 |
+| soft, history weight 0.1 (kept) | 0.21 | 0.014 | 0.13 |
+
+- Without the clamp, weight 0.1 was no better (0.33 on the floor).
+- Lights traced per tile first missed the history: their later tiles counted as a second
+  query. With the textures swapped once a frame, the history is used for about 91% of the
+  queries once in the level. The rest are lights seen for the first time or recycled.
+
+**Turning the camera** (mouse, mid-turn):
+- The tape's shadows on the door look the same with and without the history (checked with a
+  temporary switch, since removed). There are no trails.
+
+**`--gpu-validation`:** no debug-layer messages apart from ID 820.
+
+**Limits:**
+- Lights that move more than a world unit a frame (the flashlight with the camera) get no
+  history while they move.
+- Moving objects' shadows rely on the clamp, not on their own motion.
 
 ### Ray Reconstruction: no blur before it
 
