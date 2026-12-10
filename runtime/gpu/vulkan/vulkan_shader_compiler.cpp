@@ -1,6 +1,7 @@
 // HLSL -> SPIR-V for the Vulkan backend, with the DirectX Shader Compiler that XenosRecomp ships
-// (tools/XenosRecomp/thirdparty/dxc-bin, dxcompiler.dll copied next to the executable at build
-// time; this build of it has the SPIR-V code generator, which the Windows SDK's does not).
+// (tools/XenosRecomp/thirdparty/dxc-bin, dxcompiler.dll, or libdxcompiler.so on Linux, copied
+// next to the executable at build time; this build of it has the SPIR-V code generator, which
+// the Windows SDK's does not).
 //
 // Register mapping: DXC's default, register(xN, spaceM) -> descriptor set M, binding N, so the
 // D3D12 backend's spaces (xenos_shader_common.h: bindless textures t0 space0-2, samplers s0
@@ -21,9 +22,15 @@
 #include "log.h"
 #include "present_shaders.h"
 
+#ifdef _WIN32
 #include <objidl.h> // IStream, excluded by WIN32_LEAN_AND_MEAN
 #include <dxcapi.h>
 #include <wrl/client.h>
+#else
+#include <dlfcn.h>
+#include <filesystem>
+#include <dxcapi.h> // with DXC's WinAdapter.h: COM types, IID_PPV_ARGS and CComPtr
+#endif
 
 #include <cctype>
 #include <cstring>
@@ -32,7 +39,20 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#else
+namespace
+{
+    // WRL's ComPtr is Windows-only; DXC's CComPtr (WinAdapter.h) with the two names used here.
+    template <class T> class ComPtr : public CComPtr<T>
+    {
+    public:
+        T* Get() const { return this->p; }
+        void Reset() { this->Release(); }
+    };
+}
+#endif
 
 namespace
 {
@@ -51,11 +71,23 @@ namespace
             if (!g_tried)
             {
                 g_tried = true;
+#ifdef _WIN32
                 HMODULE module = LoadLibraryExW(L"dxcompiler.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
                 if (module == nullptr)
                     LOG_GPU(ERROR, "Vulkan: dxcompiler.dll not found next to the executable: shaders cannot be compiled");
                 else
                     g_create = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
+#else
+                std::error_code ec;
+                const auto exe_dir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+                const std::string path = (exe_dir / "libdxcompiler.so").string();
+                void* module = ec ? nullptr : dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (module == nullptr)
+                    LOG_GPU(ERROR, "Vulkan: %s could not be loaded (%s): shaders cannot be compiled", path.c_str(),
+                            ec ? ec.message().c_str() : dlerror());
+                else
+                    g_create = reinterpret_cast<DxcCreateInstanceProc>(dlsym(module, "DxcCreateInstance"));
+#endif
             }
         }
         if (g_create == nullptr || FAILED(g_create(CLSID_DxcCompiler, IID_PPV_ARGS(&t_compiler))))

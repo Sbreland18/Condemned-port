@@ -6,8 +6,8 @@
   - It uses the same loading code and options as the headless runner (`runtime/kernel/runner.cpp`).
   - It adds an SDL3 window (submodule `runtime/thirdparty/SDL`, release-3.4.22, static).
   - The host main thread pumps window events while the guest runs on its own threads.
-- **RHI** (`runtime/gpu/rhi.h`) with a **D3D12 backend** (`runtime/gpu/d3d12/`). Vulkan is off
-  (`CONDEMNED_RHI_VULKAN`).
+- **RHI** (`runtime/gpu/rhi.h`) with a **D3D12 backend** (`runtime/gpu/d3d12/`). Vulkan was off
+  then; it came in Phase 6 (`docs/phase6-vulkan.md`).
   - Debug markers use `PIXBeginEvent`/`PIXEndEvent`/`PIXScopedEvent`, written on the command
     list in the WinPix unicode encoding.
   - `Rhi::ScopedMarker` wraps them at the RHI level.
@@ -85,7 +85,8 @@ around bare microcode (microcode_container.cpp) with a fixed interface:
 - one TEXCOORDn vertex input per vertex fetch instruction;
 - interpolators TEXCOORD0-15.
 
-untime/gpu/xenos_shader.cpp translates the microcode to HLSL with xenos_shader_common.h
+
+untime/gpu/xenos_shader.cpp translates the microcode to HLSL with xenos_shader_common.h
 prepended. The RHI then compiles the HLSL with DXC (dxcompiler.dll, copied next to the
 exe): about 8 ms per shader, cached per microcode hash, interpolator count and position
 register. Literal constants are already in the constant file. The viewport transform is

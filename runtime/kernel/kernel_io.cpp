@@ -14,6 +14,7 @@
 //   FILE_POSITION_INFORMATION (8): be64 current_byte_offset
 
 #include "guest_memory.h"
+#include "host_file.h"
 #include "imports.h"
 #include "kernel_objects.h"
 #include "log.h"
@@ -28,10 +29,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-#define WIN32_LEAN_AND_MEAN
-#define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
-#include <windows.h>
 
 namespace
 {
@@ -66,9 +63,9 @@ namespace
     // pseudo handles -1/-2). Not a console value.
     constexpr uint32_t kFirstFileHandle = 0xF8000004;
 
-    struct HostFile
+    struct OpenFileState
     {
-        HANDLE handle = INVALID_HANDLE_VALUE;
+        std::unique_ptr<HostFile::File> handle;
         bool directory = false;
         bool writable = false;
         uint64_t position = 0;
@@ -77,21 +74,15 @@ namespace
 
         // Directory enumeration state (NtQueryDirectoryFile).
         bool enumerated = false;
-        std::vector<WIN32_FIND_DATAW> entries;
+        std::vector<HostFile::DirectoryEntry> entries;
         size_t next_entry = 0;
-
-        ~HostFile()
-        {
-            if (handle != INVALID_HANDLE_VALUE)
-                CloseHandle(handle);
-        }
     };
 
     std::mutex g_files_mutex;
-    std::unordered_map<uint32_t, std::shared_ptr<HostFile>> g_files;
+    std::unordered_map<uint32_t, std::shared_ptr<OpenFileState>> g_files;
     uint32_t g_next_handle = kFirstFileHandle;
 
-    std::shared_ptr<HostFile> LookupFile(uint32_t handle)
+    std::shared_ptr<OpenFileState> LookupFile(uint32_t handle)
     {
         std::lock_guard lock(g_files_mutex);
         auto it = g_files.find(handle);
@@ -138,26 +129,17 @@ namespace
         GuestMemory::Write32(io_status + 4, information);
     }
 
-    uint64_t FileTimeToU64(const FILETIME& ft)
+    // Fill a FILE_NETWORK_OPEN_INFORMATION (0x38 bytes) from host file information.
+    void WriteNetworkOpenInfo(uint32_t info, const HostFile::Info& a)
     {
-        return (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-    }
-
-    // Fill a FILE_NETWORK_OPEN_INFORMATION (0x38 bytes) from host attribute data.
-    void WriteNetworkOpenInfo(uint32_t info, const WIN32_FILE_ATTRIBUTE_DATA& a)
-    {
-        const uint64_t size = (uint64_t(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
-        GuestMemory::Write64(info + 0x00, FileTimeToU64(a.ftCreationTime));
-        GuestMemory::Write64(info + 0x08, FileTimeToU64(a.ftLastAccessTime));
-        GuestMemory::Write64(info + 0x10, FileTimeToU64(a.ftLastWriteTime));
-        GuestMemory::Write64(info + 0x18, FileTimeToU64(a.ftLastWriteTime)); // change time
-        GuestMemory::Write64(info + 0x20, size);                              // allocation size
-        GuestMemory::Write64(info + 0x28, size);                              // end of file
-        // Only directory/read-only/normal bits are meaningful for the disc.
-        uint32_t attrs = a.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY);
-        if (attrs == 0)
-            attrs = FILE_ATTRIBUTE_NORMAL;
-        GuestMemory::Write32(info + 0x30, attrs);
+        GuestMemory::Write64(info + 0x00, a.creation);
+        GuestMemory::Write64(info + 0x08, a.last_access);
+        GuestMemory::Write64(info + 0x10, a.last_write);
+        GuestMemory::Write64(info + 0x18, a.last_write); // change time
+        GuestMemory::Write64(info + 0x20, a.size);       // allocation size
+        GuestMemory::Write64(info + 0x28, a.size);       // end of file
+        // Only directory/read-only/normal bits are meaningful for the disc (HostFile's).
+        GuestMemory::Write32(info + 0x30, a.attributes);
         GuestMemory::Write32(info + 0x34, 0);
     }
 
@@ -186,8 +168,9 @@ namespace
             return X_STATUS_ACCESS_DENIED;
         }
 
-        DWORD attrs = GetFileAttributesW(host.c_str());
-        const bool exists = attrs != INVALID_FILE_ATTRIBUTES;
+        HostFile::Info existing;
+        const bool exists = HostFile::Query(host, existing);
+        uint32_t attrs = exists ? existing.attributes : 0;
         uint32_t information = X_FILE_OPENED;
         if (!exists && (!writable || opens_existing_only))
         {
@@ -210,25 +193,25 @@ namespace
                 SetIoStatus(io_status, X_STATUS_ACCESS_DENIED, 0);
                 return X_STATUS_ACCESS_DENIED;
             }
-            attrs = FILE_ATTRIBUTE_DIRECTORY;
+            attrs = HostFile::kAttributeDirectory;
             information = X_FILE_CREATED;
         }
 
-        auto file = std::make_shared<HostFile>();
-        file->directory = exists ? (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 : (options & X_FILE_DIRECTORY_FILE) != 0;
+        auto file = std::make_shared<OpenFileState>();
+        file->directory = exists ? (attrs & HostFile::kAttributeDirectory) != 0 : (options & X_FILE_DIRECTORY_FILE) != 0;
         file->guest_path = guest_path;
         file->host_path = host;
-        DWORD host_disposition = OPEN_EXISTING;
+        HostFile::Disposition host_disposition = HostFile::Disposition::OpenExisting;
         if (writable && !file->directory)
         {
             switch (disposition)
             {
             case X_FILE_SUPERSEDE:
-            case X_FILE_OVERWRITE_IF: host_disposition = CREATE_ALWAYS; break;
-            case X_FILE_CREATE: host_disposition = CREATE_NEW; break;
-            case X_FILE_OPEN_IF: host_disposition = OPEN_ALWAYS; break;
-            case X_FILE_OVERWRITE: host_disposition = TRUNCATE_EXISTING; break;
-            default: host_disposition = OPEN_EXISTING; break;
+            case X_FILE_OVERWRITE_IF: host_disposition = HostFile::Disposition::CreateAlways; break;
+            case X_FILE_CREATE: host_disposition = HostFile::Disposition::CreateNew; break;
+            case X_FILE_OPEN_IF: host_disposition = HostFile::Disposition::OpenAlways; break;
+            case X_FILE_OVERWRITE: host_disposition = HostFile::Disposition::TruncateExisting; break;
+            default: host_disposition = HostFile::Disposition::OpenExisting; break;
             }
             if (!exists)
                 information = X_FILE_CREATED;
@@ -236,15 +219,12 @@ namespace
                      disposition == X_FILE_OVERWRITE_IF)
                 information = X_FILE_OVERWRITTEN;
         }
-        const DWORD host_access = writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
         file->writable = writable;
-        file->handle = CreateFileW(host.c_str(), host_access, FILE_SHARE_READ | (writable ? FILE_SHARE_WRITE : 0), nullptr,
-                                   host_disposition, file->directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL,
-                                   nullptr);
-        if (file->handle == INVALID_HANDLE_VALUE)
+        std::string error;
+        file->handle = HostFile::File::Open(host, writable, host_disposition, file->directory, error);
+        if (file->handle == nullptr)
         {
-            LOG_KERNEL(WARN, "%s \"%s\": host open failed (error %lu) (lr=%08X)", api, guest_path.c_str(),
-                       GetLastError(), lr);
+            LOG_KERNEL(WARN, "%s \"%s\": host open failed (%s) (lr=%08X)", api, guest_path.c_str(), error.c_str(), lr);
             SetIoStatus(io_status, X_STATUS_ACCESS_DENIED, 0);
             return X_STATUS_ACCESS_DENIED;
         }
@@ -304,9 +284,8 @@ PPC_FUNC(__imp__NtQueryFullAttributesFile)
     IMPORT_ENTER(NtQueryFullAttributesFile);
     const std::string guest_path = ObjectAttributesPath(ctx.r3.u32);
     std::filesystem::path host;
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (guest_path.empty() || !Vfs::Resolve(guest_path, host) ||
-        !GetFileAttributesExW(host.c_str(), GetFileExInfoStandard, &a))
+    HostFile::Info a;
+    if (guest_path.empty() || !Vfs::Resolve(guest_path, host) || !HostFile::Query(host, a))
     {
         LOG_KERNEL(INFO, "NtQueryFullAttributesFile \"%s\" -> not found (lr=%08X)", guest_path.c_str(),
                    uint32_t(ctx.lr));
@@ -316,7 +295,7 @@ PPC_FUNC(__imp__NtQueryFullAttributesFile)
     if (ctx.r4.u32 != 0)
         WriteNetworkOpenInfo(ctx.r4.u32, a);
     LOG_KERNEL(INFO, "NtQueryFullAttributesFile \"%s\" -> size %llu (lr=%08X)", guest_path.c_str(),
-               (static_cast<unsigned long long>(a.nFileSizeHigh) << 32) | a.nFileSizeLow, uint32_t(ctx.lr));
+               static_cast<unsigned long long>(a.size), uint32_t(ctx.lr));
     ctx.r3.u64 = X_STATUS_SUCCESS;
 }
 
@@ -362,20 +341,17 @@ PPC_FUNC(__imp__NtReadFile)
             offset = requested;
     }
 
-    OVERLAPPED ov{};
-    ov.Offset = DWORD(offset);
-    ov.OffsetHigh = DWORD(offset >> 32);
-    DWORD got = 0;
-    const BOOL ok = ReadFile(file->handle, base + buffer, length, &got, &ov);
-    if (!ok && GetLastError() != ERROR_HANDLE_EOF)
+    uint32_t got = 0;
+    std::string error;
+    if (!file->handle->ReadAt(offset, base + buffer, length, got, error))
     {
-        LOG_KERNEL(WARN, "NtReadFile %s: host read failed (error %lu)", file->guest_path.c_str(), GetLastError());
+        LOG_KERNEL(WARN, "NtReadFile %s: host read failed (%s)", file->guest_path.c_str(), error.c_str());
         SetIoStatus(io_status, X_STATUS_ACCESS_DENIED, 0);
         ctx.r3.u64 = X_STATUS_ACCESS_DENIED;
         return;
     }
     file->position = offset + got;
-    LOG_KERNEL(TRACE, "NtReadFile %s @%llu len %u -> %lu", file->guest_path.c_str(),
+    LOG_KERNEL(TRACE, "NtReadFile %s @%llu len %u -> %u", file->guest_path.c_str(),
                static_cast<unsigned long long>(offset), length, got);
     if (got == 0 && length != 0)
     {
@@ -410,13 +386,11 @@ PPC_FUNC(__imp__NtWriteFile)
         if (requested != 0xFFFFFFFFFFFFFFFEull) // FILE_USE_FILE_POINTER_POSITION
             offset = requested;
     }
-    OVERLAPPED ov{};
-    ov.Offset = DWORD(offset);
-    ov.OffsetHigh = DWORD(offset >> 32);
-    DWORD written = 0;
-    if (!WriteFile(file->handle, base + buffer, length, &written, &ov))
+    uint32_t written = 0;
+    std::string error;
+    if (!file->handle->WriteAt(offset, base + buffer, length, written, error))
     {
-        LOG_KERNEL(WARN, "NtWriteFile %s: host write failed (error %lu)", file->guest_path.c_str(), GetLastError());
+        LOG_KERNEL(WARN, "NtWriteFile %s: host write failed (%s)", file->guest_path.c_str(), error.c_str());
         SetIoStatus(io_status, X_STATUS_ACCESS_DENIED, 0);
         ctx.r3.u64 = X_STATUS_ACCESS_DENIED;
         return;
@@ -442,7 +416,7 @@ PPC_FUNC(__imp__NtFlushBuffersFile)
         return;
     }
     if (file->writable && !file->directory)
-        FlushFileBuffers(file->handle);
+        file->handle->Flush();
     SetIoStatus(ctx.r4.u32, X_STATUS_SUCCESS, 0);
     ctx.r3.u64 = X_STATUS_SUCCESS;
 }
@@ -460,9 +434,9 @@ PPC_FUNC(__imp__NtQueryInformationFile)
         ctx.r3.u64 = X_STATUS_INVALID_HANDLE;
         return;
     }
-    BY_HANDLE_FILE_INFORMATION h;
-    GetFileInformationByHandle(file->handle, &h);
-    const uint64_t size = (uint64_t(h.nFileSizeHigh) << 32) | h.nFileSizeLow;
+    HostFile::Info h;
+    file->handle->Query(h);
+    const uint64_t size = h.size;
 
     uint32_t needed = 0;
     switch (info_class)
@@ -483,14 +457,7 @@ PPC_FUNC(__imp__NtQueryInformationFile)
     }
     if (info_class == X_FileNetworkOpenInformation)
     {
-        WIN32_FILE_ATTRIBUTE_DATA a{};
-        a.dwFileAttributes = h.dwFileAttributes;
-        a.ftCreationTime = h.ftCreationTime;
-        a.ftLastAccessTime = h.ftLastAccessTime;
-        a.ftLastWriteTime = h.ftLastWriteTime;
-        a.nFileSizeHigh = h.nFileSizeHigh;
-        a.nFileSizeLow = h.nFileSizeLow;
-        WriteNetworkOpenInfo(info, a);
+        WriteNetworkOpenInfo(info, h);
     }
     else if (info_class == X_FileStandardInformation)
     {
@@ -560,13 +527,6 @@ namespace
             return WildcardMatch(pattern + 1, name + 1);
         return false;
     }
-
-    std::string Narrow(const wchar_t* w)
-    {
-        char buf[MAX_PATH * 2];
-        const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof(buf), nullptr, nullptr);
-        return n > 0 ? std::string(buf) : std::string();
-    }
 }
 
 // NtQueryDirectoryFile(u32 handle, u32 event, u32 apc_routine, u32 apc_context, IO_STATUS_BLOCK* io_status,
@@ -602,19 +562,9 @@ PPC_FUNC(__imp__NtQueryDirectoryFile)
             if (buf != 0 && len != 0)
                 pattern.assign(reinterpret_cast<const char*>(base + buf), len);
         }
-        WIN32_FIND_DATAW fd;
-        HANDLE find = FindFirstFileW((file->host_path / L"*").c_str(), &fd);
-        if (find != INVALID_HANDLE_VALUE)
-        {
-            do
-            {
-                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
-                    continue;
-                if (WildcardMatch(pattern.c_str(), Narrow(fd.cFileName).c_str()))
-                    file->entries.push_back(fd);
-            } while (FindNextFileW(find, &fd));
-            FindClose(find);
-        }
+        for (HostFile::DirectoryEntry& e : HostFile::List(file->host_path))
+            if (WildcardMatch(pattern.c_str(), e.name.c_str()))
+                file->entries.push_back(std::move(e));
         LOG_KERNEL(INFO, "NtQueryDirectoryFile \"%s\" pattern \"%s\": %zu entries (lr=%08X)", file->guest_path.c_str(),
                    pattern.c_str(), file->entries.size(), uint32_t(ctx.lr));
         if (file->entries.empty())
@@ -632,8 +582,8 @@ PPC_FUNC(__imp__NtQueryDirectoryFile)
         return;
     }
 
-    const WIN32_FIND_DATAW& fd = file->entries[file->next_entry];
-    const std::string name = Narrow(fd.cFileName);
+    const HostFile::DirectoryEntry& entry = file->entries[file->next_entry];
+    const std::string& name = entry.name;
     const uint32_t needed = 0x40 + uint32_t(name.size());
     if (length < needed)
     {
@@ -642,17 +592,16 @@ PPC_FUNC(__imp__NtQueryDirectoryFile)
         return;
     }
     file->next_entry++;
-    const uint64_t size = (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+    const HostFile::Info& fd = entry.info;
     GuestMemory::Write32(info + 0x00, 0); // single entry
     GuestMemory::Write32(info + 0x04, 0);
-    GuestMemory::Write64(info + 0x08, FileTimeToU64(fd.ftCreationTime));
-    GuestMemory::Write64(info + 0x10, FileTimeToU64(fd.ftLastAccessTime));
-    GuestMemory::Write64(info + 0x18, FileTimeToU64(fd.ftLastWriteTime));
-    GuestMemory::Write64(info + 0x20, FileTimeToU64(fd.ftLastWriteTime));
-    GuestMemory::Write64(info + 0x28, size);
-    GuestMemory::Write64(info + 0x30, size);
-    uint32_t attrs = fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY);
-    GuestMemory::Write32(info + 0x38, attrs != 0 ? attrs : FILE_ATTRIBUTE_NORMAL);
+    GuestMemory::Write64(info + 0x08, fd.creation);
+    GuestMemory::Write64(info + 0x10, fd.last_access);
+    GuestMemory::Write64(info + 0x18, fd.last_write);
+    GuestMemory::Write64(info + 0x20, fd.last_write);
+    GuestMemory::Write64(info + 0x28, fd.size);
+    GuestMemory::Write64(info + 0x30, fd.size);
+    GuestMemory::Write32(info + 0x38, fd.attributes);
     GuestMemory::Write32(info + 0x3C, uint32_t(name.size()));
     memcpy(base + info + 0x40, name.data(), name.size());
     SetIoStatus(io_status, X_STATUS_SUCCESS, needed);
@@ -665,7 +614,7 @@ PPC_FUNC(__imp__NtClose)
     (void)base;
     IMPORT_ENTER(NtClose);
     const uint32_t handle = ctx.r3.u32;
-    std::shared_ptr<HostFile> file;
+    std::shared_ptr<OpenFileState> file;
     {
         std::lock_guard lock(g_files_mutex);
         auto it = g_files.find(handle);

@@ -11,9 +11,15 @@
 #include <mutex>
 #include <vector>
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 
 namespace
 {
@@ -42,7 +48,8 @@ namespace
 
 namespace GuestMemory
 {
-    bool Init()
+#ifdef _WIN32
+    static uint8_t* ReserveGuestSpace()
     {
         // Layout (CLAUDE.md §5.1): one 4 GB host reservation. The 0xA0000000 and 0xC0000000
         // physical views are two mappings of one 512 MB section, so a physical page written
@@ -61,14 +68,14 @@ namespace GuestMemory
         if (virtual_alloc2 == nullptr || map_view3 == nullptr)
         {
             LOG_KERNEL(ERROR, "VirtualAlloc2/MapViewOfFile3 unavailable (Windows 10 1803+ required)");
-            return false;
+            return nullptr;
         }
         auto* base = static_cast<uint8_t*>(virtual_alloc2(nullptr, nullptr, kSize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                                                          PAGE_NOACCESS, nullptr, 0));
         if (base == nullptr)
         {
             LOG_KERNEL(ERROR, "Reserving the 4 GB guest space failed (error %lu)", GetLastError());
-            return false;
+            return nullptr;
         }
         // Split the placeholder into [0, A0000000) [A0000000, C0000000) [C0000000, E0000000) [E0000000, 4 GB).
         constexpr uint64_t kViewA = 0xA0000000, kViewC = 0xC0000000, kViewE = 0xE0000000;
@@ -78,7 +85,7 @@ namespace GuestMemory
             {
                 LOG_KERNEL(ERROR, "Splitting the guest reservation at 0x%llX failed (error %lu)",
                            static_cast<unsigned long long>(split), GetLastError());
-                return false;
+                return nullptr;
             }
         }
         auto commit = [&](uint64_t begin, uint64_t end) {
@@ -93,10 +100,54 @@ namespace GuestMemory
         if (!ok)
         {
             LOG_KERNEL(ERROR, "Mapping the guest space failed (error %lu)", GetLastError());
-            return false;
+            return nullptr;
         }
         // The section handle is no longer needed: the views keep the section alive.
         CloseHandle(section);
+        return base;
+    }
+#else
+    // POSIX (Linux, Steam Deck): the same layout. A 4 GB PROT_NONE reservation; [0, A0000000)
+    // and [E0000000, 4 GB) are anonymous memory, and one 512 MB memfd is mapped at both
+    // 0xA0000000 and 0xC0000000 so the two physical views share their pages. Pages are
+    // backed lazily (MAP_NORESERVE), as on Windows.
+    static uint8_t* ReserveGuestSpace()
+    {
+        void* reservation = mmap(nullptr, kSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (reservation == MAP_FAILED)
+        {
+            LOG_KERNEL(ERROR, "Reserving the 4 GB guest space failed (%s)", strerror(errno));
+            return nullptr;
+        }
+        auto* base = static_cast<uint8_t*>(reservation);
+        constexpr uint64_t kViewA = 0xA0000000, kViewC = 0xC0000000, kViewE = 0xE0000000;
+        auto commit = [&](uint64_t begin, uint64_t end) {
+            return mmap(base + begin, end - begin, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE,
+                        -1, 0) != MAP_FAILED;
+        };
+        const int section = memfd_create("condemned-guest-physical", MFD_CLOEXEC);
+        bool ok = section >= 0 && ftruncate(section, off_t(kPhysicalSize)) == 0 && commit(0, kViewA) && commit(kViewE, kSize);
+        for (uint64_t view : {kViewA, kViewC})
+            ok = ok && mmap(base + view, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, section, 0) != MAP_FAILED;
+        if (!ok)
+        {
+            LOG_KERNEL(ERROR, "Mapping the guest space failed (%s)", strerror(errno));
+            munmap(base, kSize);
+            if (section >= 0)
+                close(section);
+            return nullptr;
+        }
+        // The mappings keep the memfd's pages alive.
+        close(section);
+        return base;
+    }
+#endif
+
+    bool Init()
+    {
+        uint8_t* base = ReserveGuestSpace();
+        if (base == nullptr)
+            return false;
         g_base = base;
         LOG_KERNEL(INFO, "Guest memory: 4 GB at host %p (0xA0000000 and 0xC0000000 views share 512 MB physical)",
                    static_cast<void*>(g_base));

@@ -13,13 +13,7 @@
 #include <map>
 #include <string>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "host_os.h"
 
 namespace
 {
@@ -77,7 +71,7 @@ ShaderPrebuild::~ShaderPrebuild()
 void ShaderPrebuild::Start(Rhi::Device& device)
 {
     m_thread = std::thread([this, &device] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        HostOs::LowerCurrentThreadPriority();
         Run(device);
     });
 }
@@ -141,7 +135,7 @@ void ShaderPrebuild::Run(Rhi::Device& device)
     std::atomic<size_t> next{0};
     std::atomic<uint32_t> compiled{0}, failed{0};
     auto work = [&] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        HostOs::LowerCurrentThreadPriority();
         for (size_t i; !m_stop && (i = next.fetch_add(1)) < jobs.size();)
         {
             const Job& job = jobs[i];

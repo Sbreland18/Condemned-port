@@ -13,6 +13,7 @@
 class WorkerPool
 {
 public:
+    // priority < 0: the workers run one step below normal priority.
     explicit WorkerPool(unsigned threads, int priority = 0) : m_priority(priority)
     {
         for (unsigned i = 0; i < threads; i++)

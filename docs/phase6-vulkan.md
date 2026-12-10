@@ -18,7 +18,7 @@ D3D12 stays the default and must keep working. `ctest` stays green.
 | 3. Present pass, HDR10, ImGui overlay, PIX-style markers | Done (see "Verification of milestone 3") |
 | 4. Compute, ray queries, acceleration structures, stream output (Phase 5 on Vulkan) | Done (see "Verification of milestone 4"); Ray Reconstruction and Ray Regeneration come with the upscalers in milestone 5 |
 | 5. Pipeline cache, upscalers and low latency where their SDKs have Vulkan | Done (see "Verification of milestone 5"); FSR Ray Regeneration stays D3D12-only (no Vulkan denoiser in FSR SDK v2.4.0) |
-| 6. Linux / Steam Deck build | — |
+| 6. Linux / Steam Deck build | Code ready, checked on Windows (see "Verification of milestone 6"); the Linux compile and tests run in the cloud build |
 
 ## The `Backend` setting
 
@@ -363,6 +363,110 @@ All runs used a scratch config and save folder (`mousetest2.ps1`), never the pla
   thread waits on a timeline semaphore that every frame's submission counts up. It waits until at
   most one earlier frame is unfinished on the GPU. D3D12 waits on the swap chain's frame latency
   object instead.
+
+## Milestone 6: Linux and Steam Deck
+
+This PC has no Linux toolchain (WSL is off, and stays off). The code is made Linux-ready here
+and checked on Windows; the Linux configure, build and `ctest` run in a cloud build of the
+pushed commit. No game data leaves this PC: the cloud build has none, so it uses the host-only
+configuration below.
+
+**Host layer** (`runtime/kernel/`). The Win32 calls with real OS behaviour behind them go through
+two small interfaces, each with a Win32 and a POSIX half:
+
+- `host_os.h`: host threads that another thread can suspend (`NtSuspendThread`; POSIX uses
+  SIGUSR1 / SIGUSR2 with a handshake), the executable's folder (`/proc/self/exe`), a lower
+  thread priority (per-thread nice value) and the crash handler (vectored exception handler, or
+  `sigaction` on SIGSEGV / SIGBUS / SIGILL / SIGFPE with an alternate stack). `kernel_objects.cpp`
+  and `runner.cpp` use them.
+- `host_file.h`: files for the `Nt*File` calls (`CreateFileW` / `ReadFile` with an offset, or
+  `open` / `pread` / `pwrite` / `fstat` / `readdir`), with attributes and times as NT has them
+  (100 ns since 1601) so the guest's structures are filled the same way. `kernel_io.cpp` uses it.
+- `guest_memory.cpp`: the same 4 GB layout. On POSIX one `PROT_NONE` reservation, anonymous
+  memory for [0, A0000000) and [E0000000, 4 GB), and one 512 MB `memfd` mapped at both
+  0xA0000000 and 0xC0000000 so the physical views share their pages, as the Windows section does.
+- `host_compat.h`: forced into the port's own sources outside Windows (CMake, `-include`). It
+  gives the few Win32 / MSVC CRT names used for plain host services POSIX equivalents
+  (`_stricmp`, `Sleep`, `ExitProcess`, `QueryPerformanceCounter`, `GetSystemTimeAsFileTime`,
+  `_byteswap_*`, `localtime_s` ...), so those call sites are unchanged. Empty on Windows.
+
+**Window and Vulkan surface.** `Rhi::NativeWindow` gains a window handle and two functions the
+presenter fills from SDL3 (`SDL_Vulkan_GetInstanceExtensions`, `SDL_Vulkan_CreateSurface`; the
+window is made with `SDL_WINDOW_VULKAN`). The Vulkan backend stays free of SDL and of window
+systems: on Windows it keeps its Win32 surface (Streamline hooks `vkCreateWin32SurfaceKHR`), and
+elsewhere it takes the instance extensions and the surface from those functions, and checks
+presentation support once the surface exists. Outside Windows Vulkan is the only backend
+(`Backend = d3d12` is logged and ignored).
+
+**Shader compiler.** `libdxcompiler.so` and `libdxil.so` come from the XenosRecomp submodule
+(`tools/XenosRecomp/thirdparty/dxc-bin/lib/x64`; nothing is downloaded) and are copied next to
+the executable and `PresentShaderTest`; the backend loads them with `dlopen`. DXC's own
+`WinAdapter.h` gives the COM types there.
+
+**Audio.** Outside Windows the audio output is SDL3's (`runtime/audio/sdl_output.cpp`): one
+5.1 float stream at 48 kHz, in SDL's 5.1 channel order, which is the render driver's.
+XAudio2 and Windows spatial audio stay the Windows outputs; the `Output` setting is logged and
+ignored elsewhere.
+
+**Display.** `display_info_posix.cpp` reports the window's display as not found (logged once),
+so HDR requests present SDR there, as on Windows when the display cannot be read. HDR on Linux
+(through the surface's colour spaces) is not done yet.
+
+**CMake.**
+
+- `CONDEMNED_RHI_D3D12` is on by default on Windows only (`FATAL_ERROR` if turned on
+  elsewhere). The Vulkan backend is always built when its headers are fetched; the old
+  `CONDEMNED_RHI_VULKAN` option, unused before, is gone, so build folders that cached it OFF
+  keep the backend.
+- The windowed targets (SDL3, the shader translator, Dear ImGui, the renderer, input, audio)
+  no longer depend on the D3D12 option.
+- The upscaler SDKs, DirectStorage, Anti-Lag 2 and Streamline are found only in D3D12 builds,
+  so only on Windows; NRD is Windows-only for now (its build runs `dxc.exe` and uses
+  `/arch:AVX`). Without NRD the RT denoiser option says it is unavailable.
+- **Host-only:** `-DCONDEMNED_HOST_ONLY=ON`, or no recompiled code in `recomp/generated`.
+  `CondemnedRecomp` is replaced by an interface target with XenonRecomp's `ppc_context.h` and a
+  placeholder `ppc_config.h` (a made-up image range; no guest code exists in such a build). The
+  runtime libraries, the renderer, both backends and the unit tests are built; `runner.cpp`,
+  the patches, `Condemned` and `CondemnedHeadless` and the boot / windowed tests are not.
+- On Linux the Vulkan backend's headers (Vulkan-Headers, volk, VMA) still come from
+  `tools/fetch_sdks.py`, as on Windows; without them only the backend's entry point is built.
+
+**Steam Deck preset** (`graphics.ini Preset = steam_deck`; PC Settings > Graphics > "Preset",
+the first row; `Port::Config::preset`). Choosing it writes, once: `Backend = vulkan`,
+`Borderless = on`, `AspectRatio = auto`, `VSync = on`, `FrameRateLimit = 60`, `Upscaler = fsr`,
+`UpscalerMode = quality`, `DynamicResolution = 60`, the ray-traced effects off and
+`PerformanceOverlay = off`. The rows of the Graphics page and the PC Settings page under it
+show the new values at once; borderless switches at once; the backend applies at the next start.
+Every setting can still be changed afterwards; `Custom` changes nothing.
+
+On the Deck's 1280x800 (16:10) screen the picture stays the game's 1280x720 (16:9), with bars
+above and below: `AspectRatio` keeps 16:9 for anything narrower (Hor+ only widens). A real
+16:10 picture would need a taller back buffer and the game's vertical field of view and HUD
+layout checked in game; that is not done. FSR's Vulkan DLLs are Windows builds, so on Linux the
+`Upscaler = fsr` line has no effect (logged); it applies on Windows on the Deck.
+
+## Verification of milestone 6
+
+On Windows (RTX 3080 Ti), as the earlier milestones:
+
+- **Build:** clean, no new warnings (`b434.log`). **ctest:** 9 of 9 (91.4 s).
+- **Host-only build** (`cmake -B build/hostonly ... -DCONDEMNED_HOST_ONLY=ON`, clang-cl): clean,
+  "Host-only build" in the configure log, the Vulkan backend found; `ctest` 5 of 5
+  (present_shaders, material_overrides, xui_roundtrip, audio_dynamic_range, game_pause_clocks).
+- **Preset from the menu** (scratch config and save folder; keys sent to the window): Options >
+  PC Settings > Graphics opened with 11 of 11 rows; Right on "Preset" logged "Settings preset:
+  Steam Deck (16:10) applied", and the scratch `graphics.ini` had every line of the preset. The
+  Graphics page showed AMD FSR, Quality, 60 fps at once.
+- **Vulkan with the preset**, New Game into the alley: the level renders at 60 fps (the cap),
+  FSR 3.1.6 Quality on Vulkan with dynamic resolution, exit code 4 (the watchdog, as in every
+  test run). The guest's files (33 opened), threads and guest memory now go through the new host
+  layer. With `--gpu-validation`: only AMD's known SPD storage-format warnings (milestone 5).
+- **D3D12 with the same settings:** the intro film and the title render as before, at 60 fps.
+
+**Not checked here:** anything on Linux. The cloud build is the first compile of the POSIX
+halves (`host_os.cpp`, `host_file.cpp`, the `guest_memory.cpp` mapping, `sdl_output.cpp`, the
+SDL surface path); running the game on Linux needs the local game data and a Linux machine or
+a Steam Deck.
 
 ## Verification of milestone 5
 

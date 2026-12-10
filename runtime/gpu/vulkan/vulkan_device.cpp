@@ -356,10 +356,17 @@ namespace
     // found from the executable's folder (build/runtime/Condemned.exe in a development build).
     std::filesystem::path FindValidationLayer()
     {
+#ifdef _WIN32
         wchar_t module[MAX_PATH] = {};
         if (GetModuleFileNameW(nullptr, module, MAX_PATH) == 0)
             return {};
         std::filesystem::path dir = std::filesystem::path(module).parent_path();
+#else
+        std::error_code exe_ec;
+        std::filesystem::path dir = std::filesystem::read_symlink("/proc/self/exe", exe_ec).parent_path();
+        if (exe_ec)
+            return {};
+#endif
         for (int up = 0; up < 3 && !dir.empty(); ++up, dir = dir.parent_path())
         {
             std::error_code ec;
@@ -382,6 +389,7 @@ namespace
             m_width = desc.width;
             m_height = desc.height;
             m_hwnd = desc.window.hwnd;
+            m_window = desc.window;
             m_hdr_requested = desc.hdr;
             m_peak = desc.peak_nits;
             m_paper_white = desc.paper_white_nits; // 0: Windows' SDR content brightness (ChooseOutputFormat)
@@ -2092,7 +2100,24 @@ namespace
             auto has = [&](const char* name) {
                 return std::any_of(available.begin(), available.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
             };
+#ifdef _WIN32
             std::vector<const char*> extensions{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+#else
+            // The window system's surface extensions, from the windowing layer (rhi.h NativeWindow).
+            std::vector<const char*> extensions;
+            if (m_window.vulkan_instance_extensions == nullptr || m_window.create_vulkan_surface == nullptr)
+            {
+                LOG_GPU(ERROR, "Vulkan: the window gives no surface functions (NativeWindow)");
+                return false;
+            }
+            uint32_t window_count = 0;
+            const char* const* window_extensions = m_window.vulkan_instance_extensions(&window_count);
+            for (uint32_t i = 0; window_extensions != nullptr && i < window_count; ++i)
+                extensions.push_back(window_extensions[i]);
+            if (std::none_of(extensions.begin(), extensions.end(),
+                             [](const char* e) { return std::strcmp(e, VK_KHR_SURFACE_EXTENSION_NAME) == 0; }))
+                extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+#endif
             for (const char* e : extensions)
                 if (!has(e))
                 {
@@ -2219,8 +2244,13 @@ namespace
                 vkGetPhysicalDeviceQueueFamilyProperties(d, &qcount, queues.data());
                 uint32_t family = UINT32_MAX;
                 for (uint32_t i = 0; i < qcount; ++i)
-                    if ((queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (queues[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
-                        vkGetPhysicalDeviceWin32PresentationSupportKHR(d, i))
+                    // Windows can ask about presentation before the surface exists; elsewhere
+                    // CreateSurface checks it once the surface is made.
+                    if ((queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (queues[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
+#ifdef _WIN32
+                        && vkGetPhysicalDeviceWin32PresentationSupportKHR(d, i)
+#endif
+                    )
                     {
                         family = i;
                         break;
@@ -2551,11 +2581,21 @@ namespace
 
         bool CreateSurface(const Rhi::NativeWindow& window)
         {
+#ifdef _WIN32
             VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
             si.hinstance = GetModuleHandleW(nullptr);
             si.hwnd = static_cast<HWND>(window.hwnd);
             if (!Check(vkCreateWin32SurfaceKHR(m_instance, &si, nullptr, &m_surface), "vkCreateWin32SurfaceKHR"))
                 return false;
+#else
+            uint64_t surface = 0;
+            if (!window.create_vulkan_surface(window.handle, m_instance, &surface))
+            {
+                LOG_GPU(ERROR, "Vulkan: the window's surface could not be made");
+                return false;
+            }
+            m_surface = reinterpret_cast<VkSurfaceKHR>(surface);
+#endif
             VkBool32 supported = VK_FALSE;
             vkGetPhysicalDeviceSurfaceSupportKHR(m_adapter, m_queue_family, m_surface, &supported);
             if (!supported)
@@ -5086,6 +5126,7 @@ namespace
         VkFormat m_surface_format = VK_FORMAT_UNDEFINED;
         bool m_swapchain_readable = false; // TRANSFER_SRC usage: --capture-output
         void* m_hwnd = nullptr;
+        Rhi::NativeWindow m_window;
 
         // Output (ChooseOutputFormat) and the present pass.
         bool m_hdr_requested = false, m_hdr = false, m_hdr_logged = false;

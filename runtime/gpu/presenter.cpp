@@ -3,6 +3,9 @@
 #include "port_config.h"
 
 #include <SDL3/SDL.h>
+#ifndef _WIN32
+#include <SDL3/SDL_vulkan.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -62,19 +65,47 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
         LOG_GPU(ERROR, "SDL_Init(VIDEO) failed: %s", SDL_GetError());
         return false;
     }
-    m_window = SDL_CreateWindow("Condemned", int(width), int(height), SDL_WINDOW_RESIZABLE);
+#ifdef _WIN32
+    constexpr SDL_WindowFlags kWindowFlags = SDL_WINDOW_RESIZABLE;
+#else
+    // Vulkan is the only backend here: SDL loads the Vulkan loader and makes the surface.
+    constexpr SDL_WindowFlags kWindowFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_VULKAN;
+#endif
+    m_window = SDL_CreateWindow("Condemned", int(width), int(height), kWindowFlags);
     if (m_window == nullptr)
     {
         LOG_GPU(ERROR, "SDL_CreateWindow failed: %s", SDL_GetError());
         return false;
     }
     Rhi::NativeWindow native;
+#ifdef _WIN32
     native.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(m_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
     if (native.hwnd == nullptr)
     {
         LOG_GPU(ERROR, "SDL window has no Win32 HWND");
         return false;
     }
+#else
+    native.handle = m_window;
+    native.vulkan_instance_extensions = [](uint32_t* count) -> const char* const* {
+        Uint32 n = 0;
+        const char* const* names = SDL_Vulkan_GetInstanceExtensions(&n);
+        *count = names != nullptr ? n : 0;
+        if (names == nullptr)
+            LOG_GPU(ERROR, "SDL_Vulkan_GetInstanceExtensions failed: %s", SDL_GetError());
+        return names;
+    };
+    native.create_vulkan_surface = [](void* window, void* instance, uint64_t* surface) -> bool {
+        VkSurfaceKHR made{};
+        if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window), static_cast<VkInstance>(instance), nullptr, &made))
+        {
+            LOG_GPU(ERROR, "SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
+            return false;
+        }
+        *surface = reinterpret_cast<uint64_t>(made);
+        return true;
+    };
+#endif
     int pixel_w = 0, pixel_h = 0;
     SDL_GetWindowSizeInPixels(m_window, &pixel_w, &pixel_h);
     Rhi::DeviceDesc desc;
@@ -89,6 +120,7 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
     desc.paper_white_nits = Port::Config::Get().paper_white;
     if (const char* base = SDL_GetBasePath(); base != nullptr)
         desc.cache_dir = std::string(base) + "shader_cache"; // next to the executable (build output, never committed)
+#ifdef _WIN32
     // graphics.ini Backend: Vulkan where it starts, else D3D12 (the default).
     if (Port::Config::Get().backend == Port::Config::GraphicsBackend::Vulkan)
     {
@@ -98,6 +130,12 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
     }
     if (m_device == nullptr)
         m_device = Rhi::CreateDevice(Rhi::Backend::D3D12, desc);
+#else
+    // Vulkan is the only backend outside Windows, whatever graphics.ini's Backend says.
+    if (Port::Config::Get().backend == Port::Config::GraphicsBackend::D3D12)
+        LOG_GPU(INFO, "Presenter: Backend = d3d12 is Windows-only; using Vulkan");
+    m_device = Rhi::CreateDevice(Rhi::Backend::Vulkan, desc);
+#endif
     if (m_device == nullptr)
         return false;
     m_overlay = std::make_unique<PerfOverlay>(*m_device);

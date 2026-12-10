@@ -1,8 +1,12 @@
 #include "host_audio.h"
 
 #include "log.h"
+#ifdef _WIN32
 #include "spatial_output.h"
 #include "xaudio2_output.h"
+#else
+#include "sdl_output.h"
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -27,6 +31,7 @@ namespace Audio
         m_muted = muted;
         m_dynamics.SetPreset(settings.dynamic_range);
 
+#ifdef _WIN32
         if (settings.output != OutputMode::XAudio2)
         {
             auto spatial = std::make_unique<SpatialOutput>();
@@ -46,6 +51,16 @@ namespace Audio
             m_backend = std::move(xaudio);
             m_backend_name = "xaudio2";
         }
+#else
+        // XAudio2 and Windows spatial audio are Windows-only: every Output setting uses SDL here.
+        if (settings.output != OutputMode::Auto)
+            LOG_AUDIO(INFO, "Output setting is Windows-only on this system: using SDL audio");
+        auto sdl = std::make_unique<SdlOutput>();
+        if (!sdl->Init())
+            return false;
+        m_backend = std::move(sdl);
+        m_backend_name = "sdl";
+#endif
         LOG_AUDIO(INFO, "Audio: %s output, dynamic range %s, volume %.2f%s, mute on focus loss %s", m_backend_name,
                   DynamicRangeName(settings.dynamic_range), static_cast<double>(settings.volume),
                   muted ? " (muted by --mute)" : "", settings.mute_on_focus_loss ? "on" : "off");

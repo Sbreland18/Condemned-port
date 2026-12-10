@@ -52,10 +52,12 @@
 
 #include <ppc_recomp_shared.h>
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <timeapi.h>
 #undef ERROR
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -91,8 +93,10 @@ PPC_FUNC(sub_8217B530)
 {
     using namespace std::chrono;
     const Port::Config& config = Port::Config::Get();
-    static bool timer_period = (timeBeginPeriod(1), true);
+#ifdef _WIN32
+    static bool timer_period = (timeBeginPeriod(1), true); // 1 ms sleeps (Linux timers are already fine-grained)
     (void)timer_period;
+#endif
     const auto entry = steady_clock::now();
     const double spent = ctx.f1.f64;
     const auto after = [&](double seconds) { return entry + duration_cast<steady_clock::duration>(duration<double>(seconds)); };

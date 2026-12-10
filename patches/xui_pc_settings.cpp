@@ -93,7 +93,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 42> g_rows = {{
+    std::array<Row, 43> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -103,6 +103,7 @@ namespace
         {kPcPage, "PC_Aspect", "AspectRatio", true, {}},
         {kPcPage, "PC_Vulkan", "Backend", false, {}}, // read at the next start (runtime/gpu/presenter.cpp)
         {kPcPage, "PC_PerfOverlay", "PerformanceOverlay", false, {}},
+        {kEffectsPage, "FX_Preset", "Preset", true, {}}, // writes other rows' settings (RefreshPages)
         {kEffectsPage, "FX_Upscaler", "Upscaler", true, {}},
         {kEffectsPage, "FX_UpscalerMode", "UpscalerMode", true, {}},
         {kEffectsPage, "FX_DynamicRes", "DynamicResolution", true, {}},
@@ -226,6 +227,11 @@ namespace
             using S = Port::Config::SubtitleSize;
             ch = {{"Normal", "normal"}, {"Large", "large"}, {"Extra large", "extra_large"}};
             current = c.subtitle_size == S::Large ? "large" : c.subtitle_size == S::ExtraLarge ? "extra_large" : "normal";
+        }
+        else if (strcmp(row.setting, "Preset") == 0)
+        {
+            ch = {{"Custom", "custom"}, {"Steam Deck", "steam_deck"}};
+            current = c.preset == Port::Config::Preset::SteamDeck ? "steam_deck" : "custom";
         }
         else if (strcmp(row.setting, "LowLatency") == 0)
         {
@@ -430,6 +436,35 @@ namespace
                   ok ? "" : " (not accepted)");
     }
 
+    // Shows the current settings in the rows of `page` and of the PC Settings page, which stays
+    // open under it (after a preset wrote them; other pages' handles may be of closed scenes). A
+    // list's items stay as they were inserted; a value not among them is left as shown.
+    void RefreshPages(const Scratch& s, Page page)
+    {
+        const Port::Config& c = Port::Config::Get();
+        g_filling = true;
+        for (Row& row : g_rows)
+        {
+            if (row.handle == 0 || (row.page != page && row.page != kPcPage))
+                continue;
+            if (row.list)
+            {
+                Row now = row;
+                const int index = BuildChoices(now, c);
+                if (index == row.shown || size_t(index) >= row.choices.size() || now.choices[size_t(index)].value != row.choices[size_t(index)].value)
+                    continue;
+                row.shown = index;
+                SelectVisible(s, row.handle, index);
+            }
+            else if (const int on = CheckValue(row, c) ? 1 : 0; on != row.shown)
+            {
+                row.shown = on;
+                s.Send(row.handle, kSetCheck, {uint32_t(on)}, 4);
+            }
+        }
+        g_filling = false;
+    }
+
     // Reads one row and applies it if it changed.
     void ReadBack(const Scratch& s, Row& row)
     {
@@ -440,6 +475,11 @@ namespace
             return;
         row.shown = value;
         Apply(row, value);
+        if (strcmp(row.setting, "Preset") == 0)
+        {
+            RefreshPages(s, row.page);
+            Port::RequestBorderless(Port::Config::Get().borderless); // as the Borderless row does
+        }
     }
 }
 

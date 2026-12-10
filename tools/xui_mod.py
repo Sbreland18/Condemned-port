@@ -612,6 +612,7 @@ PC_NOTE = None
 # The Graphics page (PC Settings > Graphics, frontEnd_PCFx.xur): the upscaler, then the game's
 # own effects, each on or off (patches/post_fx.cpp).
 FX_ROWS = [
+    ('FX_Preset', 'list', 'Preset'),
     ('FX_Upscaler', 'list', 'Upscaler'),
     ('FX_UpscalerMode', 'list', 'Upscaler mode'),
     ('FX_DynamicRes', 'list', 'Dynamic resolution'),

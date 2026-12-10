@@ -1,7 +1,11 @@
 #include "game_pause.h"
 #include "log.h"
 
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 
 #include <atomic>
 #include <chrono>

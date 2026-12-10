@@ -3,7 +3,11 @@
 
 #include "game_pause.h"
 
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 
 #include <chrono>
 #include <cstdio>

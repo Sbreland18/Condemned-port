@@ -138,6 +138,14 @@ namespace Port
         // when a level or checkpoint loads, so a change shows from the next load.
         enum class SubtitleSize : unsigned char { Normal, Large, ExtraLarge };
         SubtitleSize subtitle_size = SubtitleSize::Normal;
+        // Settings preset (Phase 6 milestone 6), graphics.ini Preset. Choosing one (PC Settings >
+        // Graphics) writes its settings once (kSteamDeckPreset in port_config.cpp); any of them
+        // can be changed afterwards. Custom changes nothing. SteamDeck: for the Steam Deck's
+        // 1280 x 800 (16:10) screen: Vulkan, borderless, the display's aspect ratio, 60 fps with
+        // VSync, AMD FSR (where the build has it) with dynamic resolution at 60 fps, the
+        // ray-traced effects off.
+        enum class Preset : unsigned char { Custom, SteamDeck };
+        Preset preset = Preset::Custom;
 
         static const Config& Get();
     };

@@ -17,6 +17,7 @@
 #include "imports.h"
 #include "kernel_objects.h"
 #include "vfs.h"
+#include "host_os.h"
 #include "log.h"
 
 #include <ppc_recomp_shared.h>
@@ -30,9 +31,12 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
-#include <windows.h>
+#include <windows.h> // ExitProcess, FILETIME (elsewhere: host_compat.h)
+#endif
+
 
 
 namespace
@@ -118,36 +122,19 @@ namespace
                        Kernel::CurrentThreadId(), in3, in4, in5, ctx.r3.u32, ctx.f1.f64);
     }
 
-    LONG CALLBACK CrashHandler(EXCEPTION_POINTERS* info)
+    // A host fault (HostOs::InstallCrashHandler): logged with the guest context, then exit 2.
+    void CrashReport(const char* kind, const void* fault, const void* rip, uint64_t rip_offset)
     {
-        const EXCEPTION_RECORD* r = info->ExceptionRecord;
-        const DWORD code = r->ExceptionCode;
-        // Only report real faults; leave C++ exceptions, debug output etc. alone.
-        if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
-            code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
-            code != EXCEPTION_PRIV_INSTRUCTION)
-            return EXCEPTION_CONTINUE_SEARCH;
-
         char what[256];
-        if (code == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2)
-        {
-            const auto* addr = reinterpret_cast<const uint8_t*>(r->ExceptionInformation[1]);
-            const char* op = r->ExceptionInformation[0] == 0 ? "read" : r->ExceptionInformation[0] == 1 ? "write" : "execute";
-            if (GuestMemory::IsGuestPointer(addr))
-                snprintf(what, sizeof(what), "Access violation (%s) at guest 0x%08X, host rip %p", op,
-                         GuestMemory::HostToGuest(addr), r->ExceptionAddress);
-            else
-                snprintf(what, sizeof(what), "Access violation (%s) at host %p (outside guest space), host rip %p", op,
-                         static_cast<const void*>(addr), r->ExceptionAddress);
-        }
+        const auto* addr = static_cast<const uint8_t*>(fault);
+        if (addr != nullptr && GuestMemory::IsGuestPointer(addr))
+            snprintf(what, sizeof(what), "%s at guest 0x%08X, host rip %p", kind, GuestMemory::HostToGuest(addr), rip);
+        else if (addr != nullptr)
+            snprintf(what, sizeof(what), "%s at host %p (outside guest space), host rip %p", kind, fault, rip);
         else
-        {
-            snprintf(what, sizeof(what), "Exception 0x%08lX at host rip %p", code, r->ExceptionAddress);
-        }
-        const auto rip = reinterpret_cast<uintptr_t>(r->ExceptionAddress);
-        const auto module = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        LOG_KERNEL(ERROR, "  host rip = exe+0x%llX (symbolize with llvm-symbolizer --obj=CondemnedHeadless.exe)",
-                   static_cast<unsigned long long>(rip - module));
+            snprintf(what, sizeof(what), "%s at host rip %p", kind, rip);
+        LOG_KERNEL(ERROR, "  host rip = exe+0x%llX (symbolize with llvm-symbolizer --obj=<the executable>)",
+                   static_cast<unsigned long long>(rip_offset));
         LogContext(what);
         Kernel::LogAllThreads();
         ExitProcess(2);
@@ -211,9 +198,10 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
         LogOpenFile(log_path.c_str());
 
     LOG_KERNEL(INFO, "%s: %s", runner_name, xex.c_str());
-    AddVectoredExceptionHandler(1, CrashHandler);
+    HostOs::InstallCrashHandler(CrashReport);
 
-    if (GetFileAttributesA(xex.c_str()) == INVALID_FILE_ATTRIBUTES)
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(xex, exists_ec))
     {
         LOG_KERNEL(ERROR, "%s not found (local game data, see docs); exiting with 77 (skip)", xex.c_str());
         return 77;
@@ -221,11 +209,10 @@ int Runner::Load(int argc, char** argv, const char* runner_name, uint32_t defaul
     Vfs::SetGameDirectory(game_dir);
     if (mods_dir.empty())
     {
-        wchar_t exe[MAX_PATH];
-        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const std::filesystem::path exe_dir = HostOs::ExecutableDir();
         std::error_code ec;
-        if (n != 0 && n < MAX_PATH && std::filesystem::is_directory(std::filesystem::path(exe).parent_path() / L"mods", ec))
-            mods_dir = std::filesystem::path(exe).parent_path() / L"mods";
+        if (!exe_dir.empty() && std::filesystem::is_directory(exe_dir / "mods", ec))
+            mods_dir = exe_dir / "mods";
     }
     Vfs::SetModsDirectory(mods_dir);
     if (!GuestMemory::Init())

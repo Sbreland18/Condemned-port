@@ -10,6 +10,7 @@
 
 #include "kernel_objects.h"
 #include "guest_memory.h"
+#include "host_os.h"
 #include "imports.h"
 #include "log.h"
 
@@ -27,9 +28,11 @@
 #include <thread>
 #include <unordered_map>
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
-#include <windows.h>
+#include <windows.h> // ExitProcess, FILETIME (elsewhere: host_compat.h)
+#endif
 
 namespace
 {
@@ -78,8 +81,8 @@ namespace
             *p = processor;
     }
     constexpr uint32_t kMinGuestStack = 256 * 1024;
-    constexpr SIZE_T kHostStackSize = 64ull * 1024 * 1024;
-    constexpr SIZE_T kMainHostStackSize = 256ull * 1024 * 1024;
+    constexpr size_t kHostStackSize = 64ull * 1024 * 1024;
+    constexpr size_t kMainHostStackSize = 256ull * 1024 * 1024;
     constexpr uint32_t X_CREATE_SUSPENDED = 0x1;
     // ExCreateThread flag 0x80: return the thread object (KTHREAD*) instead of a handle. The
     // title's GPU setup (sub_826E01B0) creates its per-CPU interpreter threads with flags
@@ -108,13 +111,13 @@ namespace
 
     struct Thread : Object
     {
-        HANDLE host = nullptr;
+        std::unique_ptr<HostOs::Thread> host;
         uint32_t id = 0;
         uint32_t entry = 0;
         uint32_t arg_r3 = 0, arg_r4 = 0;
         uint32_t stack = 0, stack_size = 0, pcr = 0;
         int suspend_count = 0;      // guarded by g_dispatch
-        int host_suspends = 0;      // SuspendThread calls on `host` not yet resumed (g_dispatch)
+        int host_suspends = 0;      // host->Suspend calls not yet resumed (g_dispatch)
         bool resume_pending = false; // resumed while running; its next self-suspend returns (g_dispatch)
         bool started = false;
         uint32_t affinity = 0, priority = 0, disable_boost = 0;
@@ -122,11 +125,6 @@ namespace
         PPCContext* ctx = nullptr;
         std::function<void(PPCContext&, uint8_t*)> host_body; // runtime-driven thread (no guest entry)
         std::string name;
-        ~Thread() override
-        {
-            if (host != nullptr)
-                CloseHandle(host);
-        }
     };
 
     std::mutex g_dispatch;
@@ -138,7 +136,7 @@ namespace
     std::unordered_map<uint32_t, std::shared_ptr<Thread>> g_threads;   // thread id -> thread
     uint32_t g_next_handle = Kernel::kFirstObjectHandle;
     std::atomic<uint32_t> g_next_thread_id{1};
-    HANDLE g_main_thread_host = nullptr; // host thread of the title's first guest thread
+    HostOs::Thread* g_main_thread_host = nullptr; // host thread of the title's first guest thread (lives in g_threads)
 
     thread_local Thread* t_thread = nullptr;
 
@@ -309,9 +307,8 @@ namespace
         g_dispatch_cv.notify_all();
     }
 
-    DWORD WINAPI HostThreadProc(LPVOID param)
+    void HostThreadProc(Thread* t)
     {
-        auto* t = static_cast<Thread*>(param);
         t_thread = t;
         {
             std::unique_lock lock(g_dispatch);
@@ -319,11 +316,10 @@ namespace
             t->started = true;
         }
         RunThreadBody(t);
-        return 0;
     }
 
     std::shared_ptr<Thread> CreateThreadObject(uint32_t entry, uint32_t r3, uint32_t r4, uint32_t stack_size,
-                                               bool suspended, SIZE_T host_stack)
+                                               bool suspended, size_t host_stack)
     {
         auto t = std::make_shared<Thread>();
         t->type = kTypeThread;
@@ -344,12 +340,10 @@ namespace
             std::lock_guard lock(g_table_mutex);
             g_threads.emplace(t->id, t);
         }
-        t->host = CreateThread(nullptr, host_stack, HostThreadProc, t.get(), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        Thread* raw = t.get();
+        t->host = HostOs::Thread::Start(host_stack, [raw] { HostThreadProc(raw); });
         if (t->host == nullptr)
-        {
-            LOG_KERNEL(ERROR, "CreateThread failed (%lu)", GetLastError());
-            return nullptr;
-        }
+            return nullptr; // logged by HostOs::Thread::Start
         return t;
     }
 
@@ -388,7 +382,7 @@ namespace Kernel
         if (t == nullptr)
             return false;
         AddHandle(t);
-        g_main_thread_host = t->host;
+        g_main_thread_host = t->host.get();
         LOG_KERNEL(INFO, "Main thread %u: entry 0x%08X, stack 0x%08X-0x%08X, r13 placeholder 0x%08X (zeroed)", t->id,
                    entry, t->stack, t->stack + t->stack_size, t->pcr);
         return true;
@@ -396,7 +390,7 @@ namespace Kernel
 
     bool WaitMainThread(uint32_t timeout_ms)
     {
-        return g_main_thread_host == nullptr || WaitForSingleObject(g_main_thread_host, timeout_ms) != WAIT_TIMEOUT;
+        return g_main_thread_host == nullptr || g_main_thread_host->Wait(timeout_ms);
     }
 
     bool RunMainThread(uint32_t entry, uint32_t timeout_ms)
@@ -639,7 +633,7 @@ PPC_FUNC(__imp__NtResumeThread)
     int previous;
     {
         // A thread that suspended itself waits on g_dispatch_cv (NtSuspendThread); one
-        // suspended by another thread was stopped with SuspendThread and is resumed here.
+        // suspended by another thread was stopped with host->Suspend and is resumed here.
         std::lock_guard lock(g_dispatch);
         previous = t->suspend_count;
         LOG_KERNEL(INFO, "NtResumeThread: thread %u (count %d -> %d) (lr=%08X)", t->id, previous,
@@ -650,7 +644,7 @@ PPC_FUNC(__imp__NtResumeThread)
             if (t->host_suspends > 0)
             {
                 t->host_suspends--;
-                ResumeThread(t->host);
+                t->host->Resume();
             }
         }
         else if (t->started && t.get() != t_thread)
@@ -719,7 +713,7 @@ PPC_FUNC(__imp__NtSuspendThread)
         log();
         if (t->started)
         {
-            SuspendThread(t->host);
+            t->host->Suspend();
             t->host_suspends++;
         }
     }
@@ -743,7 +737,7 @@ PPC_FUNC(__imp__KeDelayExecutionThread)
     IMPORT_ENTER(KeDelayExecutionThread);
     const auto deadline = Deadline(ctx.r5.u32);
     if (!deadline || *deadline <= std::chrono::steady_clock::now())
-        SwitchToThread();
+        std::this_thread::yield();
     else
         std::this_thread::sleep_until(*deadline);
     ctx.r3.u64 = X_STATUS_SUCCESS;
@@ -754,7 +748,7 @@ PPC_FUNC(__imp__NtYieldExecution)
 {
     (void)base;
     IMPORT_ENTER(NtYieldExecution);
-    SwitchToThread();
+    std::this_thread::yield();
     ctx.r3.u64 = X_STATUS_SUCCESS;
 }
 

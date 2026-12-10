@@ -24,7 +24,16 @@ namespace Rhi
 {
     struct NativeWindow
     {
-        void* hwnd = nullptr; // Win32 HWND (both backends on Windows; other systems come later)
+        void* hwnd = nullptr; // Win32 HWND (both backends on Windows)
+
+        // Other systems (Linux, Steam Deck; Phase 6 milestone 6): the windowing layer makes the
+        // Vulkan surface, so the backend needs no window-system code of its own. `handle` is the
+        // windowing layer's window; the functions are set by it (the presenter, with SDL).
+        void* handle = nullptr;
+        // The instance extensions a surface for this window needs.
+        const char* const* (*vulkan_instance_extensions)(uint32_t* count) = nullptr;
+        // Makes the surface: `instance` is a VkInstance, `surface` receives a VkSurfaceKHR.
+        bool (*create_vulkan_surface)(void* handle, void* instance, uint64_t* surface) = nullptr;
     };
 
     enum class Format : uint8_t
