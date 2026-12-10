@@ -1,20 +1,51 @@
-// Windows display queries for the D3D12 backend that need wingdi.h (DisplayConfig), kept out of
-// d3d12_device.cpp, which builds with NOGDI (wingdi.h's ERROR collides with LogSeverity::ERROR).
+// Windows display queries for the RHI backends (display_info.h). Kept in their own file because
+// they need wingdi.h (DisplayConfig), and the backends build with NOGDI (wingdi.h's ERROR
+// collides with LogSeverity::ERROR).
 
-#include "d3d12_backend.h"
+#include "display_info.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
 
 #include <cwchar>
 #include <vector>
 
 namespace Rhi
 {
-    // The "SDR content brightness" Windows uses for SDR apps on an HDR display (Settings >
-    // Display > HDR), in nits, for the display whose GDI name is gdi_name (DXGI_OUTPUT_DESC1::
-    // DeviceName, e.g. \\.\DISPLAY1). 0 if it cannot be read.
+    DisplayHdrInfo QueryWindowDisplay(void* hwnd)
+    {
+        using Microsoft::WRL::ComPtr;
+        DisplayHdrInfo info;
+        const HMONITOR monitor = MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTOPRIMARY);
+        ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+            return info;
+        ComPtr<IDXGIAdapter1> adapter;
+        for (UINT a = 0; factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++)
+        {
+            ComPtr<IDXGIOutput> output;
+            for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++)
+            {
+                ComPtr<IDXGIOutput6> output6;
+                DXGI_OUTPUT_DESC1 desc{};
+                if (FAILED(output.As(&output6)) || FAILED(output6->GetDesc1(&desc)) || desc.Monitor != monitor)
+                    continue;
+                info.found = true;
+                info.hdr_mode = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                info.max_nits = desc.MaxLuminance;
+                info.max_full_frame_nits = desc.MaxFullFrameLuminance;
+                info.gdi_name = desc.DeviceName;
+                for (const wchar_t* c = desc.DeviceName; *c != 0; ++c)
+                    info.name += *c < 128 ? char(*c) : '?';
+                return info;
+            }
+        }
+        return info;
+    }
+
     float SdrWhiteLevelNits(const wchar_t* gdi_name)
     {
         UINT32 path_count = 0, mode_count = 0;

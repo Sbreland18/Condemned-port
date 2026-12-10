@@ -111,11 +111,17 @@ if(CONDEMNED_RHI_D3D12)
     target_link_libraries(CondemnedImGuiD3D12 PUBLIC CondemnedImGui PRIVATE d3d12 dxgi)
     target_compile_options(CondemnedImGuiD3D12 PRIVATE -w)
 
-    # D3D12 RHI backend: the only target that includes D3D12/DXGI headers or links their
-    # libraries (CLAUDE.md §2, RHI boundary). A Vulkan backend would be a sibling target.
+    # Windows display queries both backends use (gpu/display_info.h): the HDR state of the
+    # window's display through DXGI's outputs, and the SDR content brightness (DisplayConfig).
+    # OS display state, not graphics API calls.
+    add_library(CondemnedDisplayInfo STATIC gpu/display_info_win32.cpp)
+    target_include_directories(CondemnedDisplayInfo PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    target_link_libraries(CondemnedDisplayInfo PRIVATE dxgi)
+
+    # D3D12 RHI backend: the only target that includes D3D12 headers or links D3D12 (CLAUDE.md
+    # §2, RHI boundary); the Vulkan backend is its sibling below.
     add_library(CondemnedGpuD3D12 STATIC
         gpu/d3d12/d3d12_device.cpp
-        gpu/d3d12/display_info.cpp
         gpu/d3d12/d3d12_shader_compiler.cpp
         gpu/d3d12/d3d12_upscaler_fsr.cpp
         gpu/d3d12/d3d12_ray_regeneration.cpp
@@ -192,7 +198,7 @@ if(CONDEMNED_RHI_D3D12)
     endif()
     target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
-    target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel CondemnedImGuiD3D12 d3d12 dxgi dxguid)
+    target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel CondemnedImGuiD3D12 CondemnedDisplayInfo d3d12 dxgi dxguid)
 
     # Vulkan RHI backend (Phase 6, docs/phase6-vulkan.md): the only target that will include
     # Vulkan headers. The loader (vulkan-1.dll) comes with the GPU driver and is loaded at run time.
@@ -206,6 +212,14 @@ if(CONDEMNED_RHI_D3D12)
         target_include_directories(CondemnedGpuVulkan SYSTEM PRIVATE "${VULKAN_SDK_DIR}/headers/include" "${VULKAN_SDK_DIR}/volk"
                                                                "${VULKAN_SDK_DIR}/vma/include"
                                                                "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc")
+        # Dear ImGui's Vulkan backend (the overlay), with its functions from volk.
+        add_library(CondemnedImGuiVulkan STATIC "${IMGUI_DIR}/backends/imgui_impl_vulkan.cpp")
+        target_include_directories(CondemnedImGuiVulkan SYSTEM PUBLIC "${IMGUI_DIR}/backends" "${VULKAN_SDK_DIR}/headers/include"
+                                                                 "${VULKAN_SDK_DIR}/volk")
+        target_compile_definitions(CondemnedImGuiVulkan PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
+        target_link_libraries(CondemnedImGuiVulkan PUBLIC CondemnedImGui)
+        target_compile_options(CondemnedImGuiVulkan PRIVATE -w)
+        target_link_libraries(CondemnedGpuVulkan PRIVATE CondemnedImGuiVulkan CondemnedDisplayInfo)
         message(STATUS "Vulkan backend: Vulkan-Headers, volk and VMA found")
     else()
         add_library(CondemnedGpuVulkan STATIC gpu/vulkan/vulkan_missing.cpp)
@@ -357,9 +371,9 @@ if(CONDEMNED_RHI_D3D12)
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${STREAMLINE_DLL_PATHS} "$<TARGET_FILE_DIR:Condemned>")
     endif()
 
-    # Present-pass shaders (SDR and HDR10) compile; uses the dxcompiler.dll copied above.
+    # Present-pass shaders (SDR and HDR10) compile, to DXIL and SPIR-V; uses the dxcompiler.dll copied above.
     add_executable(PresentShaderTest gpu/present_shader_test.cpp)
-    target_link_libraries(PresentShaderTest PRIVATE CondemnedGpuD3D12 CondemnedKernel)
+    target_link_libraries(PresentShaderTest PRIVATE CondemnedGpuD3D12 CondemnedGpuVulkan CondemnedKernel)
     target_include_directories(PresentShaderTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     add_dependencies(PresentShaderTest Condemned)
     add_test(NAME present_shaders COMMAND PresentShaderTest WORKING_DIRECTORY "$<TARGET_FILE_DIR:Condemned>")

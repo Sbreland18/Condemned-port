@@ -12,3 +12,10 @@ std::unique_ptr<Rhi::Device> Rhi::CreateVulkanDevice(const DeviceDesc& desc)
                    "tools/fetch_sdks.py and rebuild)");
     return nullptr;
 }
+
+bool Rhi::CompileVulkanPresentShaders(std::string& error, bool& built)
+{
+    error.clear();
+    built = false;
+    return true;
+}

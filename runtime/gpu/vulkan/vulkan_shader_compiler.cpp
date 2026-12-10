@@ -16,8 +16,10 @@
 // that carry them), which drivers need not know. CreatePipeline then places vertex element
 // TEXCOORDn at location n.
 
+#include "vulkan_backend.h"
 #include "vulkan_common.h"
 #include "log.h"
+#include "present_shaders.h"
 
 #include <objidl.h> // IStream, excluded by WIN32_LEAN_AND_MEAN
 #include <dxcapi.h>
@@ -228,4 +230,17 @@ bool Rhi::Vulkan::CompileSpirv(const std::string& hlsl, const wchar_t* profile, 
     const auto* p = static_cast<const uint8_t*>(object->GetBufferPointer());
     spirv.assign(p, p + object->GetBufferSize());
     return !graphics || LinkBySemantic(spirv, error);
+}
+
+bool Rhi::CompileVulkanPresentShaders(std::string& error, bool& built)
+{
+    built = true;
+    using namespace Rhi::PresentShaders;
+    const std::string common = kBlitCommon;
+    std::vector<uint8_t> spirv;
+    return Rhi::Vulkan::CompileSpirv(common + kBlitVertex, L"vs_6_0", spirv, error) &&
+           Rhi::Vulkan::CompileSpirv(common + kBlitPixel, L"ps_6_0", spirv, error) &&
+           Rhi::Vulkan::CompileSpirv(common + kPq + kBlitPixelHdr, L"ps_6_0", spirv, error) &&
+           Rhi::Vulkan::CompileSpirv(common + kOverlayPixel, L"ps_6_0", spirv, error) &&
+           Rhi::Vulkan::CompileSpirv(common + kPq + kOverlayPixelHdr, L"ps_6_0", spirv, error);
 }

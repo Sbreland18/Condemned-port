@@ -15,7 +15,7 @@ D3D12 stays the default and must keep working. `ctest` stays green.
 | 0. RHI audit, `Backend` switch, backend skeleton, this plan | Done |
 | 1. Device, swap chain, a cleared window | Done (see "Verification of milestone 1") |
 | 2. Raster: textures, buffers, pipelines, the title's shaders as SPIR-V | Done (see "Verification of milestone 2") |
-| 3. Present pass, HDR10, ImGui overlay, PIX-style markers | — |
+| 3. Present pass, HDR10, ImGui overlay, PIX-style markers | Done (see "Verification of milestone 3") |
 | 4. Compute, ray queries, acceleration structures, stream output (Phase 5 on Vulkan) | — |
 | 5. Pipeline cache, upscalers and low latency where their SDKs have Vulkan | — |
 | 6. Linux / Steam Deck build | — |
@@ -29,10 +29,11 @@ With `vulkan`, `presenter.cpp` asks for a Vulkan device first. If that fails, it
 creates the D3D12 device. A build without the Vulkan headers (`tools/fetch_sdks.py` not run)
 has only the entry point, which logs that, and the game runs on D3D12.
 
-Since milestone 2 the Vulkan backend draws the menus and the levels as D3D12 does. What it
-does not have yet (logged where it applies): HDR10 output (the swap chain is SDR), the ray-traced
-effects and the upscalers (they stay off, as on a GPU without them), `--capture-output`, the
-overlay, and a shader disk cache.
+Since milestone 2 the Vulkan backend draws the menus and the levels as D3D12 does; since
+milestone 3 it presents them as D3D12 does too (SDR or HDR10, the colour filters, the
+performance overlay, `--capture-output`). What it does not have yet (logged where it applies):
+the ray-traced effects and the upscalers (they stay off, as on a GPU without them), low latency,
+and a shader disk cache.
 
 **PC Settings row:** "Vulkan API (restart)", a checkbox on the PC Settings page
 (`patches/xui_pc_settings.cpp`, `tools/xui_mod.py`). Ticked writes `Backend = vulkan`, unticked
@@ -242,7 +243,7 @@ the headers).
   textures; clears of textures that are not render targets (or depth-stencil) do nothing; a
   draw with an empty scissor rectangle or no target is skipped.
 - **Logged, for later milestones:** stream-output pipelines (the ray-tracing scene capture,
-  milestone 4), HDR10 and `--capture-output` (milestone 3). The startup shader prebuild counts
+  milestone 4), HDR10 and `--capture-output` (both done in milestone 3). The startup shader prebuild counts
   every shader as "already cached" on Vulkan: it has no disk cache yet (milestone 5), so
   nothing is compiled ahead and shaders compile when first drawn.
 
@@ -258,8 +259,9 @@ All runs used a scratch config and save folder (`mousetest2.ps1`), never the pla
   settings (`build\vkgav.log`).
 - **Same picture as D3D12.** The first comparison looked darker on Vulkan everywhere, HUD
   included. The cause: the scratch config has `HDR = on`, so D3D12 presented HDR10 at 240-nit
-  paper white while Vulkan presents SDR. With `HDR = off` on D3D12 (`build\dxg5.log`, debug layer
-  clean), screenshots of the same moment 120 s into the level: mean brightness of the whole
+  paper white while Vulkan presented SDR. With `HDR = off` on D3D12 (`build\dxg5.log`; the D3D12
+  debug layer reported no errors, only its performance warning ID 820, see "Verification of
+  milestone 3"), screenshots of the same moment 120 s into the level: mean brightness of the whole
   frame 29.73 (Vulkan) and 29.85 (D3D12), health bar 40.4 and 40.4, the left wall 18.07 and
   18.09. At 175 s they differ only where the police light flashes, which is not in step.
 - **Menus on Vulkan:** title, main menu, Options, PC Settings, Graphics and Ray tracing pages
@@ -267,7 +269,83 @@ All runs used a scratch config and save folder (`mousetest2.ps1`), never the pla
 - **The row:** with `Backend = vulkan` the box shows ticked; Enter on it logged
   "PC Settings: PC_Vulkan -> off" and the scratch `graphics.ini` then said `Backend = d3d12`.
 - **ctest:** 9 of 9.
-- **Not checked yet:** resizing and minimizing on Vulkan, `ReadTexture`, AMD and Intel GPUs.
+- **Not checked yet:** resizing and minimizing on Vulkan, `ReadTexture`, AMD and Intel GPUs
+  (the first two were checked in milestone 3).
+
+## Milestone 3: what the backend does
+
+- **Shared with D3D12:** the present pass's HLSL moved from `d3d12_device.cpp` to
+  `runtime/gpu/present_shaders.h`, and each backend compiles it (DXIL, SPIR-V), so both put the
+  same picture on the screen. The Windows display query (is the window's display in HDR mode, its
+  peak, Windows' SDR content brightness) moved from `d3d12/display_info.cpp` to
+  `runtime/gpu/display_info_win32.cpp` (`display_info.h`, library `CondemnedDisplayInfo`): it
+  asks the OS (DXGI outputs, DisplayConfig), not a graphics API. The D3D12 backend's own code
+  is otherwise unchanged.
+- **Present pass:** the swap-chain image is cleared black and the presented texture drawn into
+  it with its aspect kept (a full-screen triangle with the linear-clamp sampler, as on D3D12;
+  it replaced milestone 1's transfer blit). The colour matrix (`SetColorMatrix`, the colour-blind
+  filters) is applied there in linear light. Marker "Present", with "Overlay" inside it.
+- **HDR10:** chosen as on D3D12 (`ChooseOutputFormat`): when `HDR = on` and the window's display
+  is in HDR mode, with the same automatic paper white and peak. The swap chain is then
+  A2B10G10R10 in `VK_COLOR_SPACE_HDR10_ST2084_EXT` (instance extension
+  `VK_EXT_swapchain_colorspace`), and the mastering metadata D3D12 sets is set through
+  `VK_EXT_hdr_metadata` when the driver has it. Without the extension or the surface format it
+  logs why and presents SDR. SDR is R8G8B8A8 as on D3D12 (B8G8R8A8 if the surface lacks it).
+- **Overlay:** Dear ImGui's Vulkan backend (`imgui_impl_vulkan.cpp`, built as
+  `CondemnedImGuiVulkan` with its functions from volk) draws into an R8G8B8A8 target with
+  dynamic rendering; the present pass blends it over the picture with the D3D12 backend's
+  shaders (HDR10: at paper white).
+- **`--capture-output`:** the back buffer is copied to host memory after the present pass and
+  written in the same "BBUF" format, with the DXGI number of the swap chain's format (24 for
+  HDR10, 28 for R8G8B8A8, 87 for B8G8R8A8), so `tools/bbuf.py` reads it unchanged.
+- **GPU frame time** (`GpuFrameMs`, used by dynamic resolution): timestamps at the start and end
+  of each frame's command buffer, read when the frame slot is reused, as on D3D12.
+- **Video memory** (`QueryVideoMemory`, the overlay's VRAM line): `VK_EXT_memory_budget` through
+  VMA, summed over the device-local heaps; the driver's count for the process. It reads higher
+  than D3D12's: about 480 MB in level 1 on Vulkan (with the validation layer on) against about
+  250 MB on D3D12. Likely, not measured: with resizable BAR (this GPU's two heaps) VMA puts the
+  host-written upload memory in device-local memory, which D3D12 keeps in system memory. Without
+  the extension it reports nothing, and the overlay leaves the line out.
+- **`present_shaders` test:** now also compiles the five present shaders to SPIR-V.
+
+## Verification of milestone 3
+
+All runs used a scratch config and save folder (`mousetest2.ps1`), never the player's own. The
+display: a 1728x720 window on an HDR display (Windows HDR on, 418 nits peak, SDR content
+brightness 240 nits).
+
+- **Build:** clean, with no new warnings (`build\b409.log`).
+- **HDR10 on Vulkan** (`Backend = vulkan`, `HDR = on`, `PerformanceOverlay = on`,
+  `--gpu-validation`, New Game into the alley, 215 s, `build\vkm3b.log`): "Vulkan: display
+  \\.\DISPLAY1: HDR mode, 418 nits peak", "paper white auto: 240 nits", "peak brightness auto:
+  418 nits", "HDR10 output: ... A2B10G10R10_UNORM ... metadata set"; 87 shaders, 0 failed; **0
+  validation messages**. (The first run found two validation errors of mine, fixed: the timestamp
+  pool was made after the first frame opened, and the present pipelines declared a dynamic
+  vertex stride that Dear ImGui's pipeline resets.)
+- **Against D3D12** (the same run on D3D12, `build\dxm3.log`), back-buffer captures read with
+  `tools/bbuf.py`, 160 s in, the same view of the alley: mean 4.2 nits (Vulkan) and 3.9 (D3D12),
+  99th percentile 81.9 and 81.6, 99.9th 240 and 240, maximum 416.4 and 416.4, 0.004% of pixels
+  above 80% of peak on both, none outside Rec.709. The difference is the police light, which
+  flashes red or blue and is not in step. (At 100 s the two runs were at different shots of the
+  opening scene, so those captures are not comparable.)
+- **Colour filter** (`ColorFilter = deuteranopia`, `HDR = off`, the main menu): mean RGB of the
+  frame 62.91 / 52.63 / 45.53 on both backends.
+- **Overlay:** drawn on Vulkan in SDR and HDR10 (screenshots), with frame times, lows and VRAM.
+- **GPU frame time:** a temporary log (removed before the commit) showed 0.14-0.37 ms per frame
+  in the main menu, updated every frame.
+- **Resize, minimize, restore** (`build\vkresize.log`; a helper resized the window to
+  1200x900, minimized and restored it): swap chain remade at 1184x861, the picture fitted with its
+  aspect kept, the overlay at the new size, 0 validation messages.
+- **`ReadTexture`** (`--check-frame 300`): the same result as D3D12, 18,634 distinct colours and
+  18.2% lit. The check wants 20%, so both exit 6 on that dark frame: a property of the frame,
+  not of the backend.
+- **D3D12 debug layer:** no errors. It does report performance warning ID 820 ("clear values do
+  not match those passed to resource creation") a few times per run. It predates this
+  milestone (5 times in milestone 2's `build\dxg5.log` too) and comes from the D3D12 backend's
+  clears: a slower clear, not a wrong picture.
+- **ctest:** 9 of 9.
+- **Not checked yet:** AMD and Intel GPUs; Vulkan on a display in SDR mode (this one stays in HDR
+  mode; the SDR path ran with `HDR = off`).
 
 ## Verification of milestone 1
 

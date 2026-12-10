@@ -2,11 +2,12 @@
 // behind the same Rhi::Device interface. CondemnedGpuVulkan is the only target that includes
 // Vulkan headers (CLAUDE.md §2, RHI boundary).
 //
-// Milestones 1 and 2 (this file so far): instance (validation layer with --gpu-validation, built
+// Milestones 1 to 3 (this file so far): instance (validation layer with --gpu-validation, built
 // by tools/build_vulkan_layers.py), adapter choice, device, Win32 surface, swap chain, frames in
 // flight, textures and buffers (Vulkan Memory Allocator) with their uploads, clears, copies,
 // read-back, debug labels; raster pipelines, bindless texture views and samplers, constants and
-// draws; the present (the frame scaled into the window, aspect kept).
+// draws; the present pass (present_shaders.h, as the D3D12 backend's: SDR or HDR10, the colour
+// matrix), the Dear ImGui overlay, --capture-output, GPU frame time and video memory.
 //
 // Binding model (as the D3D12 backend's root signature; xenos_shader_common.h):
 //   set 0-2  bindless 2D / 3D / cube texture views (t0 space0-2), one index space for all three
@@ -18,14 +19,21 @@
 
 #include "vulkan_backend.h"
 #include "vulkan_common.h"
+#include "display_info.h"
 #include "log.h"
+#include "present_shaders.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <unordered_set>
+
+#include <imgui.h>
+#include <imgui_impl_vulkan.h>
 
 namespace
 {
@@ -36,6 +44,7 @@ namespace
     constexpr uint32_t kBindlessViews = 65536;     // as the D3D12 backend's view heap, within the device's limits
     constexpr uint32_t kSamplerCount = 256;        // as the D3D12 backend's sampler heap
     constexpr uint32_t kPushConstantBytes = 24;    // three buffer addresses (xenos_shader_common.h PushConstants)
+    constexpr VkFormat kOverlayFormat = VK_FORMAT_R8G8B8A8_UNORM; // Dear ImGui's target (Rhi R8G8B8A8_UNORM)
 
     bool Check(VkResult result, const char* what)
     {
@@ -219,6 +228,7 @@ namespace
         VkCommandBuffer commands = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore acquired = VK_NULL_HANDLE;
+        bool timed = false; // its start and end timestamps were written (GpuFrameMs)
         std::vector<StagingChunk> staging;
         size_t staging_chunk = 0;
         VkDeviceSize staging_offset = 0;
@@ -278,6 +288,10 @@ namespace
         {
             m_width = desc.width;
             m_height = desc.height;
+            m_hwnd = desc.window.hwnd;
+            m_hdr_requested = desc.hdr;
+            m_peak = desc.peak_nits;
+            m_paper_white = desc.paper_white_nits; // 0: Windows' SDR content brightness (ChooseOutputFormat)
             if (!Check(volkInitialize(), "volkInitialize (vulkan-1.dll)"))
                 return false;
             const uint32_t loader_version = volkGetInstanceVersion();
@@ -290,12 +304,15 @@ namespace
             if (!CreateInstance(desc.validation || desc.gpu_based_validation, desc.gpu_based_validation) || !ChooseAdapter() ||
                 !CreateDevice() || !CreateSurface(desc.window) || !CreateFrames() || !CreateBindings())
                 return false;
-            if (desc.hdr)
-                LOG_GPU(WARN, "Vulkan: HDR10 output comes with milestone 3 (docs/phase6-vulkan.md); the swap chain is SDR");
+            CreateFrameTimer(); // optional (GpuFrameMs then reports 0); before the first frame opens
+            ChooseOutputFormat();
             if (!CreateSwapchain())
                 return false;
             m_self = std::make_shared<VulkanDevice*>(this);
-            return CreateDefaults();
+            if (!CreateDefaults())
+                return false;
+            m_linear_clamp = SamplerIndex(Rhi::SamplerDesc{});
+            return true;
         }
 
         std::string AdapterName() const override { return m_adapter_name; }
@@ -335,42 +352,14 @@ namespace
             }
             VkCommandBuffer cb = f.commands;
             if (image != UINT32_MAX)
-            {
-                PushMarker("Present");
-                VkImage target = m_swapchain_images[image];
-                ImageBarrier(target, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                             VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
-                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                vkCmdClearColorImage(cb, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-                if (present != nullptr && present->Width() != 0 && present->Height() != 0)
-                {
-                    auto& src = static_cast<VulkanTexture&>(*present);
-                    // Fit with the aspect ratio kept (as the D3D12 present pass).
-                    const float sx = float(m_extent.width) / float(src.desc.width), sy = float(m_extent.height) / float(src.desc.height);
-                    const float s = std::min(sx, sy);
-                    const int32_t w = std::max(1, int32_t(float(src.desc.width) * s)), h = std::max(1, int32_t(float(src.desc.height) * s));
-                    const int32_t x = (int32_t(m_extent.width) - w) / 2, y = (int32_t(m_extent.height) - h) / 2;
-                    ImageBarrier(target, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                    Use(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-                    VkImageBlit blit{};
-                    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                    blit.srcOffsets[1] = {int32_t(src.desc.width), int32_t(src.desc.height), 1};
-                    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                    blit.dstOffsets[0] = {x, y, 0};
-                    blit.dstOffsets[1] = {x + w, y + h, 1};
-                    vkCmdBlitImage(cb, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                                   &blit, VK_FILTER_LINEAR);
-                }
-                ImageBarrier(target, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE,
-                             VK_ACCESS_2_NONE);
-                PopMarker();
-            }
+                RecordPresent(image, present);
+            m_overlay_data = nullptr;
             PopMarker(); // "Frame"
+            if (m_timestamps != VK_NULL_HANDLE)
+            {
+                vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_timestamps, m_frame_slot * 2 + 1);
+                f.timed = true;
+            }
             if (!Check(vkEndCommandBuffer(cb), "vkEndCommandBuffer"))
                 return false;
             m_open = false;
@@ -402,6 +391,8 @@ namespace
             }
             if (!Check(submitted, "vkQueueSubmit2"))
                 return false;
+            if (m_capture.buffer != VK_NULL_HANDLE)
+                WriteCapture(f);
             m_frame_slot = (m_frame_slot + 1) % kFramesInFlight;
             if (image == UINT32_MAX)
                 return true; // nothing to present (minimized, or the swap chain is being remade)
@@ -468,10 +459,86 @@ namespace
             return ok;
         }
 
-        void CaptureNextPresent(const std::string& path) override
+        void CaptureNextPresent(const std::string& path) override { m_capture_path = path; }
+
+        // Colour transform of the presented picture (the colour-blind filters), as on D3D12:
+        // three rows of four, the first row's w = 1 when set.
+        void SetColorMatrix(const float* matrix) override
         {
-            LOG_GPU(ERROR, "Vulkan: --capture-output (%s) comes with milestone 3 (docs/phase6-vulkan.md); nothing is written",
-                    path.c_str());
+            std::memset(m_color, 0, sizeof(m_color));
+            if (matrix == nullptr)
+                return;
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++)
+                    m_color[r * 4 + c] = matrix[r * 3 + c];
+            m_color[3] = 1.0f;
+        }
+
+        // ---- Overlay (Dear ImGui's Vulkan backend) -----------------------------------------
+        // ImGui draws into m_overlay_target (R8G8B8A8, its own pipeline and descriptor pool,
+        // dynamic rendering); the present pass then blends the target over the picture with
+        // kOverlayPixel / kOverlayPixelHdr, as the D3D12 backend does.
+
+        bool InitOverlay() override
+        {
+            if (m_overlay_ready)
+                return true;
+            ImGui_ImplVulkan_InitInfo info{};
+            info.ApiVersion = VK_API_VERSION_1_3;
+            info.Instance = m_instance;
+            info.PhysicalDevice = m_adapter;
+            info.Device = m_device;
+            info.QueueFamily = m_queue_family;
+            info.Queue = m_queue;
+            info.DescriptorPoolSize = 16; // the font atlas and a few more (ImGui's minimum is 8)
+            info.MinImageCount = 2;
+            info.ImageCount = kFramesInFlight;
+            info.UseDynamicRendering = true;
+            info.PipelineInfoMain.PipelineRenderingCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+            info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &kOverlayFormat;
+            info.CheckVkResultFn = [](VkResult r) {
+                if (r < 0)
+                    LOG_GPU(ERROR, "Vulkan: Dear ImGui's Vulkan backend: VkResult %d", int(r));
+            };
+            if (!ImGui_ImplVulkan_Init(&info))
+            {
+                LOG_GPU(ERROR, "Vulkan: Dear ImGui Vulkan backend initialisation failed; no overlay");
+                return false;
+            }
+            m_overlay_ready = true;
+            return true;
+        }
+
+        void BeginOverlayFrame() override
+        {
+            if (!m_overlay_ready)
+                return;
+            ImGui_ImplVulkan_NewFrame();
+            ImGui::GetIO().DisplaySize = ImVec2(float(m_width), float(m_height));
+        }
+
+        void SetOverlay(ImDrawData* draw_data) override { m_overlay_data = m_overlay_ready ? draw_data : nullptr; }
+
+        // ---- Measurements ------------------------------------------------------------------
+
+        float GpuFrameMs() const override { return m_gpu_frame_ms.load(); }
+
+        // This process's use of the GPU's own memory and the budget the driver gives it
+        // (VK_EXT_memory_budget through VMA), over the device-local heaps.
+        bool QueryVideoMemory(uint64_t& used, uint64_t& budget) override
+        {
+            if (!m_memory_budget || m_allocator == VK_NULL_HANDLE)
+                return false;
+            VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+            vmaGetHeapBudgets(m_allocator, budgets);
+            const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+            vmaGetMemoryProperties(m_allocator, &mp);
+            used = budget = 0;
+            for (uint32_t i = 0; i < mp->memoryHeapCount; ++i)
+                if (mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                    used += budgets[i].usage, budget += budgets[i].budget;
+            return budget != 0;
         }
 
         // Debug labels (VK_EXT_debug_utils): RenderDoc and Nsight show them as PIX shows the D3D12
@@ -517,6 +584,12 @@ namespace
         }
 
         std::unique_ptr<Rhi::Pipeline> CreatePipeline(const Rhi::PipelineDesc& desc) override
+        {
+            return CreatePipelineFor(desc, ToVk(desc.color_format));
+        }
+
+        // color0: the first target's format (the present pass's pipelines use the swap chain's).
+        std::unique_ptr<Rhi::Pipeline> CreatePipelineFor(const Rhi::PipelineDesc& desc, VkFormat color0)
         {
             if (desc.stream_output)
             {
@@ -639,10 +712,12 @@ namespace
             const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                               VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
             VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-            dy.dynamicStateCount = uint32_t(std::size(dynamic));
+            // Without vertex buffers (the present pass's full-screen triangles) there are no strides
+            // to set: their draws can follow Dear ImGui's pipeline, which resets that state.
+            dy.dynamicStateCount = uint32_t(std::size(dynamic)) - (bindings.empty() ? 1 : 0);
             dy.pDynamicStates = dynamic;
 
-            const VkFormat colors[2] = {ToVk(desc.color_format), ToVk(desc.second_format)};
+            const VkFormat colors[2] = {color0, ToVk(desc.second_format)};
             VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
             ri.colorAttachmentCount = second ? 2 : 1;
             ri.pColorAttachmentFormats = colors;
@@ -1165,6 +1240,9 @@ namespace
             m_debug_utils = has(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
             if (m_debug_utils)
                 extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            m_colorspace_ext = has(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME); // HDR10's colour space
+            if (m_colorspace_ext)
+                extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
             std::vector<const char*> layers;
             bool validation_on = false;
@@ -1279,9 +1357,12 @@ namespace
                     m_adapter_name = p.deviceName;
                     m_api_version = p.apiVersion;
                     m_driver_version = p.driverVersion;
-                    m_maintenance5 = std::any_of(exts.begin(), exts.end(), [](const VkExtensionProperties& e) {
-                        return std::strcmp(e.extensionName, VK_KHR_MAINTENANCE_5_EXTENSION_NAME) == 0;
-                    });
+                    auto has_ext = [&](const char* name) {
+                        return std::any_of(exts.begin(), exts.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+                    };
+                    m_maintenance5 = has_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+                    m_hdr_metadata = has_ext(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+                    m_memory_budget = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
                 }
             }
             if (m_adapter == VK_NULL_HANDLE)
@@ -1363,6 +1444,10 @@ namespace
             std::vector<const char*> extensions = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
             if (m_maintenance5)
                 extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+            if (m_hdr_metadata) // HDR10 mastering metadata (optional, as on D3D12)
+                extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+            if (m_memory_budget) // this process's video memory and its budget (QueryVideoMemory)
+                extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
             ci.pNext = &enable;
             ci.queueCreateInfoCount = 1;
@@ -1394,7 +1479,7 @@ namespace
             functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
             functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
             VmaAllocatorCreateInfo ai{};
-            ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+            ai.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT | (m_memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
             ai.vulkanApiVersion = VK_API_VERSION_1_3;
             ai.physicalDevice = m_adapter;
             ai.device = m_device;
@@ -1554,8 +1639,75 @@ namespace
             return SamplerIndex(point) == 0;
         }
 
+        // HDR10 when requested and the display that holds the window is in HDR mode (Windows HDR
+        // on), as the D3D12 backend chooses: paper white 0 = Windows' SDR content brightness for
+        // that display (200 if unreadable); peak 0 = the display's reported peak, at most
+        // kAutoPeakRatio x paper white (the picture is SDR-mastered). Logs the choice. The swap
+        // chain then looks for an HDR10 surface format (CreateSwapchain).
+        void ChooseOutputFormat()
+        {
+            m_hdr = false;
+            if (!m_hdr_requested)
+                return;
+            const Rhi::DisplayHdrInfo display = Rhi::QueryWindowDisplay(m_hwnd);
+            if (!display.found)
+            {
+                LOG_GPU(WARN, "Vulkan: HDR requested but the window's display was not found; presenting SDR");
+                return;
+            }
+            LOG_GPU(INFO, "Vulkan: display %s: %s, %.0f nits peak, %.0f nits full-frame", display.name.c_str(),
+                    display.hdr_mode ? "HDR mode" : "SDR mode (Windows HDR off)", double(display.max_nits),
+                    double(display.max_full_frame_nits));
+            if (!display.hdr_mode)
+            {
+                LOG_GPU(WARN, "Vulkan: HDR requested but the display is not in HDR mode; presenting SDR");
+                return;
+            }
+            if (!m_colorspace_ext)
+            {
+                LOG_GPU(WARN, "Vulkan: HDR requested but the driver has no VK_EXT_swapchain_colorspace; presenting SDR");
+                return;
+            }
+            if (m_paper_white <= 0.0f)
+            {
+                const float windows = Rhi::SdrWhiteLevelNits(display.gdi_name.c_str());
+                m_paper_white = windows >= 80.0f ? windows : 200.0f;
+                LOG_GPU(INFO, "Vulkan: paper white auto: %.0f nits (%s)", double(m_paper_white),
+                        windows >= 80.0f ? "Windows SDR content brightness" : "SDR content brightness unknown; default");
+            }
+            if (m_peak <= 0.0f)
+            {
+                constexpr float kAutoPeakRatio = 4.0f;
+                const float peak = display.max_nits > 0.0f ? display.max_nits : 1000.0f;
+                m_peak = std::min(peak, kAutoPeakRatio * m_paper_white);
+                LOG_GPU(INFO, "Vulkan: peak brightness auto: %.0f nits (display %.0f, at most %.0fx paper white)", double(m_peak),
+                        double(peak), double(kAutoPeakRatio));
+            }
+            m_peak = std::max(m_peak, m_paper_white);
+            m_hdr = true;
+        }
+
+        // HDR10 mastering metadata (VK_EXT_hdr_metadata), the values the D3D12 backend sets:
+        // Rec.2020 primaries, D65 white, the peak as the mastering and content maximum, paper
+        // white as the frame-average maximum.
+        void SetHdrMetadata()
+        {
+            VkHdrMetadataEXT md{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+            md.displayPrimaryRed = {0.708f, 0.292f};
+            md.displayPrimaryGreen = {0.170f, 0.797f};
+            md.displayPrimaryBlue = {0.131f, 0.046f};
+            md.whitePoint = {0.3127f, 0.3290f};
+            md.maxLuminance = m_peak;
+            md.minLuminance = 0.0001f;
+            md.maxContentLightLevel = std::min(m_peak, 10000.0f);
+            md.maxFrameAverageLightLevel = std::min(m_paper_white, 10000.0f);
+            vkSetHdrMetadataEXT(m_device, 1, &m_swapchain, &md);
+        }
+
         // (Re)create the swap chain for the window's size and the VSync setting: FIFO with VSync;
         // without it IMMEDIATE (tearing, as D3D12's ALLOW_TEARING), else MAILBOX, else FIFO.
+        // Format: HDR10 (A2B10G10R10, ST.2084) when ChooseOutputFormat chose it, else R8G8B8A8 as
+        // the D3D12 backend's back buffer (B8G8R8A8 if the surface has no R8G8B8A8).
         // The caller has waited for the GPU. A minimized window (extent 0) has none until restored.
         bool CreateSwapchain()
         {
@@ -1581,17 +1733,28 @@ namespace
                 LOG_GPU(ERROR, "Vulkan: the window's surface offers no formats");
                 return false;
             }
+            auto find = [&](VkFormat wanted, VkColorSpaceKHR space) {
+                return std::find_if(formats.begin(), formats.end(),
+                                    [&](const VkSurfaceFormatKHR& f) { return f.format == wanted && f.colorSpace == space; });
+            };
             VkSurfaceFormatKHR format = formats[0];
-            for (VkFormat wanted : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM})
+            bool chosen = false;
+            if (m_hdr)
             {
-                auto it = std::find_if(formats.begin(), formats.end(), [&](const VkSurfaceFormatKHR& f) {
-                    return f.format == wanted && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-                });
+                auto it = find(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
                 if (it != formats.end())
+                    format = *it, chosen = true;
+                else
                 {
-                    format = *it;
-                    break;
+                    LOG_GPU(WARN, "Vulkan: the window's surface has no HDR10 format (A2B10G10R10, ST.2084); presenting SDR");
+                    m_hdr = false;
                 }
+            }
+            for (VkFormat wanted : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM})
+            {
+                auto it = find(wanted, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+                if (!chosen && it != formats.end())
+                    format = *it, chosen = true;
             }
             vkGetPhysicalDeviceSurfacePresentModesKHR(m_adapter, m_surface, &count, nullptr);
             std::vector<VkPresentModeKHR> modes(count);
@@ -1607,12 +1770,15 @@ namespace
             uint32_t images = std::max(caps.minImageCount + 1, 3u);
             if (caps.maxImageCount != 0)
                 images = std::min(images, caps.maxImageCount);
-            const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             if ((caps.supportedUsageFlags & usage) != usage)
             {
-                LOG_GPU(ERROR, "Vulkan: the swap chain cannot be a transfer destination and render target");
+                LOG_GPU(ERROR, "Vulkan: the swap chain cannot be a render target");
                 return false;
             }
+            m_swapchain_readable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0; // --capture-output
+            if (m_swapchain_readable)
+                usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
             ci.surface = m_surface;
             ci.minImageCount = images;
@@ -1634,9 +1800,35 @@ namespace
                 return false;
             m_swapchain = swapchain;
             m_extent = extent;
+            m_surface_format = format.format;
             vkGetSwapchainImagesKHR(m_device, m_swapchain, &count, nullptr);
             m_swapchain_images.resize(count);
             vkGetSwapchainImagesKHR(m_device, m_swapchain, &count, m_swapchain_images.data());
+            for (VkImage image : m_swapchain_images)
+            {
+                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                vi.image = image;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = format.format;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VkImageView view = VK_NULL_HANDLE;
+                if (!Check(vkCreateImageView(m_device, &vi, nullptr, &view), "vkCreateImageView (swap chain)"))
+                    return false;
+                m_swapchain_views.push_back(view);
+            }
+            if (m_hdr)
+            {
+                if (m_hdr_metadata)
+                    SetHdrMetadata();
+                if (!m_hdr_logged)
+                {
+                    m_hdr_logged = true;
+                    LOG_GPU(INFO,
+                            "Vulkan: HDR10 output: colour space HDR10_ST2084 (ST.2084, Rec.2020), format A2B10G10R10_UNORM, paper "
+                            "white %.0f nits, peak %.0f nits; metadata %s",
+                            double(m_paper_white), double(m_peak), m_hdr_metadata ? "set (VK_EXT_hdr_metadata)" : "not set (no VK_EXT_hdr_metadata)");
+                }
+            }
             m_presented.resize(count);
             for (VkSemaphore& s : m_presented)
             {
@@ -1652,6 +1844,9 @@ namespace
 
         void DestroySwapchain()
         {
+            for (VkImageView v : m_swapchain_views)
+                vkDestroyImageView(m_device, v, nullptr);
+            m_swapchain_views.clear();
             for (VkSemaphore s : m_presented)
                 vkDestroySemaphore(m_device, s, nullptr);
             m_presented.clear();
@@ -1666,6 +1861,14 @@ namespace
             if (m_device != VK_NULL_HANDLE)
             {
                 vkDeviceWaitIdle(m_device);
+                if (m_overlay_ready)
+                {
+                    ImGui_ImplVulkan_Shutdown();
+                    m_overlay_ready = false;
+                }
+                if (m_capture.buffer != VK_NULL_HANDLE)
+                    vmaDestroyBuffer(m_allocator, m_capture.buffer, m_capture.allocation);
+                m_capture = {};
                 if (m_open)
                 {
                     vkEndCommandBuffer(m_frames[m_frame_slot].commands); // recorded, never submitted
@@ -1673,6 +1876,9 @@ namespace
                 }
                 for (auto& black : m_black)
                     black.reset();
+                m_present.reset();
+                m_overlay_blit.reset();
+                m_overlay_target.reset();
                 m_self.reset(); // textures, buffers and pipelines that outlive the device no longer hand back
                 {
                     std::lock_guard lock(m_garbage_mutex);
@@ -1713,6 +1919,8 @@ namespace
                 }
                 for (VkSampler s : m_samplers)
                     vkDestroySampler(m_device, s, nullptr);
+                if (m_timestamps != VK_NULL_HANDLE)
+                    vkDestroyQueryPool(m_device, m_timestamps, nullptr);
                 for (VkDescriptorPool p : m_constant_pools)
                     vkDestroyDescriptorPool(m_device, p, nullptr);
                 vkDestroyDescriptorPool(m_device, m_bindless_pool, nullptr);
@@ -1735,6 +1943,297 @@ namespace
                 vkDestroyInstance(m_instance, nullptr);
                 m_instance = VK_NULL_HANDLE;
             }
+        }
+
+        // ---- Present pass --------------------------------------------------------------------
+
+        // EndFrame's present pass into swap-chain image `image`, as the D3D12 backend's: cleared
+        // black, the presented texture drawn with its aspect kept (the SDR blit or the HDR10
+        // expansion, with the colour matrix), the overlay blended on top; then copied out for
+        // --capture-output when asked, and handed to presentation.
+        void RecordPresent(uint32_t image, Rhi::Texture* present)
+        {
+            VkCommandBuffer cb = m_frames[m_frame_slot].commands;
+            PushMarker("Present");
+            EnsurePresentPipelines();
+            const bool overlay =
+                m_overlay_data != nullptr && m_overlay_data->CmdListsCount > 0 && m_overlay_blit != nullptr && DrawOverlayTarget();
+            auto* src = static_cast<VulkanTexture*>(present);
+            if (src != nullptr && (src->desc.width == 0 || src->desc.height == 0))
+                src = nullptr;
+            uint32_t src_index = 0, overlay_index = 0;
+            if (src != nullptr)
+            {
+                src_index = TextureIndex(*src, Rhi::Swizzle{});
+                Use(*src, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, kSampleStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+            if (overlay)
+            {
+                auto& t = static_cast<VulkanTexture&>(*m_overlay_target);
+                overlay_index = TextureIndex(t, Rhi::Swizzle{});
+                Use(t, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, kSampleStages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+            m_pending_sampled.clear();
+
+            const VkImage target = m_swapchain_images[image];
+            ImageBarrier(target, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            a.imageView = m_swapchain_views[image];
+            a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, m_extent};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &a;
+            vkCmdBeginRendering(cb, &ri);
+            if (src != nullptr && m_present != nullptr)
+            {
+                // Fit with the aspect ratio kept.
+                const float sx = float(m_extent.width) / float(src->desc.width), sy = float(m_extent.height) / float(src->desc.height);
+                const float s = std::min(sx, sy);
+                const float w = float(src->desc.width) * s, h = float(src->desc.height) * s;
+                struct
+                {
+                    uint32_t texture, sampler;
+                    float paper_white, peak;
+                    float color[12];
+                } constants{src_index, m_linear_clamp, m_paper_white, m_peak, {}};
+                std::memcpy(constants.color, m_color, sizeof(m_color));
+                DrawFullscreen(*m_present, (float(m_extent.width) - w) * 0.5f, (float(m_extent.height) - h) * 0.5f, w, h, &constants,
+                               sizeof(constants));
+            }
+            if (overlay)
+            {
+                const struct
+                {
+                    uint32_t texture, sampler;
+                    float paper_white, peak;
+                } constants{overlay_index, 0 /* point clamp */, m_paper_white, m_peak};
+                DrawFullscreen(*m_overlay_blit, 0.0f, 0.0f, float(m_extent.width), float(m_extent.height), &constants, sizeof(constants));
+            }
+            vkCmdEndRendering(cb);
+            const bool captured = !m_capture_path.empty() && RecordCapture(target);
+            ImageBarrier(target, VK_IMAGE_ASPECT_COLOR_BIT, captured ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                         captured ? VK_PIPELINE_STAGE_2_TRANSFER_BIT : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         captured ? VK_ACCESS_2_NONE : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
+            PopMarker();
+        }
+
+        // A full-screen triangle with one of the present pass's pipelines, inside its rendering
+        // scope, into the rectangle (x, y, w, h); constants go to the shared block.
+        void DrawFullscreen(Rhi::Pipeline& pipeline, float x, float y, float w, float h, const void* constants, uint32_t size)
+        {
+            VkCommandBuffer cb = m_frames[m_frame_slot].commands;
+            const VkPipeline p = static_cast<VulkanPipeline&>(pipeline).pipeline;
+            if (m_bound_pipeline != p)
+            {
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+                m_bound_pipeline = p;
+            }
+            const VkViewport viewport{x, y + h, w, -h, 0.0f, 1.0f}; // flipped as the draws' (the shaders are D3D's)
+            vkCmdSetViewport(cb, 0, 1, &viewport);
+            const VkRect2D scissor{{0, 0}, m_extent};
+            vkCmdSetScissor(cb, 0, 1, &scissor);
+            vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+            SetConstants(Rhi::ConstantBlock::Shared, constants, size);
+            BindConstants(cb);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+        }
+
+        // The present and overlay-blend pipelines for the swap chain's format (made again if a
+        // new swap chain has another): present_shaders.h compiled to SPIR-V.
+        void EnsurePresentPipelines()
+        {
+            if (m_present_format == m_surface_format)
+                return;
+            m_present_format = m_surface_format;
+            m_present.reset();
+            m_overlay_blit.reset();
+            using namespace Rhi::PresentShaders;
+            const std::string common = kBlitCommon;
+            std::vector<uint8_t> vs, ps, overlay;
+            std::string error;
+            if (!Rhi::Vulkan::CompileSpirv(common + kBlitVertex, L"vs_6_0", vs, error) ||
+                !Rhi::Vulkan::CompileSpirv(m_hdr ? common + kPq + kBlitPixelHdr : common + kBlitPixel, L"ps_6_0", ps, error) ||
+                !Rhi::Vulkan::CompileSpirv(m_hdr ? common + kPq + kOverlayPixelHdr : common + kOverlayPixel, L"ps_6_0", overlay, error))
+            {
+                LOG_GPU(ERROR, "Vulkan: present shader compilation failed (the window stays black): %s", error.c_str());
+                return;
+            }
+            Rhi::PipelineDesc pd;
+            pd.vertex_shader = &vs;
+            pd.pixel_shader = &ps;
+            m_present = CreatePipelineFor(pd, m_surface_format);
+            pd.pixel_shader = &overlay;
+            pd.blend = true;
+            pd.src = Rhi::BlendFactor::SrcAlpha;
+            pd.dst = Rhi::BlendFactor::InvSrcAlpha;
+            pd.src_alpha = Rhi::BlendFactor::Zero;
+            pd.dst_alpha = Rhi::BlendFactor::One;
+            m_overlay_blit = CreatePipelineFor(pd, m_surface_format);
+        }
+
+        // Within the present pass, before the swap chain's rendering scope: the overlay into its
+        // own target. Dear ImGui binds its own pipeline layout, so the bindless sets are bound
+        // again afterwards and the constants and pipeline at the next draw.
+        bool DrawOverlayTarget()
+        {
+            if (m_overlay_target == nullptr || m_overlay_target->Width() != m_extent.width || m_overlay_target->Height() != m_extent.height)
+            {
+                Rhi::TextureDesc td;
+                td.width = m_extent.width;
+                td.height = m_extent.height;
+                td.format = Rhi::Format::R8G8B8A8_UNORM;
+                td.render_target = true;
+                td.name = "overlay";
+                m_overlay_target = CreateTexture(td);
+                if (m_overlay_target == nullptr)
+                    return false;
+            }
+            auto& t = static_cast<VulkanTexture&>(*m_overlay_target);
+            VkCommandBuffer cb = m_frames[m_frame_slot].commands;
+            PushMarker("Overlay");
+            Use(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            a.imageView = t.attachment;
+            a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {t.desc.width, t.desc.height}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &a;
+            vkCmdBeginRendering(cb, &ri);
+            ImGui_ImplVulkan_RenderDrawData(m_overlay_data, cb);
+            vkCmdEndRendering(cb);
+            PopMarker();
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline_layout, 0, 4, m_bindless, 0, nullptr);
+            m_constants_dirty = true;
+            m_bound_pipeline = VK_NULL_HANDLE;
+            return true;
+        }
+
+        // --capture-output: the back buffer (COLOR_ATTACHMENT_OPTIMAL after the present pass)
+        // copied to host memory; written by WriteCapture after the frame's submit, in the file
+        // format of rhi.h with the DXGI number of the swap chain's format.
+        bool RecordCapture(VkImage target)
+        {
+            if (!m_swapchain_readable)
+            {
+                LOG_GPU(ERROR, "Vulkan: --capture-output: this driver's swap chain cannot be read back; %s is not written",
+                        m_capture_path.c_str());
+                m_capture_path.clear();
+                return false;
+            }
+            uint32_t dxgi = 0;
+            switch (m_surface_format)
+            {
+            case VK_FORMAT_R8G8B8A8_UNORM: dxgi = 28; break;           // DXGI_FORMAT_R8G8B8A8_UNORM
+            case VK_FORMAT_B8G8R8A8_UNORM: dxgi = 87; break;           // DXGI_FORMAT_B8G8R8A8_UNORM
+            case VK_FORMAT_A2B10G10R10_UNORM_PACK32: dxgi = 24; break; // DXGI_FORMAT_R10G10B10A2_UNORM (same bits)
+            default: break;
+            }
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = VkDeviceSize(m_extent.width) * m_extent.height * 4;
+            bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VmaAllocationCreateInfo ai{};
+            ai.usage = VMA_MEMORY_USAGE_AUTO;
+            ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            VmaAllocationInfo info{};
+            Capture c;
+            if (!Check(vmaCreateBuffer(m_allocator, &bi, &ai, &c.buffer, &c.allocation, &info), "vmaCreateBuffer (capture)"))
+            {
+                m_capture_path.clear();
+                return false;
+            }
+            c.data = info.pMappedData;
+            c.extent = m_extent;
+            c.dxgi_format = dxgi;
+            VkCommandBuffer cb = m_frames[m_frame_slot].commands;
+            ImageBarrier(target, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                         VK_ACCESS_2_TRANSFER_READ_BIT);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {m_extent.width, m_extent.height, 1};
+            vkCmdCopyImageToBuffer(cb, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c.buffer, 1, &region);
+            m_capture = c;
+            return true;
+        }
+
+        // After the capturing frame's submit: wait for it and write the file (format in rhi.h).
+        void WriteCapture(Frame& f)
+        {
+            const Capture c = m_capture;
+            m_capture = {};
+            const std::string path = std::move(m_capture_path);
+            m_capture_path.clear();
+            if (Check(vkWaitForFences(m_device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences (capture)"))
+            {
+                vmaInvalidateAllocation(m_allocator, c.allocation, 0, VK_WHOLE_SIZE);
+                std::ofstream out(path, std::ios::binary);
+                const uint32_t header[5] = {0x46554242u /* "BBUF" */, c.extent.width, c.extent.height, c.dxgi_format, m_hdr ? 1u : 0u};
+                const float levels[2] = {m_paper_white, m_peak};
+                out.write(reinterpret_cast<const char*>(header), sizeof(header));
+                out.write(reinterpret_cast<const char*>(levels), sizeof(levels));
+                out.write(static_cast<const char*>(c.data), std::streamsize(c.extent.width) * c.extent.height * 4);
+                if (out)
+                    LOG_GPU(INFO, "Vulkan: back buffer %ux%u (format %u, %s) written to %s", c.extent.width, c.extent.height, c.dxgi_format,
+                            m_hdr ? "HDR10" : "SDR", path.c_str());
+                else
+                    LOG_GPU(ERROR, "Vulkan: back buffer capture %s could not be written", path.c_str());
+            }
+            vmaDestroyBuffer(m_allocator, c.buffer, c.allocation);
+        }
+
+        // GPU frame time (GpuFrameMs, for dynamic resolution), as on D3D12: a timestamp when a
+        // frame's command buffer opens and one before it closes, two per frame slot, read when the
+        // slot is next used (its fence has passed by then).
+        void CreateFrameTimer()
+        {
+            uint32_t count = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(m_adapter, &count, nullptr);
+            std::vector<VkQueueFamilyProperties> families(count);
+            vkGetPhysicalDeviceQueueFamilyProperties(m_adapter, &count, families.data());
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(m_adapter, &props);
+            const uint32_t bits = m_queue_family < count ? families[m_queue_family].timestampValidBits : 0;
+            if (bits == 0 || props.limits.timestampPeriod <= 0.0f)
+            {
+                LOG_GPU(WARN, "Vulkan: the queue has no timestamps; GPU frame time unknown");
+                return;
+            }
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = kFramesInFlight * 2;
+            if (!Check(vkCreateQueryPool(m_device, &qi, nullptr, &m_timestamps), "vkCreateQueryPool (timestamps)"))
+                return;
+            m_ms_per_tick = double(props.limits.timestampPeriod) / 1e6;
+            m_timestamp_mask = bits >= 64 ? ~uint64_t(0) : (uint64_t(1) << bits) - 1;
+        }
+
+        void ReadFrameTime(Frame& f)
+        {
+            if (!f.timed)
+                return;
+            f.timed = false;
+            uint64_t t[2] = {};
+            if (vkGetQueryPoolResults(m_device, m_timestamps, m_frame_slot * 2, 2, sizeof(t), t, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) !=
+                VK_SUCCESS)
+                return;
+            t[0] &= m_timestamp_mask;
+            t[1] &= m_timestamp_mask;
+            if (t[1] > t[0])
+                m_gpu_frame_ms.store(float(double(t[1] - t[0]) * m_ms_per_tick));
         }
 
         // ---- Recording helpers ---------------------------------------------------------------
@@ -1761,6 +2260,12 @@ namespace
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             if (!Check(vkBeginCommandBuffer(f.commands, &bi), "vkBeginCommandBuffer"))
                 return false;
+            if (m_timestamps != VK_NULL_HANDLE)
+            {
+                ReadFrameTime(f);
+                vkCmdResetQueryPool(f.commands, m_timestamps, m_frame_slot * 2, 2);
+                vkCmdWriteTimestamp2(f.commands, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, m_timestamps, m_frame_slot * 2);
+            }
             m_open = true;
             ++m_frame_number;
             PushMarker("Frame");
@@ -2231,6 +2736,16 @@ namespace
             VkDeviceSize offset = 0, size = 0;
         };
 
+        // A back buffer being captured (--capture-output): host memory and what the file needs.
+        struct Capture
+        {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VmaAllocation allocation = VK_NULL_HANDLE;
+            const void* data = nullptr;
+            VkExtent2D extent{};
+            uint32_t dxgi_format = 0;
+        };
+
         VkInstance m_instance = VK_NULL_HANDLE;
         VkDebugUtilsMessengerEXT m_messenger = VK_NULL_HANDLE;
         bool m_debug_utils = false;
@@ -2239,14 +2754,38 @@ namespace
         uint32_t m_api_version = 0, m_driver_version = 0;
         uint32_t m_queue_family = 0;
         bool m_maintenance5 = false;
+        bool m_colorspace_ext = false, m_hdr_metadata = false, m_memory_budget = false;
         VkDevice m_device = VK_NULL_HANDLE;
         VkQueue m_queue = VK_NULL_HANDLE;
         VmaAllocator m_allocator = VK_NULL_HANDLE;
         VkSurfaceKHR m_surface = VK_NULL_HANDLE;
         VkSwapchainKHR m_swapchain = VK_NULL_HANDLE;
         std::vector<VkImage> m_swapchain_images;
+        std::vector<VkImageView> m_swapchain_views;
         std::vector<VkSemaphore> m_presented; // per swap-chain image: the frame's commands are done
         VkExtent2D m_extent{};
+        VkFormat m_surface_format = VK_FORMAT_UNDEFINED;
+        bool m_swapchain_readable = false; // TRANSFER_SRC usage: --capture-output
+        void* m_hwnd = nullptr;
+
+        // Output (ChooseOutputFormat) and the present pass.
+        bool m_hdr_requested = false, m_hdr = false, m_hdr_logged = false;
+        float m_peak = 0.0f, m_paper_white = 0.0f;
+        VkFormat m_present_format = VK_FORMAT_UNDEFINED; // the format m_present and m_overlay_blit were made for
+        std::unique_ptr<Rhi::Pipeline> m_present, m_overlay_blit;
+        uint32_t m_linear_clamp = 0;
+        float m_color[12] = {}; // SetColorMatrix: three rows of four (w of the first = 1 when set)
+        bool m_overlay_ready = false;
+        ImDrawData* m_overlay_data = nullptr;
+        std::unique_ptr<Rhi::Texture> m_overlay_target;
+        std::string m_capture_path;
+        Capture m_capture;
+
+        // GPU frame time (CreateFrameTimer).
+        VkQueryPool m_timestamps = VK_NULL_HANDLE;
+        double m_ms_per_tick = 0.0;
+        uint64_t m_timestamp_mask = ~uint64_t(0);
+        std::atomic<float> m_gpu_frame_ms{0.0f};
         bool m_swapchain_dirty = false;
         bool m_vsync = true;
         uint32_t m_width = 0, m_height = 0;

@@ -1,0 +1,95 @@
+#pragma once
+// The present pass's shaders, compiled by each RHI backend (DXIL on D3D12, SPIR-V on Vulkan), so
+// that both put the same picture on the screen: the SDR blit with the colour matrix, the HDR10
+// expansion and ST.2084 encode, and the overlay's blend. They read the bindless arrays and the
+// shared constant block as the translated shaders do (xenos_shader_common.h's registers).
+
+namespace Rhi::PresentShaders
+{
+// Present blit: a full-screen triangle sampling one bindless texture (indices in the shared
+// constants block), on the same root signature as the translated shaders.
+inline constexpr char kBlitCommon[] = R"HLSL(
+cbuffer SharedConstants : register(b2, space4)
+{
+    uint g_Texture; uint g_Sampler; float g_PaperWhite; float g_Peak;
+    float4 g_Color0, g_Color1, g_Color2; // present only: colour matrix rows (xyz); g_Color0.w = 1 when set
+};
+float3 ColorMatrix(float3 lin)
+{
+    return g_Color0.w > 0.5 ? max(float3(dot(g_Color0.xyz, lin), dot(g_Color1.xyz, lin), dot(g_Color2.xyz, lin)), 0.0) : lin;
+}
+Texture2D<float4> g_Textures[] : register(t0, space0);
+SamplerState g_Samplers[] : register(s0, space3);
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+)HLSL";
+inline constexpr char kBlitVertex[] = R"HLSL(
+V main(uint id : SV_VertexID)
+{
+    V o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+)HLSL";
+inline constexpr char kBlitPixel[] = R"HLSL(
+float4 main(V i) : SV_Target
+{
+    float3 c = g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb;
+    if (g_Color0.w > 0.5) // in linear light (display gamma 2.2), back to the picture's encoding
+        c = pow(saturate(ColorMatrix(pow(saturate(c), 2.2))), 1.0 / 2.2);
+    return float4(c, 1.0);
+}
+)HLSL";
+
+// HDR10 present (DeviceDesc::hdr): the title's picture is SDR (BT.709 primaries, display
+// gamma 2.2, the Xbox 360's VdGetCurrentDisplayGamma power 2.22). Decoded to linear light,
+// SDR white is placed at g_PaperWhite nits; luminance above a knee (0.75) is expanded
+// smoothly so that full white reaches g_Peak nits (highlights: lamps, muzzle flashes), with
+// the colour's ratios kept. Then Rec.709 -> Rec.2020 primaries and the ST.2084 (PQ) curve.
+inline constexpr char kPq[] = R"HLSL(
+float3 Pq(float3 nits)
+{
+    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    float3 y = pow(saturate(nits / 10000.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+static const float3x3 kRec709To2020 = float3x3(0.6274040, 0.3292820, 0.0433136,
+                                               0.0690970, 0.9195400, 0.0113612,
+                                               0.0163916, 0.0880132, 0.8955950);
+)HLSL";
+inline constexpr char kBlitPixelHdr[] = R"HLSL(
+float4 main(V i) : SV_Target
+{
+    float3 sdr = saturate(g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb);
+    float3 lin = saturate(ColorMatrix(pow(sdr, 2.2)));
+    float y = dot(lin, float3(0.2126, 0.7152, 0.0722));
+    const float knee = 0.75;
+    float t = saturate((y - knee) / (1.0 - knee));
+    float ratio = max(g_Peak / g_PaperWhite, 1.0);
+    float boost = 1.0 + (ratio - 1.0) * t * t;
+    float3 nits = lin * g_PaperWhite * boost;
+    return float4(Pq(max(mul(kRec709To2020, nits), 0.0)), 1.0);
+}
+)HLSL";
+
+// The overlay (Dear ImGui, drawn into a transparent R8G8B8A8 target: colour premultiplied
+// by coverage) blended over the presented picture. HDR10: its colours at paper white, like
+// the picture's SDR white, without the highlight expansion.
+inline constexpr char kOverlayPixel[] = R"HLSL(
+float4 main(V i) : SV_Target
+{
+    float4 c = g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv);
+    return c.a > 0.0 ? float4(saturate(c.rgb / c.a), c.a) : 0.0;
+}
+)HLSL";
+inline constexpr char kOverlayPixelHdr[] = R"HLSL(
+float4 main(V i) : SV_Target
+{
+    float4 c = g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv);
+    if (c.a <= 0.0)
+        return 0.0;
+    float3 nits = pow(saturate(c.rgb / c.a), 2.2) * g_PaperWhite;
+    return float4(Pq(max(mul(kRec709To2020, nits), 0.0)), c.a);
+}
+)HLSL";
+}

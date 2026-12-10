@@ -1,6 +1,7 @@
 #pragma once
 // Entry points of the D3D12 RHI backend. Only rhi.cpp and the backend's own files include this.
 
+#include "display_info.h" // SdrWhiteLevelNits
 #include "rhi.h"
 
 #include <cstdint>
@@ -21,8 +22,4 @@ namespace Rhi
 
     // Compiles the present pass's shaders (SDR and HDR10), for the present_shaders test.
     bool CompileD3D12PresentShaders(std::string& error);
-
-    // Windows' SDR content brightness for the display with this GDI name, in nits; 0 if
-    // unknown (display_info.cpp).
-    float SdrWhiteLevelNits(const wchar_t* gdi_name);
 }
