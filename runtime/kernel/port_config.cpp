@@ -133,6 +133,16 @@ DirectStorage = on
 RtPathTracing = off
 RtBounces = 3
 
+# DirectX 12 Agility SDK runtime (the D3D12 folder next to the game; Windows only): on uses it,
+# for Shader Model 6.10 and the newer ray-tracing queries; off uses Windows's own DirectX 12.
+# Applied at the next start.
+AgilitySdk = on
+
+# Rendering tier: auto (from the GPU at start), full (RTX 50: path tracing + DLSS), ray_traced
+# (ray tracing, neural rendering where the GPU supports it) or raster (the original look, no ray
+# tracing). A tier above what the GPU can do falls back to the next one. Applied at the next start.
+RenderTier = auto
+
 # Temporal upscaler: off, fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12 GPU, or dlss
 # (NVIDIA DLSS, GeForce RTX only). It replaces the jagged edges of the original picture.
 Upscaler = off
@@ -355,6 +365,18 @@ Preset = custom
                     ok = end != value.c_str() && *end == 0 && v >= 0.5f && v <= 64.0f;
                     if (ok)
                         c.rt_light_radius = v;
+                }
+                else if (Is(name, "AgilitySdk"))
+                    ok = ParseBool(value, c.agility_sdk);
+                else if (Is(name, "RenderTier"))
+                {
+                    using T = Config::RenderTier;
+                    static constexpr std::pair<const char*, T> kTiers[] = {
+                        {"auto", T::Auto}, {"full", T::Full}, {"ray_traced", T::RayTraced}, {"raster", T::Raster}};
+                    ok = false;
+                    for (const auto& [text, tier] : kTiers)
+                        if (Is(value, text))
+                            c.render_tier = tier, ok = true;
                 }
                 else if (Is(name, "RtPathTracing"))
                     ok = ParseBool(value, c.rt_path_tracing);

@@ -101,6 +101,20 @@ namespace
     }
 }
 
+#ifdef _WIN32
+// DirectX 12 Agility SDK (tools/fetch_sdks.py; the build copies D3D12Core.dll into the D3D12
+// folder next to the executable): Windows's d3d12.dll reads these exports and loads that
+// runtime instead of its own when it is newer. d3d12.dll is delay-loaded (runtime/CMakeLists.txt),
+// so graphics.ini AgilitySdk = off can still lower the version before the first D3D12 call;
+// asking for version 1 makes Windows use its own runtime. Version from the package's d3d12.h
+// (D3D12_SDK_VERSION 621).
+extern "C"
+{
+    __declspec(dllexport) extern unsigned int D3D12SDKVersion = 621;
+    __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\";
+}
+#endif
+
 int main(int argc, char** argv)
 {
     // Options of the windowed runner only: removed before Runner::Load parses the rest.
@@ -236,6 +250,13 @@ int main(int argc, char** argv)
         if (const char* base = SDL_GetBasePath(); base != nullptr)
             config_dir = base;
     Port::LoadConfig(config_dir + "graphics.ini"); // problems logged (port_config.h)
+#ifdef _WIN32
+    if (!Port::Config::Get().agility_sdk)
+    {
+        D3D12SDKVersion = 1; // older than any Windows runtime: Windows's own is used
+        LOG_GPU(INFO, "Agility SDK: off (graphics.ini AgilitySdk); Windows's own D3D12 runtime");
+    }
+#endif
     {
         // Back-buffer size from AspectRatio (graphics.ini) or the desktop display's shape.
         int display_w = 0, display_h = 0;

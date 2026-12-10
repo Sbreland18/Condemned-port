@@ -156,6 +156,48 @@ SDKS = [
             ('distributable_files.txt', 'ecbae1d2e73ec2ff1ffc96a001329326ebada704495adedb6d79625bcf2c67b4'),
         ],
     },
+    {
+        # Microsoft DirectX 12 Agility SDK 1.621.0 (NuGet Microsoft.Direct3D.D3D12; the package
+        # is a zip archive): the D3D12 runtime with Shader Model 6.10 (LinAlg) and the newer
+        # feature queries, loaded from a D3D12 folder next to the executable when
+        # graphics.ini AgilitySdk is on (runtime/gpu/d3d12/d3d12_agility.cpp). Microsoft
+        # Software License Terms (LICENSE.txt; the package does not require licence
+        # acceptance): D3D12Core.dll and d3d12SDKLayers.dll may be redistributed
+        # ("distributable files.txt"). Headers MIT (LICENSE-CODE.txt); d3d12.h is kept for
+        # reference only (the build uses the Windows SDK's headers).
+        'name': 'Microsoft DirectX 12 Agility SDK 1.621.0',
+        'archive': 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.621.0/'
+                   'microsoft.direct3d.d3d12.1.621.0.nupkg',
+        'archive_sha256': '560fb6b1904812529fb505a71840674ec1f34bbe48fba47729170370cdaf0141',
+        'dest': 'runtime/thirdparty/agility',
+        'files': [
+            ('build/native/bin/x64/D3D12Core.dll', '156098a8827828f378fc62d1a148b44cd062429e7dec14f109540f7b5b2048df'),
+            ('build/native/bin/x64/d3d12SDKLayers.dll', 'c88965578df1e99c12beb178c77aee0c0359c85f0f50e506cb08afe12ec10cdd'),
+            ('build/native/include/d3d12.h', '639ca5f21e0f12e3ec8f38da7da33e3af24dbab288b7270aa72dfaf695544aca'),
+            ('LICENSE.txt', 'c30b054818f141f016901bbb6260069bed3bdb0ee30bbad52f389258ec1a50af'),
+            ('LICENSE-CODE.txt', '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c'),
+            ('distributable files.txt', '18be111795af241547e17596a010cb7606aa8670d9a26096425ba46a0f76ef9e'),
+        ],
+    },
+    {
+        # Microsoft DirectX Shader Compiler v1.10.2611 (GitHub release, November 2026): the
+        # first release with Shader Model 6.10 (LinAlg). Used only at build time, by dxc.exe, for
+        # the SM 6.10 shaders in runtime/rt/shaders/ (runtime/CMakeLists.txt); the game's own
+        # shaders keep the compiler of the XenosRecomp submodule. Microsoft Software License
+        # Terms for the binaries (LICENSE-MS.txt), MIT and LLVM licences for the source.
+        'name': 'Microsoft DirectX Shader Compiler v1.10.2611',
+        'archive': 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip',
+        'archive_sha256': 'c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113',
+        'dest': 'runtime/thirdparty/dxc-1.10',
+        'files': [
+            ('bin/x64/dxc.exe', 'b72f208e5df4d40c7eb52a241942f49f88dccc377af6701b4b575f80a8b1cc0c'),
+            ('bin/x64/dxcompiler.dll', '518cca724267f5d89e1ab5610b70cdcb29311ed65bb9f20ce956f451e7245238'),
+            ('bin/x64/dxil.dll', '5f85c590a2580c261c8969d1667b8ffeb9bd4bb4e983e067ec880ae4e7039b85'),
+            ('LICENCE-MIT.txt', '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c'),
+            ('LICENSE-LLVM.txt', '729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f'),
+            ('LICENSE-MS.txt', '734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963'),
+        ],
+    },
 ]
 
 

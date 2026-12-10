@@ -37,7 +37,9 @@ public:
 
     // device must outlive this; false (logged) if it has no ray tracing.
     explicit RtScene(Rhi::Device& device) : m_device(device) {}
-    bool Available() const { return m_device.RayTracingSupported(); }
+    // Ray tracing runs when the device has it and the rendering tier is not the raster
+    // baseline (runtime/gpu/render_caps.h).
+    bool Available() const { return m_device.RayTracingSupported() && Rhi::ActiveTier() != Rhi::RenderTier::Raster; }
     void SetDebugView(DebugView view) { m_view = view; }
     // The static geometry cache (below; graphics.ini RtStaticCache). On by default.
     void SetStaticCache(bool on) { m_static_cache = on; }

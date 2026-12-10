@@ -119,6 +119,35 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   distribution requirements (section 2). The headers are MIT (`LICENSE-CODE.txt`).
   Third-party notices: `NOTICES.txt`.
 
+## Microsoft DirectX 12 Agility SDK: the D3D12 runtime with Shader Model 6.10
+
+- Source: NuGet package `Microsoft.Direct3D.D3D12` 1.621.0
+  (<https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0>). `tools/fetch_sdks.py`
+  downloads the `.nupkg` from api.nuget.org, checks its pinned SHA-256 and keeps the files below,
+  each pinned too, in the git-ignored `runtime/thirdparty/agility/`. The nuspec says
+  `requireLicenseAcceptance` is false; no sign-in or click-through.
+- Files: `build/native/bin/x64/D3D12Core.dll`, `d3d12SDKLayers.dll`,
+  `build/native/include/d3d12.h` (reference only; the build uses the Windows SDK headers),
+  `LICENSE.txt`, `LICENSE-CODE.txt`, `distributable files.txt`. The build copies the two DLLs
+  into the `D3D12` folder next to `Condemned.exe`. `condemned_main.cpp` exports
+  `D3D12SDKVersion` (621) and `D3D12SDKPath`, and `d3d12.dll` is delay-loaded, so
+  graphics.ini `AgilitySdk = off` can still choose Windows's own runtime.
+- License: Microsoft Software License Terms, Microsoft DirectX (`LICENSE.txt`). The files in
+  `distributable files.txt` (`D3D12Core.dll`, `d3d12SDKLayers.dll`, `d3dconfig.exe`) may be
+  redistributed with an application. The headers are MIT (`LICENSE-CODE.txt`).
+
+## Microsoft DirectX Shader Compiler 1.10.2611: Shader Model 6.10 shaders (build time)
+
+- Source: GitHub release v1.10.2611 of microsoft/DirectXShaderCompiler, asset
+  `dxc_2026_11_26.zip`, checked against its pinned SHA-256 by `tools/fetch_sdks.py`. The members
+  are kept in the git-ignored `runtime/thirdparty/dxc-1.10/`. No sign-in or click-through.
+- Files: `bin/x64/dxc.exe`, `dxcompiler.dll`, `dxil.dll`, `LICENCE-MIT.txt`,
+  `LICENSE-LLVM.txt`, `LICENSE-MS.txt`. It is used only at build time for the SM 6.10 shaders.
+  The game's own shaders keep the DXC of the XenosRecomp submodule, so the picture is
+  unchanged.
+- License: Microsoft Software License Terms, DirectX Shader Compiler (`LICENSE-MS.txt`) for the
+  binaries; MIT and the LLVM licence for the source.
+
 ## NVIDIA Streamline SDK: DLSS Super Resolution, Ray Reconstruction (and Reflex)
 
 - **Source.** <https://github.com/NVIDIA-RTX/Streamline>, release `v2.14.16`, tag commit

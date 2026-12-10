@@ -432,6 +432,25 @@ namespace
         }
 
         std::string AdapterName() const override { return m_adapter_name; }
+        // render_caps.h. DXR 1.2 and SM 6.10 LinAlg are D3D12 features; this backend reports ray
+        // queries (what the port's RT uses) and leaves those at "no".
+        Rhi::RenderCaps Capabilities() const override
+        {
+            Rhi::RenderCaps c;
+            c.api = "Vulkan";
+            c.adapter = m_adapter_name;
+            c.vendor = m_vendor_id == 0x10DE   ? Rhi::GpuVendor::Nvidia
+                       : m_vendor_id == 0x1002 ? Rhi::GpuVendor::Amd
+                       : m_vendor_id == 0x8086 ? Rhi::GpuVendor::Intel
+                                               : Rhi::GpuVendor::Other;
+            c.ray_tracing = m_ray_tracing;
+            if (m_streamline != nullptr)
+            {
+                c.dlss = m_streamline->DlssSupported();
+                c.dlss_rr = m_streamline->RayReconstructionSupported();
+            }
+            return c;
+        }
 
         // ---- Low latency: AMD Anti-Lag 2 (VK_AMD_anti_lag) --------------------------------
         // As the D3D12 backend's (d3d12_antilag.h): no markers and no Boost. The driver delays
@@ -2277,6 +2296,7 @@ namespace
                     m_adapter = d;
                     m_queue_family = family;
                     m_adapter_name = p.deviceName;
+                    m_vendor_id = p.vendorID;
                     m_api_version = p.apiVersion;
                     m_driver_version = p.driverVersion;
                     auto has_ext = [&](const char* name) {
@@ -5116,6 +5136,7 @@ namespace
         bool m_debug_utils = false;
         VkPhysicalDevice m_adapter = VK_NULL_HANDLE;
         std::string m_adapter_name;
+        uint32_t m_vendor_id = 0;
         uint32_t m_api_version = 0, m_driver_version = 0;
         uint32_t m_queue_family = 0;
         bool m_maintenance5 = false;

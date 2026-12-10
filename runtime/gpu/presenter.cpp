@@ -140,6 +140,27 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
 #endif
     if (m_device == nullptr)
         return false;
+    {
+        // The rendering tier (render_caps.h), from what the device reports and RenderTier.
+        const Rhi::RenderCaps caps = m_device->Capabilities();
+        using C = Port::Config::RenderTier;
+        const C setting = Port::Config::Get().render_tier;
+        const Rhi::TierRequest request = setting == C::Full        ? Rhi::TierRequest::Full
+                                         : setting == C::RayTraced ? Rhi::TierRequest::RayTraced
+                                         : setting == C::Raster    ? Rhi::TierRequest::Raster
+                                                                   : Rhi::TierRequest::Auto;
+        const Rhi::RenderTier tier = Rhi::ChooseTier(caps, request);
+        Rhi::SetActiveTier(tier, caps);
+        std::string text = Rhi::DescribeCaps(caps, tier, request);
+        for (size_t start = 0; start < text.size();)
+        {
+            const size_t end = std::min(text.find('\n', start), text.size());
+            LOG_GPU(INFO, "%s", text.substr(start, end - start).c_str());
+            start = end + 1;
+        }
+        if (tier == Rhi::RenderTier::Raster && caps.ray_tracing)
+            LOG_GPU(INFO, "Ray tracing is available but RenderTier = raster: every ray-traced effect stays off");
+    }
     m_overlay = std::make_unique<PerfOverlay>(*m_device);
     m_achievement_popup = std::make_unique<AchievementPopup>();
     m_achievement_list = std::make_unique<AchievementList>(*m_achievement_popup);

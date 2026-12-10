@@ -115,6 +115,16 @@ namespace Port
         // surface's specular lobe as well. Off: the hybrid RT of the other options.
         bool rt_path_tracing = false;
         uint32_t rt_bounces = 3;
+        // The DirectX 12 Agility SDK runtime (D3D12Core.dll in the D3D12 folder next to the
+        // executable, runtime/gpu/d3d12/d3d12_agility.cpp): Shader Model 6.10 and the newer
+        // feature queries. Off, or without the folder: Windows's own D3D12. Next start.
+        bool agility_sdk = true;
+        // Rendering tier (runtime/gpu/render_caps.h): auto picks from what the GPU reports at
+        // start; the others cap it (a tier the GPU cannot run falls back). Full: RTX 50 path
+        // tracing + DLSS; RayTraced: ray tracing + neural rendering where the GPU has LinAlg;
+        // Raster: the original rasterizer only, every ray-traced option off. Next start.
+        enum class RenderTier : unsigned char { Auto, Full, RayTraced, Raster };
+        RenderTier render_tier = RenderTier::Auto;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

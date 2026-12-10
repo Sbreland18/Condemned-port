@@ -399,6 +399,7 @@ namespace
                 if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&m_device))))
                 {
                     m_adapter_name = Narrow(desc.Description);
+                    m_vendor_id = desc.VendorId;
                     adapter_desc = desc;
                     break;
                 }
@@ -505,6 +506,7 @@ namespace
                 !CreateBlitPipeline())
                 return false;
             InitRayTracing();
+            QueryCapabilities();
             m_width = width;
             m_height = height;
             LOG_GPU(INFO, "D3D12 device on \"%s\": %ux%u, %u back buffers", m_adapter_name.c_str(), width, height,
@@ -513,6 +515,68 @@ namespace
         }
 
         std::string AdapterName() const override { return m_adapter_name; }
+        Rhi::RenderCaps Capabilities() const override { return m_caps; }
+
+        // The capability queries of render_caps.h. The newer ones are numbered as in the Agility
+        // SDK 1.621 d3d12.h (D3D12_FEATURE_D3D12_OPTIONS22 = 65, D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT
+        // = 77, D3D_SHADER_MODEL_6_10 = 0x6A, D3D12_RAYTRACING_TIER_1_2 = 12) because the build uses
+        // the Windows SDK's headers, which predate them; a runtime that does not know a query
+        // fails it, which reads as "not supported".
+        void QueryCapabilities()
+        {
+            Rhi::RenderCaps& c = m_caps;
+            c.api = "D3D12";
+            c.adapter = m_adapter_name;
+            c.vendor = m_vendor_id == 0x10DE   ? Rhi::GpuVendor::Nvidia
+                       : m_vendor_id == 0x1002 ? Rhi::GpuVendor::Amd
+                       : m_vendor_id == 0x8086 ? Rhi::GpuVendor::Intel
+                                               : Rhi::GpuVendor::Other;
+            c.ray_tracing = m_device5 != nullptr;
+            D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
+            if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))))
+                c.dxr_tier = uint32_t(o5.RaytracingTier);
+            // The highest shader model: ask for the newest this code knows, then lower until the
+            // runtime accepts the question (an older runtime rejects models it has not heard of).
+            for (uint32_t model = 0x6A; model >= 0x60 && c.shader_model == 0; model--)
+            {
+                D3D12_FEATURE_DATA_SHADER_MODEL sm{static_cast<D3D_SHADER_MODEL>(model)};
+                if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))))
+                    c.shader_model = uint32_t(sm.HighestShaderModel);
+            }
+            struct LinAlgSupport
+            {
+                UINT tier; // D3D12_LINEAR_ALGEBRA_TIER
+            } linalg{};
+            if (SUCCEEDED(m_device->CheckFeatureSupport(static_cast<D3D12_FEATURE>(77), &linalg, sizeof(linalg))))
+                c.linalg_tier = linalg.tier;
+            struct Options22
+            {
+                BOOL ser_actually_reorders, byte_offset_views;
+                UINT max_1d_dispatch, max_1d_dispatch_mesh;
+            } o22{};
+            c.ser = c.omm = c.dxr_tier >= 12; // DXR 1.2: both are part of the tier
+            if (c.ser && SUCCEEDED(m_device->CheckFeatureSupport(static_cast<D3D12_FEATURE>(65), &o22, sizeof(o22))))
+                c.ser_reorders = o22.ser_actually_reorders != FALSE;
+            if (m_streamline != nullptr)
+            {
+                c.dlss = m_streamline->DlssSupported();
+                c.dlss_rr = m_streamline->RayReconstructionSupported();
+            }
+            // The Agility SDK runtime is in use when D3D12Core.dll was loaded from the D3D12
+            // folder next to the executable (condemned_main.cpp exports D3D12SDKVersion).
+            if (HMODULE core = GetModuleHandleW(L"D3D12Core.dll"); core != nullptr)
+            {
+                wchar_t path[MAX_PATH] = {};
+                GetModuleFileNameW(core, path, MAX_PATH);
+                wchar_t exe[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exe, MAX_PATH);
+                const std::filesystem::path agility = std::filesystem::path(exe).parent_path() / "D3D12" / "D3D12Core.dll";
+                std::error_code ec;
+                if (std::filesystem::equivalent(std::filesystem::path(path), agility, ec))
+                    c.agility_version = 621;
+                LOG_GPU(INFO, "D3D12: runtime %s", Narrow(path).c_str());
+            }
+        }
 
         // Overlay: Dear ImGui's DX12 backend draws into m_overlay_target with its own root
         // signature and pipeline, using views from the last kOverlayViewCount slots of the
@@ -3789,6 +3853,8 @@ namespace
         uint8_t m_stencil_ref = 0;
         uint32_t m_width = 0, m_height = 0;
         std::string m_adapter_name;
+        UINT m_vendor_id = 0;
+        Rhi::RenderCaps m_caps; // QueryCapabilities
         // Overlay (Dear ImGui).
         bool m_overlay_ready = false;
         uint32_t m_overlay_views = 0; // bit n: view kShaderViewCount - kOverlayViewCount + n in use

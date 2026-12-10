@@ -122,6 +122,19 @@ else()
     set(CONDEMNED_DXC_FILES "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/lib/x64/libdxcompiler.so"
                             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/lib/x64/libdxil.so")
 endif()
+# The DirectX 12 Agility SDK runtime (tools/fetch_sdks.py), copied into the D3D12 folder next
+# to a target that exports D3D12SDKVersion (condemned_main.cpp). Without it the game uses
+# Windows's own D3D12 runtime.
+set(CONDEMNED_AGILITY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/agility/build/native/bin/x64")
+function(condemned_copy_agility target)
+    if(WIN32 AND EXISTS "${CONDEMNED_AGILITY_DIR}/D3D12Core.dll")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:${target}>/D3D12"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CONDEMNED_AGILITY_DIR}/D3D12Core.dll"
+                    "${CONDEMNED_AGILITY_DIR}/d3d12SDKLayers.dll" "$<TARGET_FILE_DIR:${target}>/D3D12")
+    endif()
+endfunction()
+
 function(condemned_copy_dxc target)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${CONDEMNED_DXC_FILES} "$<TARGET_FILE_DIR:${target}>")
@@ -351,6 +364,7 @@ add_library(CondemnedGpu STATIC
     gpu/material_overrides.cpp
     gpu/perf_overlay.cpp
     gpu/achievement_popup.cpp
+    gpu/render_caps.cpp
     gpu/presenter.cpp
     gpu/scene_buffers.cpp
     gpu/rhi.cpp
@@ -470,6 +484,14 @@ if(CONDEMNED_GAME_CODE)
     target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedRt CondemnedInput CondemnedAudio CondemnedPatches)
     # The DirectX Shader Compiler is loaded at run time from the executable's folder.
     condemned_copy_dxc(Condemned)
+    condemned_copy_agility(Condemned)
+    if(WIN32)
+        # d3d12.dll is loaded at the first D3D12 call, after graphics.ini is read, so that
+        # AgilitySdk = off can still point D3D12SDKPath away from the Agility SDK runtime
+        # (Windows reads the exports when d3d12.dll loads).
+        target_link_options(Condemned PRIVATE "/DELAYLOAD:d3d12.dll")
+        target_link_libraries(Condemned PRIVATE delayimp)
+    endif()
     if(CONDEMNED_HAS_DIRECTSTORAGE)
         # Microsoft's DirectStorage DLLs (redistributable), loaded at run time.
         add_custom_command(TARGET Condemned POST_BUILD
@@ -617,3 +639,10 @@ if(NOT WIN32)
     target_compile_options(AchievementsTest PRIVATE "${CONDEMNED_HOST_COMPAT}")
 endif()
 add_test(NAME achievements COMMAND AchievementsTest)
+
+# The rendering-tier choice (gpu/render_caps.h); no GPU needed.
+add_executable(RenderCapsTest gpu/render_caps_test.cpp gpu/render_caps.cpp)
+if(NOT WIN32)
+    target_compile_options(RenderCapsTest PRIVATE "${CONDEMNED_HOST_COMPAT}")
+endif()
+add_test(NAME render_caps COMMAND RenderCapsTest)

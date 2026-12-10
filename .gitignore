@@ -55,5 +55,7 @@ __pycache__/
 /runtime/thirdparty/nrd/
 /runtime/thirdparty/nrd-deps/
 /runtime/thirdparty/directstorage/
+/runtime/thirdparty/agility/
+/runtime/thirdparty/dxc-1.10/
 /runtime/thirdparty/vulkan/
 /runtime/thirdparty/vulkan-layers/

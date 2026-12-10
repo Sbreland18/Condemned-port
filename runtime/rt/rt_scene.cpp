@@ -1625,7 +1625,7 @@ bool RtScene::ParseDebugView(const char* text, DebugView& out)
 
 Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
 {
-    if (!m_device.RayTracingSupported() || scene.positions == nullptr || scene.vertex_count < 3)
+    if (!Available() || scene.positions == nullptr || scene.vertex_count < 3)
         return nullptr;
     if (m_blas == nullptr)
     {

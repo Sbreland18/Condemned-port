@@ -589,6 +589,7 @@ FX_SCENE = 'frontEnd_PCFx.xur'
 IN_SCENE = 'frontEnd_PCIn.xur'
 ACC_SCENE = 'frontEnd_PCAcc.xur'
 RT_SCENE = 'frontEnd_PCRt.xur'
+ADV_SCENE = 'frontEnd_PCAdv.xur'
 # The rows of the PC Settings page, top to bottom. The Ids are what patches/xui_pc_settings.cpp
 # looks up; it fills the choice lists and reads every row back. A 'button' row opens the scene
 # named in its fourth field; a 'button_right' row shares the line of the button above it, on
@@ -606,6 +607,7 @@ PC_ROWS = [
     ('PC_Effects', 'button', 'Graphics', FX_SCENE),
     ('PC_RayTracing', 'button_right', 'Ray tracing', RT_SCENE),
     ('PC_Controls', 'button', 'Controls & Audio', IN_SCENE),
+    ('PC_Advanced', 'button', 'Advanced', ADV_SCENE),
 ]
 # No room for a footnote below the rows: the settings that apply at the next start say so.
 PC_NOTE = None
@@ -642,6 +644,13 @@ RT_ROWS = [
     ('RT_PathTracing', 'check', 'Path tracing (multi-bounce)'),
 ]
 RT_NOTE = 'Applied at the next start.'
+# The Advanced rendering page (PC Settings > Advanced, frontEnd_PCAdv.xur): the rendering tier
+# and the newer DirectX 12 features (runtime/gpu/render_caps.h). All applied at the next start.
+ADV_ROWS = [
+    ('ADV_Tier', 'list', 'Rendering tier'),
+    ('ADV_Agility', 'check', 'DirectX 12 Agility SDK'),
+]
+ADV_NOTE = 'Applied at the next start.'
 
 
 # The Controls & Audio page (PC Settings > Controls & Audio, frontEnd_PCIn.xur): the mouse and
@@ -906,6 +915,9 @@ def build_package(archive):
     files.insert(i + 4, (ACC_SCENE, acc, trailer))
     rt = make_pc_scene(blob, schema, 'Ray Tracing', RT_ROWS, RT_NOTE).serialize()
     files.insert(i + 5, (RT_SCENE, rt, trailer))
+    adv = make_pc_scene(blob, schema, 'Advanced', ADV_ROWS, ADV_NOTE).serialize()
+    files.insert(i + 6, (ADV_SCENE, adv, trailer))
+    Scene(adv, schema)
     Scene(acc, schema)
     Scene(rt, schema)
     # The larger-subtitle HUD scenes, each with a copy of the HUD's string tables (one per

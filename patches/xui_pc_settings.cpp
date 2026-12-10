@@ -9,7 +9,8 @@
 // their owners (Port::SetOwnedSetting: runtime/input/host_input.h, runtime/audio/host_audio.h)
 // instead of graphics.ini. Controls & Audio's last row opens Accessibility
 // (frontEnd_PCAcc.xur: colour filter, subtitle size, achievement pop-ups). PC Settings also opens Ray Tracing
-// (frontEnd_PCRt.xur: the ray-traced effects, docs/phase5-rt.md). All pages work the same way.
+// (frontEnd_PCRt.xur: the ray-traced effects, docs/phase5-rt.md) and Advanced (frontEnd_PCAdv.xur:
+// the rendering tier and the Agility SDK, runtime/gpu/render_caps.h). All pages work the same way.
 // Its rows are plain XUI checkboxes and choice lists with the Ids below and no class override
 // (the game's own option classes would write its profile settings). This file gives them
 // their values and applies what the player picks:
@@ -82,10 +83,11 @@ namespace
         kInputPage, // its settings are Port::SetOwnedSetting's, not graphics.ini's
         kAccessPage,
         kRtPage,
+        kAdvPage, // Advanced: the rendering tier and the newer DirectX 12 features
         kPageCount
     };
     constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur", "frontEnd_PCIn.xur", "frontEnd_PCAcc.xur",
-                                                    "frontEnd_PCRt.xur"};
+                                                    "frontEnd_PCRt.xur", "frontEnd_PCAdv.xur"};
 
     struct Row
     {
@@ -100,7 +102,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 46> g_rows = {{
+    std::array<Row, 48> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -147,6 +149,8 @@ namespace
         {kRtPage, "RT_Materials", "MaterialOverrides", false, {}},
         {kRtPage, "RT_DirectStorage", "DirectStorage", false, {}},
         {kRtPage, "RT_PathTracing", "RtPathTracing", false, {}},
+        {kAdvPage, "ADV_Tier", "RenderTier", true, {}}, // applied at the next start (presenter.cpp)
+        {kAdvPage, "ADV_Agility", "AgilitySdk", false, {}},
     }};
     // Each page's scene while it is (or was last) open: the Effects page opens on top of the
     // PC Settings page, which stays and is used again after Back.
@@ -246,6 +250,12 @@ namespace
                                                      "top_left",      "top_center",  "top_right"};
             current = kNames[size_t(c.achievement_position)];
         }
+        else if (strcmp(row.setting, "RenderTier") == 0)
+        {
+            ch = {{"Automatic", "auto"}, {"Full (RTX 50)", "full"}, {"Ray traced", "ray_traced"}, {"Raster only", "raster"}};
+            static constexpr const char* kNames[] = {"auto", "full", "ray_traced", "raster"};
+            current = kNames[size_t(c.render_tier)];
+        }
         else if (strcmp(row.setting, "Preset") == 0)
         {
             ch = {{"Custom", "custom"}, {"Steam Deck", "steam_deck"}};
@@ -337,6 +347,8 @@ namespace
             return c.direct_storage;
         if (strcmp(row.setting, "RtPathTracing") == 0)
             return c.rt_path_tracing;
+        if (strcmp(row.setting, "AgilitySdk") == 0)
+            return c.agility_sdk;
         if (strcmp(row.setting, "Backend") == 0)
             return c.backend == Port::Config::GraphicsBackend::Vulkan;
         return c.hdr;

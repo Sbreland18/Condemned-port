@@ -12,6 +12,7 @@
 // Recording calls go into the current frame, which opens on the first call after EndFrame.
 // EndFrame submits the frame and presents it.
 
+#include "render_caps.h"
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -452,6 +453,13 @@ namespace Rhi
         virtual ~Device() = default;
 
         virtual std::string AdapterName() const = 0;
+        // What the GPU and API can do (render_caps.h), gathered when the device was created.
+        virtual RenderCaps Capabilities() const
+        {
+            RenderCaps caps;
+            caps.adapter = AdapterName();
+            return caps;
+        }
 
         // Submit the current frame, with `present` (or black if null) scaled into the window
         // with its aspect ratio kept, and present it. False on failure (logged).
