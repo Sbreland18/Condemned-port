@@ -1919,7 +1919,7 @@ void CommandProcessor::UpdateUpscaler()
     const auto mode = Port::Config::Get().upscaler_mode;
     // DLSS Ray Reconstruction denoises the ray-traced GI (ReSTIR's) in place of NRD.
     const bool rr = setting == Port::Config::Upscaler::Dlss && Port::Config::Get().rt_ray_reconstruction && m_rt_gi &&
-                    m_observer != nullptr && Port::Config::Get().rt_restir;
+                    m_observer != nullptr && (Port::Config::Get().rt_restir || Port::Config::Get().rt_path_tracing);
     const int key = int(setting) | int(mode) << 4 | int(rr) << 8;
     const uint32_t w = RenderWidth(), h = RenderHeight();
     if (key == m_upscaler_setting && w == m_upscaler_size[0] && h == m_upscaler_size[1])

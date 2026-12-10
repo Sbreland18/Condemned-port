@@ -1019,3 +1019,61 @@ Level 1 alley, by script, with the scratch mods folders outside the repository:
 - The emissive light reaches other surfaces only through the ray-traced GI (`RtGi`); with it
   off, emissive does nothing.
 - Switching the option in game was not tried in a run; the start-up path that applies it was.
+
+## Path tracing (`RtPathTracing`, `RtBounces`)
+
+The full path-tracing mode. It is off by default (`RtPathTracing = off`, PC Settings > Ray
+tracing > Path tracing (multi-bounce), applied at the next start); the hybrid RT above stays
+the default. Turning it on also turns on the ray-traced GI with ReSTIR. `RtBounces` (1-8,
+default 3) is the number of diffuse bounces a path takes.
+
+### How it works
+
+It is the ReSTIR GI passes with two changes (`kRestirCommon`; the constants' `reuse[3]` is
+0x100 | the bounces after the first hit, 0 in the hybrid mode).
+
+- **Multi-bounce diffuse.** Where a sample ray hits a textured surface, the path goes on
+  (`FurtherBounces`) for `RtBounces - 1` more cosine-distributed bounces. Each hit is lit by
+  one engine light (shadowed, as the first hit) and its material's emission, weighed by the
+  textures along the way; Russian roulette ends paths after the third hit.
+- **Specular.** Each pixel's material (material overrides; the pixel's draw is found by a ray
+  along the view, as for its texture) has a diffuse lobe and a GGX specular lobe:
+  - F0 is lerp(4%, texture, metallic), with Schlick's Fresnel and Smith's masking;
+  - the diffuse part is (1 - F)(1 - metallic) x texture / pi.
+
+  The pixel's new sample is drawn from the cosine lobe or, with probability
+  0.5 (1 - roughness) + 0.5 metallic, from GGX half-vectors. Its weight uses that mixture's
+  probability density. The reservoirs' target is the luminance of BRDF x cosine x light, in
+  the sample pass (new sample, the last frame's reservoir) and in the resolve pass
+  (neighbours). The resolve sends BRDF x cosine x light x W, divided by the texture so that
+  NRD (or Ray Reconstruction) and the composite treat it as the hybrid's light.
+
+  A default material (fully rough, not metallic) never samples the specular lobe. Its BRDF is
+  then the hybrid's texture / pi, so without material overrides path tracing differs from the
+  hybrid only by the extra bounces.
+
+### Verification
+
+Level 1 alley, 160 s after the menu, with the scratch mods folders of "Material overrides"
+(region averages of the screenshots, 0-255):
+
+- **Bounces.** The green emissive debris (`EmissiveStrength = 8`): its glow measures 67.2
+  green with path tracing against 59.1 with the hybrid GI. Around it, 15.7 against 15.5. With
+  no emission, the alley's GI is too faint for the extra bounces to show (the engine's light
+  list holds at most two lights here).
+- **Specular.** Every texture given `Roughness = 0.2`, `Metallic = 1` (521 .ini files) with
+  the same emissive debris. The glow then stays on the debris and the kerb as a sharp
+  reflection, and the wall behind is no longer lit diffusely, as metals reflect without a
+  diffuse part.
+- **Speed.** At the 60 fps cap with path tracing on (RTX 3080 Ti, 1728 x 720).
+- **Debug layer.** Clean, apart from the clear-value performance warning that every run shows.
+
+### Limits
+
+- The game's own raster lighting is still drawn. Path tracing replaces the GI, not the
+  direct lighting or the game's shadows (RtShadows still applies).
+- Bounces after the first hit are diffuse only, and see only what the frame drew.
+- Specular needs material overrides: without them every surface is fully rough and the
+  specular lobe is never sampled.
+- The specular light goes through the diffuse denoiser (NRD ReBLUR diffuse), which smooths
+  sharp reflections; a specular denoiser is the next item.

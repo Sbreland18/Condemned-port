@@ -85,6 +85,11 @@ namespace Port
         // PBR material overrides (runtime/gpu/material_overrides.h): texture replacements and
         // materials (roughness, metallic, emissive) from <mods>\materials. Applied at once.
         bool material_overrides = true;
+        // Path tracing (docs/phase5-rt.md "Path tracing"): the ray-traced GI (ReSTIR, turned on
+        // with it) follows each path for RtBounces diffuse bounces (1-8) and samples each
+        // surface's specular lobe as well. Off: the hybrid RT of the other options.
+        bool rt_path_tracing = false;
+        uint32_t rt_bounces = 3;
         // Temporal upscaler / anti-aliasing (runtime/gpu/command_processor.cpp): the scene,
         // drawn with sub-pixel camera jitter, is reconstructed by the vendor upscaler before
         // post-processing and the HUD. Only the upscalers this build has (tools/fetch_sdks.py)

@@ -105,6 +105,11 @@ RtRayReconstruction = on
 # named by each texture's identity (--dump-textures DIR lists them; docs/phase5-rt.md
 # "Material overrides"). Applied at once.
 MaterialOverrides = on
+# Path tracing: the ray-traced GI (turned on with it, with ReSTIR) follows each light path for
+# RtBounces bounces (1-8) and adds the specular reflection of glossy materials. Heavier than the
+# hybrid RT above, which stays the default.
+RtPathTracing = off
+RtBounces = 3
 
 # Temporal upscaler: off, fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12 GPU, or dlss
 # (NVIDIA DLSS, GeForce RTX only). It replaces the jagged edges of the original picture.
@@ -283,6 +288,16 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.rt_ray_reconstruction);
                 else if (Is(name, "MaterialOverrides"))
                     ok = ParseBool(value, c.material_overrides);
+                else if (Is(name, "RtPathTracing"))
+                    ok = ParseBool(value, c.rt_path_tracing);
+                else if (Is(name, "RtBounces"))
+                {
+                    char* end = nullptr;
+                    const unsigned long v = strtoul(value.c_str(), &end, 10);
+                    ok = end != value.c_str() && *end == 0 && v >= 1 && v <= 8;
+                    if (ok)
+                        c.rt_bounces = uint32_t(v);
+                }
                 else if (Is(name, "Upscaler"))
                 {
                     ok = true;

@@ -248,19 +248,26 @@ int main(int argc, char** argv)
     // Ray tracing: only when asked for, and only on a device that has it.
     RtScene rt_scene(presenter.GetDevice());
     const bool rt_shadows = Port::Config::Get().rt_shadows, rt_ao = Port::Config::Get().rt_ao;
-    const bool rt_reflections = Port::Config::Get().rt_reflections, rt_gi = Port::Config::Get().rt_gi;
+    // Path tracing turns on the ray-traced GI, with ReSTIR.
+    const bool rt_path_tracing = Port::Config::Get().rt_path_tracing;
+    const bool rt_reflections = Port::Config::Get().rt_reflections, rt_gi = Port::Config::Get().rt_gi || rt_path_tracing;
+    const bool rt_restir = Port::Config::Get().rt_restir || rt_path_tracing;
     if (rt_view != RtScene::DebugView::Off || rt_shadows || rt_ao || rt_reflections || rt_gi)
     {
         if (rt_scene.Available())
         {
             rt_scene.SetDebugView(rt_view);
             rt_scene.SetStaticCache(Port::Config::Get().rt_static_cache);
-            rt_scene.SetRestir(Port::Config::Get().rt_restir);
+            rt_scene.SetRestir(rt_restir);
+            rt_scene.SetPathTracing(rt_path_tracing ? Port::Config::Get().rt_bounces : 0);
+            if (rt_path_tracing)
+                LOG_RT(INFO, "Path tracing on (graphics.ini RtPathTracing): %u bounces, specular lobes, ReSTIR GI",
+                       Port::Config::Get().rt_bounces);
             rt_scene.SetNrd(Port::Config::Get().rt_nrd);
             if (rt_gi)
                 LOG_RT(INFO, "Global illumination sampling: %s (graphics.ini RtRestir)",
-                       Port::Config::Get().rt_restir ? "ReSTIR" : "twelve fixed rays a pixel");
-            if (rt_gi && Port::Config::Get().rt_restir)
+                       rt_restir ? "ReSTIR" : "twelve fixed rays a pixel");
+            if (rt_gi && rt_restir)
                 LOG_RT(INFO, "Global illumination denoiser: %s (graphics.ini RtNrd)", Port::Config::Get().rt_nrd ? "NRD ReBLUR" : "none");
             if (!Port::Config::Get().rt_static_cache)
                 LOG_RT(INFO, "Static geometry cache off (graphics.ini RtStaticCache): only what the camera draws blocks rays");

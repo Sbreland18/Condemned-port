@@ -45,6 +45,9 @@ public:
     void SetRestir(bool on) { m_restir = on; }
     // NRD ReBLUR on ReSTIR GI's light (below; graphics.ini RtNrd).
     void SetNrd(bool on) { m_nrd = on; }
+    // Path tracing (graphics.ini RtPathTracing, RtBounces; docs/phase5-rt.md "Path tracing"):
+    // ReSTIR GI with paths of `bounces` diffuse bounces and each pixel's specular lobe; 0 off.
+    void SetPathTracing(uint32_t bounces) { m_path_bounces = bounces; }
 
     Rhi::Texture* OnSceneCaptured(const CapturedScene& scene) override;
     // Ray-traced shadows: rays from each pixel of the rectangle to the light, through the last
@@ -112,6 +115,7 @@ private:
     static constexpr uint32_t kRestirNeighbours = 5, kRestirRadius = 24, kRestirHistory = 20;
     Rhi::Texture* TraceRestir(const TraceQuery& query, bool occlusion);
     bool m_restir = true;
+    uint32_t m_path_bounces = 0;
     TracePass m_restir_sample, m_restir_resolve;
     std::unique_ptr<Rhi::Texture> m_reservoirs[2][3], m_restir_info;
     uint32_t m_restir_set = 0;          // the set this frame writes

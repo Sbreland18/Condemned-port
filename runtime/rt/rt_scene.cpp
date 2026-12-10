@@ -238,13 +238,144 @@ bool Surface(int2 p, out float4 c, out float3 n)
         n = -n;
     return true;
 }
+// Path tracing (graphics.ini RtPathTracing; g_Reuse.w: 0 off, else 0x100 | the diffuse bounces
+// after the first hit). Each pixel's surface has a material (material overrides; default
+// rough and not metallic): its texture, roughness and metallic. Its samples are drawn from a
+// mix of the cosine and the GGX specular lobe, and weighed by the whole BRDF.
+struct Material
+{
+    float3 albedo;
+    float roughness, metallic;
+};
+static bool s_path_tracing = false;
+static Material s_material; // the pixel's, with path tracing
+Material PixelMaterial(float3 albedo, bool found, uint index)
+{
+    Material m;
+    m.albedo = albedo;
+    m.roughness = 1.0;
+    m.metallic = 0.0;
+    if (found)
+    {
+        const float2 rm = DrawRoughnessMetallic(index);
+        m.roughness = rm.x;
+        m.metallic = rm.y;
+    }
+    return m;
+}
+float GgxD(float ndoth, float a2)
+{
+    const float d = ndoth * ndoth * (a2 - 1.0) + 1.0;
+    return a2 / (kPi * d * d);
+}
+float SmithG1(float ndotx, float a2) { return 2.0 * ndotx / (ndotx + sqrt(a2 + (1.0 - a2) * ndotx * ndotx)); }
+float Alpha2(Material m)
+{
+    const float a = max(m.roughness * m.roughness, 0.002);
+    return a * a;
+}
+// How often the specular lobe is sampled: never for a fully rough dielectric (the default).
+float SpecularChance(Material m) { return saturate(0.5 * (1.0 - m.roughness) + 0.5 * m.metallic); }
+// The BRDF times the cosine for light arriving along l, seen from v (unit vectors).
+float3 BrdfCos(Material m, float3 n, float3 v, float3 l)
+{
+    const float ndotl = dot(n, l);
+    if (ndotl <= 0.0)
+        return 0.0;
+    if (SpecularChance(m) <= 0.0)
+        return m.albedo / kPi * ndotl;
+    const float ndotv = max(dot(n, v), 1e-4);
+    const float3 h = normalize(v + l);
+    const float a2 = Alpha2(m);
+    const float3 f0 = lerp(float3(0.04, 0.04, 0.04), m.albedo, m.metallic);
+    const float3 F = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(v, h)), 5.0);
+    const float3 specular = F * (GgxD(saturate(dot(n, h)), a2) * SmithG1(ndotl, a2) * SmithG1(ndotv, a2) / (4.0 * ndotv));
+    return (1.0 - F) * (1.0 - m.metallic) * m.albedo / kPi * ndotl + specular;
+}
+// The probability density of direction l from SampleDirection.
+float DirectionPdf(Material m, float3 n, float3 v, float3 l)
+{
+    const float ndotl = dot(n, l);
+    if (ndotl <= 0.0)
+        return 0.0;
+    const float s = SpecularChance(m);
+    float pdf = (1.0 - s) * ndotl / kPi;
+    if (s > 0.0)
+    {
+        const float3 h = normalize(v + l);
+        const float ndoth = saturate(dot(n, h));
+        pdf += s * GgxD(ndoth, Alpha2(m)) * ndoth / (4.0 * max(dot(v, h), 1e-4));
+    }
+    return pdf;
+}
+float3 SampleDirection(Material m, float3 n, float3 t, float3 b, float3 v, inout uint rng)
+{
+    const float u = Random(rng), phi = 6.2831853 * Random(rng);
+    if (Random(rng) < SpecularChance(m))
+    {
+        const float cos_h = sqrt((1.0 - u) / (1.0 + (Alpha2(m) - 1.0) * u)), sin_h = sqrt(1.0 - cos_h * cos_h);
+        const float3 h = t * (cos(phi) * sin_h) + b * (sin(phi) * sin_h) + n * cos_h;
+        return reflect(-v, h);
+    }
+    return t * (cos(phi) * sqrt(u)) + b * (sin(phi) * sqrt(u)) + n * sqrt(1.0 - u);
+}
 // The sample (position x, light L) as seen from the pixel at c with normal n: its target
-// weight (the light's luminance times the cosine).
+// weight (the light's luminance times the cosine; with path tracing, times the BRDF).
 float Target(float3 x, float3 L, float3 c, float3 n)
 {
     const float3 d = x - c;
     const float len = length(d);
-    return len > 0.0 ? Luminance(L) * max(dot(n, d / len), 0.0) : 0.0;
+    if (len <= 0.0)
+        return 0.0;
+    if (s_path_tracing)
+        return Luminance(BrdfCos(s_material, n, -normalize(c), d / len) * L);
+    return Luminance(L) * max(dot(n, d / len), 0.0);
+}
+// Path tracing: the light that reaches p (normal n) over further diffuse bounces, each lit by
+// one engine light and its emission; Russian roulette after the second.
+float3 FurtherBounces(float3 p, float3 n, inout uint rng)
+{
+    float3 sum = 0.0, throughput = 1.0;
+    for (uint k = 0; k < (g_Reuse.w & 0xFFu); k++)
+    {
+        const float3 t = normalize(abs(n.z) < 0.9 ? cross(n, float3(0, 0, 1)) : cross(n, float3(1, 0, 0)));
+        const float3 b = cross(n, t);
+        const float u = Random(rng), phi = 6.2831853 * Random(rng);
+        const float3 dir = t * (cos(phi) * sqrt(u)) + b * (sin(phi) * sqrt(u)) + n * sqrt(1.0 - u);
+        RayDesc ray;
+        ray.Origin = p + n * 0.5;
+        ray.Direction = dir;
+        ray.TMin = 0.0;
+        ray.TMax = g_Params.z;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+        q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
+        q.Proceed();
+        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+            break;
+        const float hit_t = q.CommittedRayT();
+        const uint prim = Prim(q.CommittedInstanceID(), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex());
+        const uint index = FindDrawIndex(prim);
+        const uint4 draw = DrawEntry(index);
+        if ((draw.w & 1u) == 0u)
+            break;
+        const float3 pa = Corner(prim, 0);
+        float3 hn = normalize(cross(Corner(prim, 1) - pa, Corner(prim, 2) - pa));
+        if (dot(hn, dir) > 0.0)
+            hn = -hn;
+        const float3 albedo = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), hit_t * 0.5).rgb;
+        p = ray.Origin + dir * hit_t;
+        sum += throughput * albedo * (DirectLight(p, hn, Random(rng)) + DrawEmissive(index));
+        throughput *= albedo;
+        if (k >= 1)
+        {
+            const float keep = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+            if (Random(rng) >= keep)
+                break;
+            throughput /= keep;
+        }
+        n = hn;
+    }
+    return sum;
 }
 struct Reservoir
 {
@@ -281,7 +412,8 @@ void main(uint3 id : SV_DispatchThreadID)
     if (Surface(p, c, n))
     {
         float3 colour;
-        const bool textured = PixelTexture(c.xyz, colour);
+        uint material_index;
+        const bool textured = PixelTexture(c.xyz, colour, material_index);
         const float3 t = normalize(abs(n.z) < 0.9 ? cross(n, float3(0, 0, 1)) : cross(n, float3(1, 0, 0)));
         const float3 b = cross(n, t);
         const float3 origin = c.xyz + g_EyeShift.xyz + n * (0.5 + 0.001 * length(c.xyz));
@@ -318,9 +450,19 @@ void main(uint3 id : SV_DispatchThreadID)
             r.L = 0.0;
             r.w_sum = 0.0;
             r.M = 0.0;
-            // The new sample: a cosine-distributed ray (pdf cos / pi).
-            const float v = Random(rng), phi = 6.2831853 * Random(rng);
-            const float3 dir = t * (cos(phi) * sqrt(v)) + b * (sin(phi) * sqrt(v)) + n * sqrt(1.0 - v);
+            // The new sample: a cosine-distributed ray (pdf cos / pi); with path tracing, from
+            // the pixel material's mix of cosine and specular lobes.
+            s_path_tracing = g_Reuse.w != 0u;
+            s_material = PixelMaterial(colour, g_TableInfo.x > 0, material_index);
+            const float3 view = -normalize(c.xyz);
+            float3 dir;
+            if (s_path_tracing)
+                dir = SampleDirection(s_material, n, t, b, view, rng);
+            else
+            {
+                const float v = Random(rng), phi = 6.2831853 * Random(rng);
+                dir = t * (cos(phi) * sqrt(v)) + b * (sin(phi) * sqrt(v)) + n * sqrt(1.0 - v);
+            }
             RayDesc ray;
             ray.Origin = origin;
             ray.Direction = dir;
@@ -330,7 +472,7 @@ void main(uint3 id : SV_DispatchThreadID)
             q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
             q.Proceed();
             float3 x = 0.0, L = 0.0;
-            if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            if (dot(n, dir) > 0.0 && q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
                 const float hit_t = q.CommittedRayT();
                 const uint prim = Prim(q.CommittedInstanceID(), q.CommittedGeometryIndex(), q.CommittedPrimitiveIndex());
@@ -345,11 +487,13 @@ void main(uint3 id : SV_DispatchThreadID)
                     const float3 albedo = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), hit_t * 0.5).rgb;
                     // Lit by an engine light, and glowing if its material says so.
                     L = albedo * (DirectLight(origin + dir * hit_t, hn, Random(rng)) + DrawEmissive(index));
+                    if (s_path_tracing)
+                        L += albedo * FurtherBounces(origin + dir * hit_t, hn, rng);
                     x = origin + dir * hit_t - g_EyeShift.xyz;
                 }
             }
-            const float cosine = max(dot(n, dir), 1e-4);
-            Add(r, x, L, Target(x, L, c.xyz, n) / (cosine / kPi), 1.0, rng);
+            const float pdf = s_path_tracing ? DirectionPdf(s_material, n, view, dir) : max(dot(n, dir), 1e-4) / kPi;
+            Add(r, x, L, pdf > 0.0 ? Target(x, L, c.xyz, n) / pdf : 0.0, 1.0, rng);
             // The previous frame's reservoir of the same surface.
             if (g_PrevShift.w > 0.0)
             {
@@ -469,6 +613,14 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
     const float3 c = C.xyz, n = UnpackNormal(C.w);
+    s_path_tracing = g_Reuse.w != 0u;
+    if (s_path_tracing)
+    {
+        float3 colour;
+        uint index = 0;
+        const bool found = g_TableInfo.x > 0 && PixelTexture(c, colour, index);
+        s_material = PixelMaterial(info.rgb, found, index);
+    }
     uint rng = Hash(uint(p.x) * 7919u + uint(p.y) * 104729u + g_Info.w * 15485863u);
     Reservoir r;
     r.x = 0.0;
@@ -513,6 +665,10 @@ void main(uint3 id : SV_DispatchThreadID)
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
             irradiance = r.L * (max(dot(n, ray.Direction), 0.0) / kPi * W);
+            // Path tracing: the light the BRDF sends to the eye, divided by the texture as the
+            // hybrid's light is before it is applied (and denoised).
+            if (s_path_tracing)
+                irradiance = BrdfCos(s_material, n, -normalize(c), ray.Direction) * r.L * W / max(info.rgb, 0.02);
             hit = d;
         }
         else
@@ -2037,6 +2193,7 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
     c.reuse[0] = kRestirNeighbours;
     c.reuse[1] = kRestirRadius;
     c.reuse[2] = kRestirHistory;
+    c.reuse[3] = m_path_bounces > 0 ? 0x100u | (m_path_bounces - 1) : 0u;
     const uint32_t groups_x = (c.trace.rect[2] - c.trace.rect[0] + 7) / 8, groups_y = (c.trace.rect[3] - c.trace.rect[1] + 7) / 8;
     auto (&written)[3] = m_reservoirs[m_restir_set];
     auto (&history)[3] = m_reservoirs[m_restir_set ^ 1];
