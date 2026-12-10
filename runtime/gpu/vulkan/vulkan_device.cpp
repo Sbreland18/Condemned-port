@@ -2814,28 +2814,56 @@ namespace
                 LOG_GPU(WARN, "Vulkan: HDR requested but the driver has no VK_EXT_swapchain_colorspace; presenting SDR");
                 return;
             }
+            const float windows = Rhi::SdrWhiteLevelNits(display.gdi_name.c_str());
+            m_auto_paper_white = windows >= 80.0f ? windows : 200.0f;
+            m_display_peak = display.max_nits > 0.0f ? display.max_nits : 1000.0f;
             if (m_paper_white <= 0.0f)
-            {
-                const float windows = Rhi::SdrWhiteLevelNits(display.gdi_name.c_str());
-                m_paper_white = windows >= 80.0f ? windows : 200.0f;
-                LOG_GPU(INFO, "Vulkan: paper white auto: %.0f nits (%s)", double(m_paper_white),
+                LOG_GPU(INFO, "Vulkan: paper white auto: %.0f nits (%s)", double(m_auto_paper_white),
                         windows >= 80.0f ? "Windows SDR content brightness" : "SDR content brightness unknown; default");
-            }
-            if (m_peak <= 0.0f)
-            {
-                constexpr float kAutoPeakRatio = 4.0f;
-                const float peak = display.max_nits > 0.0f ? display.max_nits : 1000.0f;
-                m_peak = std::min(peak, kAutoPeakRatio * m_paper_white);
+            ResolveHdrLevels(m_paper_white, m_peak);
+            if (m_peak_requested <= 0.0f)
                 LOG_GPU(INFO, "Vulkan: peak brightness auto: %.0f nits (display %.0f, at most %.0fx paper white)", double(m_peak),
-                        double(peak), double(kAutoPeakRatio));
-            }
-            m_peak = std::max(m_peak, m_paper_white);
+                        double(m_display_peak), double(kAutoPeakRatio));
             m_hdr = true;
         }
 
         // HDR10 mastering metadata (VK_EXT_hdr_metadata), the values the D3D12 backend sets:
         // Rec.2020 primaries, D65 white, the peak as the mastering and content maximum, paper
         // white as the frame-average maximum.
+        // The levels in use from the requested ones (0 = automatic, see ChooseOutputFormat).
+        void ResolveHdrLevels(float paper_white, float peak)
+        {
+            m_peak_requested = peak;
+            m_paper_white = paper_white > 0.0f ? paper_white : m_auto_paper_white;
+            m_peak = peak > 0.0f ? peak : std::min(m_display_peak, kAutoPeakRatio * m_paper_white);
+            m_peak = std::max(m_peak, m_paper_white);
+        }
+
+    public:
+        HdrState Hdr() const override
+        {
+            return {m_hdr, m_paper_white, m_peak, m_display_peak, m_auto_paper_white};
+        }
+
+        void SetHdrLevels(float paper_white_nits, float peak_nits, float black) override
+        {
+            m_hdr_black = std::clamp(black, -0.2f, 0.2f);
+            if (!m_hdr)
+                return;
+            const float pw = m_paper_white, peak = m_peak;
+            ResolveHdrLevels(paper_white_nits, peak_nits);
+            if ((pw != m_paper_white || peak != m_peak) && m_hdr_metadata && m_swapchain != VK_NULL_HANDLE)
+                SetHdrMetadata();
+            LOG_GPU(INFO, "Vulkan: HDR levels: paper white %.0f nits, peak %.0f nits, black point %+.3f", double(m_paper_white),
+                    double(m_peak), double(m_hdr_black));
+        }
+
+        void SetHdrTestPattern(bool on) override
+        {
+            m_test_pattern = on;
+        }
+
+    private:
         void SetHdrMetadata()
         {
             VkHdrMetadataEXT md{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
@@ -4370,6 +4398,8 @@ namespace
                     float color[12];
                 } constants{src_index, m_linear_clamp, m_paper_white, m_peak, {}};
                 std::memcpy(constants.color, m_color, sizeof(m_color));
+                constants.color[7] = m_hdr ? m_hdr_black : 0.0f;                // g_Color1.w
+                constants.color[11] = m_hdr && m_test_pattern ? 1.0f : 0.0f; // g_Color2.w
                 DrawFullscreen(*m_present, (float(m_extent.width) - w) * 0.5f, (float(m_extent.height) - h) * 0.5f, w, h, &constants,
                                sizeof(constants));
             }
@@ -5158,6 +5188,10 @@ namespace
         // Output (ChooseOutputFormat) and the present pass.
         bool m_hdr_requested = false, m_hdr = false, m_hdr_logged = false;
         float m_peak = 0.0f, m_paper_white = 0.0f;
+        float m_peak_requested = 0.0f;                                 // 0 = automatic
+        float m_auto_paper_white = 200.0f, m_display_peak = 1000.0f;  // ChooseOutputFormat
+        float m_hdr_black = 0.0f;                                      // SetHdrLevels
+        bool m_test_pattern = false;                                   // SetHdrTestPattern
         VkFormat m_present_format = VK_FORMAT_UNDEFINED; // the format m_present and m_overlay_blit were made for
         std::unique_ptr<Rhi::Pipeline> m_present, m_overlay_blit;
         uint32_t m_linear_clamp = 0;

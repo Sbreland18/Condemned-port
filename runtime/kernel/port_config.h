@@ -36,6 +36,9 @@ namespace Port
         // display's reported peak, at most 4x paper white).
         bool hdr = true;
         float paper_white = 0.0f, peak_brightness = 0.0f;
+        // HDR black point in steps of half a percent of the SDR code range, -10 (lift) to 10
+        // (crush); 0 = as the title draws it (Rhi::Device::SetHdrLevels).
+        int black_level = 0;
         // Window (runtime/gpu/presenter.cpp): start in borderless fullscreen (Alt+Enter / F11
         // toggle either way).
         bool borderless = false;
@@ -211,6 +214,20 @@ namespace Port
     // MenuBack keys (bindings.ini; Escape) into the B button, so they go back a screen.
     void SetMenuActive(bool active);
     bool MenuActive();
+
+    // HDR10 output as the presenter found it (render thread sets it after the device starts,
+    // and again when the levels change), for the PC Settings > HDR calibration page.
+    struct HdrDisplay
+    {
+        bool active = false; // HDR10 presented (setting on and the display in HDR mode)
+        float paper_white = 0.0f, peak = 0.0f, display_peak = 0.0f, auto_paper_white = 0.0f;
+    };
+    void SetHdrDisplay(const HdrDisplay& hdr);
+    HdrDisplay GetHdrDisplay();
+    // The HDR calibration page has the focus (patches/xui_menu_input.cpp): the presenter draws
+    // the test marks.
+    void SetHdrCalibrating(bool on);
+    bool HdrCalibrating();
 
     // Back-buffer width for `aspect` (or, when it is 0, for display_width : display_height),
     // rounded to a multiple of 32 pixels: from 1280 (16:9) to 2560 (32:9). Call after

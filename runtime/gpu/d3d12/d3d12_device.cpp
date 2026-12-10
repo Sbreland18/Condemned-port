@@ -863,6 +863,8 @@ namespace
                         float color[12];
                     } constants{TextureIndex(*present, Rhi::Swizzle{}), m_linear_clamp, m_paper_white, m_peak, {}};
                     std::memcpy(constants.color, m_color, sizeof(m_color));
+                    constants.color[7] = m_hdr ? m_hdr_black : 0.0f;               // g_Color1.w
+                    constants.color[11] = m_hdr && m_test_pattern ? 1.0f : 0.0f; // g_Color2.w
                     TransitionPending();
                     m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
                     const D3D12_VIEWPORT vp{(float(m_width) - w) * 0.5f, (float(m_height) - h) * 0.5f, w, h, 0.0f, 1.0f};
@@ -3670,28 +3672,76 @@ namespace
                         LOG_GPU(WARN, "D3D12: HDR requested but the display is not in HDR mode; presenting SDR");
                         return;
                     }
+                    const float windows = Rhi::SdrWhiteLevelNits(desc.DeviceName);
+                    m_auto_paper_white = windows >= 80.0f ? windows : 200.0f;
+                    m_display_peak = desc.MaxLuminance > 0.0f ? desc.MaxLuminance : 1000.0f;
                     if (m_paper_white <= 0.0f)
-                    {
-                        const float windows = Rhi::SdrWhiteLevelNits(desc.DeviceName);
-                        m_paper_white = windows >= 80.0f ? windows : 200.0f;
-                        LOG_GPU(INFO, "D3D12: paper white auto: %.0f nits (%s)", double(m_paper_white),
+                        LOG_GPU(INFO, "D3D12: paper white auto: %.0f nits (%s)", double(m_auto_paper_white),
                                 windows >= 80.0f ? "Windows SDR content brightness" : "SDR content brightness unknown; default");
-                    }
-                    if (m_peak <= 0.0f)
-                    {
-                        constexpr float kAutoPeakRatio = 4.0f;
-                        const float display = desc.MaxLuminance > 0.0f ? desc.MaxLuminance : 1000.0f;
-                        m_peak = std::min(display, kAutoPeakRatio * m_paper_white);
+                    ResolveHdrLevels(m_paper_white, m_peak);
+                    if (m_peak_requested <= 0.0f)
                         LOG_GPU(INFO, "D3D12: peak brightness auto: %.0f nits (display %.0f, at most %.0fx paper white)",
-                                double(m_peak), double(display), double(kAutoPeakRatio));
-                    }
-                    m_peak = std::max(m_peak, m_paper_white);
+                                double(m_peak), double(m_display_peak), double(kAutoPeakRatio));
                     m_hdr = true;
                     m_back_format = DXGI_FORMAT_R10G10B10A2_UNORM;
                     return;
                 }
             }
             LOG_GPU(WARN, "D3D12: HDR requested but the window's display was not found; presenting SDR");
+        }
+
+        // The levels in use from the requested ones (0 = automatic, see ChooseOutputFormat).
+        void ResolveHdrLevels(float paper_white, float peak)
+        {
+            m_peak_requested = peak;
+            m_paper_white = paper_white > 0.0f ? paper_white : m_auto_paper_white;
+            m_peak = peak > 0.0f ? peak : std::min(m_display_peak, kAutoPeakRatio * m_paper_white);
+            m_peak = std::max(m_peak, m_paper_white);
+        }
+
+    public:
+        HdrState Hdr() const override
+        {
+            return {m_hdr, m_paper_white, m_peak, m_display_peak, m_auto_paper_white};
+        }
+
+        void SetHdrLevels(float paper_white_nits, float peak_nits, float black) override
+        {
+            m_hdr_black = std::clamp(black, -0.2f, 0.2f);
+            if (!m_hdr)
+                return;
+            const float pw = m_paper_white, peak = m_peak;
+            ResolveHdrLevels(paper_white_nits, peak_nits);
+            if (pw != m_paper_white || peak != m_peak)
+                SetHdrMetadata();
+            LOG_GPU(INFO, "D3D12: HDR levels: paper white %.0f nits, peak %.0f nits, black point %+.3f", double(m_paper_white),
+                    double(m_peak), double(m_hdr_black));
+        }
+
+        void SetHdrTestPattern(bool on) override
+        {
+            m_test_pattern = on;
+        }
+
+    private:
+        // HDR10 mastering metadata: Rec.2020 primaries, D65 white (units of 0.00002), luminance
+        // in nits (max) and 0.0001 nits (min); content light levels from the peak and paper white.
+        void SetHdrMetadata()
+        {
+            ComPtr<IDXGISwapChain4> sc4;
+            if (FAILED(m_swap_chain.As(&sc4)))
+                return;
+            DXGI_HDR_METADATA_HDR10 md{};
+            md.RedPrimary[0] = 35400, md.RedPrimary[1] = 14600;
+            md.GreenPrimary[0] = 8500, md.GreenPrimary[1] = 39850;
+            md.BluePrimary[0] = 6550, md.BluePrimary[1] = 2300;
+            md.WhitePoint[0] = 15635, md.WhitePoint[1] = 16450;
+            md.MaxMasteringLuminance = UINT(m_peak);
+            md.MinMasteringLuminance = 1; // 0.0001 nits
+            md.MaxContentLightLevel = UINT16(std::min(m_peak, 10000.0f));
+            md.MaxFrameAverageLightLevel = UINT16(std::min(m_paper_white, 10000.0f));
+            sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(md), &md);
+            m_metadata = md;
         }
 
         bool SetHdrColorSpace()
@@ -3706,18 +3756,8 @@ namespace
                 LOG_GPU(WARN, "D3D12: the swap chain does not accept the HDR10 colour space; presenting SDR");
                 return false;
             }
-            // Mastering metadata: Rec.2020 primaries, D65 white (units of 0.00002), luminance in
-            // nits (max) and 0.0001 nits (min); content light levels from the peak and paper white.
-            DXGI_HDR_METADATA_HDR10 md{};
-            md.RedPrimary[0] = 35400, md.RedPrimary[1] = 14600;
-            md.GreenPrimary[0] = 8500, md.GreenPrimary[1] = 39850;
-            md.BluePrimary[0] = 6550, md.BluePrimary[1] = 2300;
-            md.WhitePoint[0] = 15635, md.WhitePoint[1] = 16450;
-            md.MaxMasteringLuminance = UINT(m_peak);
-            md.MinMasteringLuminance = 1; // 0.0001 nits
-            md.MaxContentLightLevel = UINT16(std::min(m_peak, 10000.0f));
-            md.MaxFrameAverageLightLevel = UINT16(std::min(m_paper_white, 10000.0f));
-            sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(md), &md);
+            SetHdrMetadata();
+            const DXGI_HDR_METADATA_HDR10& md = m_metadata;
             LOG_GPU(INFO,
                     "D3D12: HDR10 output: colour space G2084/P2020 (ST.2084, Rec.2020), format R10G10B10A2_UNORM, paper "
                     "white %.0f nits, peak %.0f nits; metadata MaxMasteringLuminance %u, MaxCLL %u, MaxFALL %u",
@@ -3745,6 +3785,11 @@ namespace
         HWND m_hwnd = nullptr;
         bool m_hdr_requested = false, m_hdr = false;
         float m_peak = 0.0f, m_paper_white = 200.0f;
+        float m_peak_requested = 0.0f;                                 // 0 = automatic
+        float m_auto_paper_white = 200.0f, m_display_peak = 1000.0f;  // ChooseOutputFormat
+        float m_hdr_black = 0.0f;                                      // SetHdrLevels
+        bool m_test_pattern = false;                                   // SetHdrTestPattern
+        DXGI_HDR_METADATA_HDR10 m_metadata{};
         float m_color[12] = {}; // SetColorMatrix: three rows of four (w of the first = 1 when set)
         DXGI_FORMAT m_back_format = kBackBufferFormat;
         std::string m_capture_path; // --capture-output: written after the next present

@@ -10,7 +10,9 @@
 // instead of graphics.ini. Controls & Audio's last row opens Accessibility
 // (frontEnd_PCAcc.xur: colour filter, subtitle size, achievement pop-ups). PC Settings also opens Ray Tracing
 // (frontEnd_PCRt.xur: the ray-traced effects, docs/phase5-rt.md) and Advanced (frontEnd_PCAdv.xur:
-// the rendering tier and the Agility SDK, runtime/gpu/render_caps.h). All pages work the same way.
+// the rendering tier and the Agility SDK, runtime/gpu/render_caps.h) and HDR (frontEnd_PCHdr.xur:
+// paper white, peak brightness and black level, applied at once by runtime/gpu/presenter.cpp,
+// which draws test marks while the page has the focus). All pages work the same way.
 // Its rows are plain XUI checkboxes and choice lists with the Ids below and no class override
 // (the game's own option classes would write its profile settings). This file gives them
 // their values and applies what the player picks:
@@ -84,10 +86,11 @@ namespace
         kAccessPage,
         kRtPage,
         kAdvPage, // Advanced: the rendering tier and the newer DirectX 12 features
+        kHdrPage, // HDR calibration: only when HDR10 is presented (Port::GetHdrDisplay)
         kPageCount
     };
     constexpr const char* kPageFiles[kPageCount] = {"frontEnd_PC.xur", "frontEnd_PCFx.xur", "frontEnd_PCIn.xur", "frontEnd_PCAcc.xur",
-                                                    "frontEnd_PCRt.xur", "frontEnd_PCAdv.xur"};
+                                                    "frontEnd_PCRt.xur", "frontEnd_PCAdv.xur", "frontEnd_PCHdr.xur"};
 
     struct Row
     {
@@ -102,7 +105,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 48> g_rows = {{
+    std::array<Row, 51> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -151,6 +154,9 @@ namespace
         {kRtPage, "RT_PathTracing", "RtPathTracing", false, {}},
         {kAdvPage, "ADV_Tier", "RenderTier", true, {}}, // applied at the next start (presenter.cpp)
         {kAdvPage, "ADV_Agility", "AgilitySdk", false, {}},
+        {kHdrPage, "HDR_PaperWhite", "PaperWhite", true, {}}, // applied at once (presenter.cpp)
+        {kHdrPage, "HDR_Peak", "PeakBrightness", true, {}},
+        {kHdrPage, "HDR_Black", "BlackLevel", true, {}},
     }};
     // Each page's scene while it is (or was last) open: the Effects page opens on top of the
     // PC Settings page, which stays and is used again after Back.
@@ -168,6 +174,8 @@ namespace
 
     // The choices of a list, with the index of the current setting (a value not among the
     // presets, e.g. FrameRateLimit = 100 typed into graphics.ini, is added as its own choice).
+    constexpr const char* kNotAvailable = "n/a"; // an HDR row's only item without HDR10 output
+
     int BuildChoices(Row& row, const Port::Config& c)
     {
         auto& ch = row.choices;
@@ -260,6 +268,39 @@ namespace
         {
             ch = {{"Custom", "custom"}, {"Steam Deck", "steam_deck"}};
             current = c.preset == Port::Config::Preset::SteamDeck ? "steam_deck" : "custom";
+        }
+        else if (row.page == kHdrPage)
+        {
+            // Without HDR10 output the rows offer nothing to choose: one item saying why
+            // (greyed out, in effect). Otherwise "Auto" shows the level it stands for now.
+            const Port::HdrDisplay hdr = Port::GetHdrDisplay();
+            if (!hdr.active)
+            {
+                ch = {{c.hdr ? "Not in HDR" : "HDR is off", kNotAvailable}};
+                current = kNotAvailable;
+            }
+            else if (strcmp(row.setting, "PaperWhite") == 0)
+            {
+                ch = {{"Auto (" + Number(std::round(hdr.auto_paper_white)) + ")", "auto"}};
+                for (int v : {80, 100, 120, 140, 160, 180, 200, 240, 280, 320, 400, 480})
+                    ch.push_back({std::to_string(v), std::to_string(v)});
+                current = c.paper_white > 0.0f ? Number(c.paper_white) : "auto";
+            }
+            else if (strcmp(row.setting, "PeakBrightness") == 0)
+            {
+                const float pw = c.paper_white > 0.0f ? c.paper_white : hdr.auto_paper_white;
+                const float automatic = std::max(std::min(hdr.display_peak, 4.0f * pw), pw);
+                ch = {{"Auto (" + Number(std::round(automatic)) + ")", "auto"}};
+                for (int v : {300, 400, 500, 600, 700, 800, 1000, 1200, 1500, 2000, 4000, 10000})
+                    ch.push_back({std::to_string(v), std::to_string(v)});
+                current = c.peak_brightness > 0.0f ? Number(c.peak_brightness) : "auto";
+            }
+            else
+            {
+                for (int v = -10; v <= 10; v++)
+                    ch.push_back({v == 0 ? "0 (original)" : (v > 0 ? "+" : "") + std::to_string(v), std::to_string(v)});
+                current = std::to_string(c.black_level);
+            }
         }
         else if (strcmp(row.setting, "LowLatency") == 0)
         {
@@ -449,6 +490,8 @@ namespace
 
     void Apply(const Row& row, int value)
     {
+        if (row.list && row.choices[size_t(value)].value == kNotAvailable)
+            return;
         bool ok = true;
         if (row.page == kInputPage)
             ok = Port::SetOwnedSetting(row.setting, row.list ? row.choices[size_t(value)].value : value ? "on" : "off");

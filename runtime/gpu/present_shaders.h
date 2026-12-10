@@ -12,7 +12,8 @@ inline constexpr char kBlitCommon[] = R"HLSL(
 cbuffer SharedConstants : register(b2, space4)
 {
     uint g_Texture; uint g_Sampler; float g_PaperWhite; float g_Peak;
-    float4 g_Color0, g_Color1, g_Color2; // present only: colour matrix rows (xyz); g_Color0.w = 1 when set
+    float4 g_Color0, g_Color1, g_Color2; // present only: colour matrix rows (xyz); g_Color0.w = 1 when set;
+                                         // HDR10: g_Color1.w black point, g_Color2.w = 1 for the test marks
 };
 float3 ColorMatrix(float3 lin)
 {
@@ -58,9 +59,44 @@ static const float3x3 kRec709To2020 = float3x3(0.6274040, 0.3292820, 0.0433136,
                                                0.0163916, 0.0880132, 0.8955950);
 )HLSL";
 inline constexpr char kBlitPixelHdr[] = R"HLSL(
+// The black point (PC Settings > HDR calibration, g_Color1.w = b): the SDR code values are
+// remapped so that b becomes black (b > 0 crushes the darkest shades) or black becomes -b
+// (b < 0 lifts them); white stays white.
+float3 BlackPoint(float3 sdr)
+{
+    const float b = g_Color1.w;
+    return saturate((sdr - b) / (1.0 - b));
+}
+// The calibration marks (g_Color2.w = 1), on the picture where the menu's photograph is
+// (right of the notepad), each a square in a pale frame like a print's border:
+//   - left: a disc at the peak setting on a field at 10000 nits, which the display clips to
+//     its own maximum. Raised to the display's peak, the disc disappears into the field.
+//   - right: a disc at a near-black shade (SDR code 0.03 through the black point) on black.
+//     It is just visible when the black point is right.
+float3 TestMarks(float2 uv, float3 nits)
+{
+    const float2 size = float2(0.11, 0.2);
+    const float2 origin[2] = {float2(0.425, 0.6), float2(0.575, 0.6)};
+    [unroll] for (int k = 0; k < 2; k++)
+    {
+        const float2 p = (uv - origin[k]) / size; // 0..1 inside the square
+        const float2 frame = float2(0.008, 0.008 * 16.0 / 9.0) / size; // border, the same width on both axes
+        if (any(p < -frame) || any(p > 1.0 + frame))
+            continue;
+        if (any(p < 0.0) || any(p > 1.0))
+            return g_PaperWhite * 0.6; // the print's border
+        const float2 d = (p - 0.5) * float2(size.x / size.y * 16.0 / 9.0, 1.0); // square units
+        const bool disc = dot(d, d) < 0.09;
+        if (k == 0)
+            return disc ? g_Peak : 10000.0;
+        const float shade = pow(BlackPoint(0.03).x, 2.2) * g_PaperWhite;
+        return disc ? shade : 0.0;
+    }
+    return nits;
+}
 float4 main(V i) : SV_Target
 {
-    float3 sdr = saturate(g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb);
+    float3 sdr = BlackPoint(saturate(g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).rgb));
     float3 lin = saturate(ColorMatrix(pow(sdr, 2.2)));
     float y = dot(lin, float3(0.2126, 0.7152, 0.0722));
     const float knee = 0.75;
@@ -68,6 +104,8 @@ float4 main(V i) : SV_Target
     float ratio = max(g_Peak / g_PaperWhite, 1.0);
     float boost = 1.0 + (ratio - 1.0) * t * t;
     float3 nits = lin * g_PaperWhite * boost;
+    if (g_Color2.w > 0.5)
+        nits = TestMarks(i.uv, nits); // Rec.709 white and grey: the same in Rec.2020
     return float4(Pq(max(mul(kRec709To2020, nits), 0.0)), 1.0);
 }
 )HLSL";

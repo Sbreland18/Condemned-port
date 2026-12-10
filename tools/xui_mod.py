@@ -590,6 +590,7 @@ IN_SCENE = 'frontEnd_PCIn.xur'
 ACC_SCENE = 'frontEnd_PCAcc.xur'
 RT_SCENE = 'frontEnd_PCRt.xur'
 ADV_SCENE = 'frontEnd_PCAdv.xur'
+HDR_SCENE = 'frontEnd_PCHdr.xur'
 # The rows of the PC Settings page, top to bottom. The Ids are what patches/xui_pc_settings.cpp
 # looks up; it fills the choice lists and reads every row back. A 'button' row opens the scene
 # named in its fourth field; a 'button_right' row shares the line of the button above it, on
@@ -608,6 +609,7 @@ PC_ROWS = [
     ('PC_RayTracing', 'button_right', 'Ray tracing', RT_SCENE),
     ('PC_Controls', 'button', 'Controls & Audio', IN_SCENE),
     ('PC_Advanced', 'button', 'Advanced', ADV_SCENE),
+    ('PC_HdrCal', 'button_right', 'HDR', HDR_SCENE),
 ]
 # No room for a footnote below the rows: the settings that apply at the next start say so.
 PC_NOTE = None
@@ -651,6 +653,18 @@ ADV_ROWS = [
     ('ADV_Agility', 'check', 'DirectX 12 Agility SDK'),
 ]
 ADV_NOTE = 'Applied at the next start.'
+# The HDR calibration page (PC Settings > HDR, frontEnd_PCHdr.xur): the HDR10 levels, applied
+# at once (Rhi::Device::SetHdrLevels). While it has the focus the presenter draws two test
+# marks where the menu's photograph is; the notes say what to look for.
+HDR_ROWS = [
+    ('HDR_PaperWhite', 'list', 'Paper white (nits)'),
+    ('HDR_Peak', 'list', 'Peak brightness (nits)'),
+    ('HDR_Black', 'list', 'Black level'),
+]
+HDR_NOTE = ['Peak: raise until the left',
+            'disc just disappears.',
+            'Black: set so the right',
+            'disc is barely visible.']
 
 
 # The Controls & Audio page (PC Settings > Controls & Audio, frontEnd_PCIn.xur): the mouse and
@@ -817,7 +831,8 @@ def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note
     # Lines are 34 units apart, as on the Options page, which leaves room for 13 above the
     # select / back hints; a page with more lines (a note is one) has them closer together, so
     # that the last stays above the hints.
-    lines = sum({'list': 2, 'button_right': 0}.get(r[1], 1) for r in row_defs) + (1 if note_text else 0)
+    notes = [] if not note_text else [note_text] if isinstance(note_text, str) else list(note_text)
+    lines = sum({'list': 2, 'button_right': 0}.get(r[1], 1) for r in row_defs) + len(notes)
     y, step = 165.0, min(34.0, 34.0 * 12 / max(lines - 1, 1))
     rows = []
     ids = [r[0] for r in row_defs]
@@ -877,10 +892,10 @@ def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note
         ed.set(c, 'NavDown', down)
         rows.append(c)
         y += step
-    if note_text:
-        note = ed.clone(label_proto, 'PC_Note')
-        ed.set(note, 'Text', note_text)
-        ed.set(note, 'Position', (lx, y + 12.0, lz))
+    for k, text in enumerate(notes):
+        note = ed.clone(label_proto, 'PC_Note' if k == 0 else 'PC_Note%d' % (k + 1))
+        ed.set(note, 'Text', text)
+        ed.set(note, 'Position', (lx, y + 12.0 + 24.0 * k, lz))
         ed.set(note, 'Width', 460.0)
         ed.set(note, 'PointSize', 16.0)
         rows.append(note)
@@ -917,6 +932,9 @@ def build_package(archive):
     files.insert(i + 5, (RT_SCENE, rt, trailer))
     adv = make_pc_scene(blob, schema, 'Advanced', ADV_ROWS, ADV_NOTE).serialize()
     files.insert(i + 6, (ADV_SCENE, adv, trailer))
+    hdr = make_pc_scene(blob, schema, 'HDR', HDR_ROWS, HDR_NOTE).serialize()
+    files.insert(i + 7, (HDR_SCENE, hdr, trailer))
+    Scene(hdr, schema)
     Scene(adv, schema)
     Scene(acc, schema)
     Scene(rt, schema)

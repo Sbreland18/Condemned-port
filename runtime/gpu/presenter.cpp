@@ -17,6 +17,30 @@
 // Vision Deficiency" (IEEE TVCG 15(6), 2009). E moves the colour lost to the deficiency into
 // channels the viewer still separates, as daltonize.js (Fidaner, Lin and Ozguven) does:
 // green and blue gain 0.7 of the red error, and each keeps its own. One 3x3 matrix,
+// The HDR levels from graphics.ini when they changed (PC Settings > HDR calibration writes them
+// on the game thread), the test marks while that page has the focus, and what is in use for
+// the page to show. Render thread, between frames; SDR output is not affected.
+void Presenter::ApplyHdrLevels()
+{
+    const Port::Config& c = Port::Config::Get();
+    if (c.paper_white != m_hdr_paper_white || c.peak_brightness != m_hdr_peak || c.black_level != m_hdr_black)
+    {
+        m_hdr_paper_white = c.paper_white;
+        m_hdr_peak = c.peak_brightness;
+        m_hdr_black = c.black_level;
+        m_device->SetHdrLevels(c.paper_white, c.peak_brightness, float(c.black_level) * 0.005f);
+        const Rhi::Device::HdrState hdr = m_device->Hdr();
+        Port::SetHdrDisplay({hdr.active, hdr.paper_white, hdr.peak, hdr.display_peak, hdr.auto_paper_white});
+    }
+    if (const bool marks = Port::HdrCalibrating(); marks != m_hdr_test_pattern)
+    {
+        m_hdr_test_pattern = marks;
+        m_device->SetHdrTestPattern(marks);
+        LOG_GPU(INFO, "HDR calibration marks %s%s", marks ? "shown" : "hidden",
+                marks && !m_device->Hdr().active ? " (SDR output: not drawn)" : "");
+    }
+}
+
 // I + E (I - S), applied when the frame is presented (d3d12_device.cpp, ColorMatrix).
 void Presenter::ApplyColorFilter(Port::Config::ColorFilter filter)
 {
@@ -161,6 +185,7 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
         if (tier == Rhi::RenderTier::Raster && caps.ray_tracing)
             LOG_GPU(INFO, "Ray tracing is available but RenderTier = raster: every ray-traced effect stays off");
     }
+    ApplyHdrLevels();
     m_overlay = std::make_unique<PerfOverlay>(*m_device);
     m_achievement_popup = std::make_unique<AchievementPopup>();
     m_achievement_list = std::make_unique<AchievementList>(*m_achievement_popup);
@@ -270,6 +295,7 @@ void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
         m_capture_seconds.pop_back();
     }
     m_overlay->OnFrame(SDL_GetTicksNS());
+    ApplyHdrLevels();
     if (const auto filter = Port::Config::Get().color_filter; !m_color_filter_set || filter != m_color_filter)
     {
         m_color_filter_set = true;

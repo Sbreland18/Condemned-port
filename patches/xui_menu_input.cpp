@@ -62,4 +62,9 @@ void XuiMenuMessage(uint32_t handle, uint32_t message)
     if (Port::MenuActive() != menu)
         LOG_PATCH(INFO, "Menu input %s (%s has the focus)", menu ? "on: Escape goes back" : "off", it->second.second.c_str());
     Port::SetMenuActive(menu);
+    // PC Settings > HDR calibration (patches/xui_pc_settings.cpp): its test marks are drawn
+    // while it has the focus.
+    const bool calibrating = _stricmp(it->second.second.c_str(), "frontEnd_PCHdr.xur") == 0;
+    if (Port::HdrCalibrating() != calibrating)
+        Port::SetHdrCalibrating(calibrating);
 }

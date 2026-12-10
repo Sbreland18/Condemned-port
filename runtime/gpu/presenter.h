@@ -64,6 +64,11 @@ private:
     // graphics.ini ColorFilter, as last given to the device (render thread, OnSwap).
     void ApplyColorFilter(Port::Config::ColorFilter filter);
     bool m_color_filter_set = false;
+    // HDR calibration (graphics.ini PaperWhite / PeakBrightness / BlackLevel), applied live.
+    void ApplyHdrLevels();
+    float m_hdr_paper_white = -1.0f, m_hdr_peak = -1.0f;
+    int m_hdr_black = 0;
+    bool m_hdr_test_pattern = false;
     Port::Config::ColorFilter m_color_filter = Port::Config::ColorFilter::Off;
     bool m_low_latency_set = false;            // title's thread only (OnSwapIssued)
     Port::Config::LowLatency m_low_latency = Port::Config::LowLatency::Off;

@@ -495,6 +495,36 @@ namespace Rhi
         {
             (void)matrix;
         }
+        // HDR10 output (DeviceDesc::hdr) as it is now: whether the display is in HDR mode and
+        // HDR10 is presented, and the levels in use (nits).
+        // Automatic peak: the display's, at most this many times paper white (the picture is
+        // SDR-mastered; expanding its whites much further is glaring rather than detailed).
+        static constexpr float kAutoPeakRatio = 4.0f;
+        struct HdrState
+        {
+            bool active = false;
+            float paper_white = 0.0f, peak = 0.0f;
+            float display_peak = 0.0f;      // what the display reports
+            float auto_paper_white = 0.0f;  // Windows' SDR content brightness
+        };
+        virtual HdrState Hdr() const
+        {
+            return {};
+        }
+        // Changes the HDR10 levels while running (PC Settings > HDR calibration): paper white
+        // and peak in nits, 0 = automatic as in DeviceDesc; black: the SDR picture's black
+        // point, as a fraction of its code range (> 0 crushes, < 0 lifts; 0 = as the title
+        // draws it). The HDR10 metadata follows. No effect on SDR output. Render thread.
+        virtual void SetHdrLevels(float paper_white_nits, float peak_nits, float black)
+        {
+            (void)paper_white_nits, (void)peak_nits, (void)black;
+        }
+        // The calibration marks over the picture (HDR10 only): a mark at the peak level on a
+        // field the display clips, and one just above black on black. Render thread.
+        virtual void SetHdrTestPattern(bool on)
+        {
+            (void)on;
+        }
         virtual bool PrecompileShader(const std::string& hlsl, bool pixel, std::string& error)
         {
             (void)hlsl, (void)pixel, (void)error;

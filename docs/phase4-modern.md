@@ -216,6 +216,42 @@ The keys were scripted, but Spencer was at the PC during the session and could h
 keys too; the two runs reached the menu at different times (the 60 s capture shows credits in
 one run and the main menu in the other). The luminance results do not depend on the input.
 
+### HDR calibration (PC Settings > HDR)
+
+PC Settings has an **HDR** button next to Advanced, which opens `frontEnd_PCHdr.xur`. It is
+built by `tools/xui_mod.py` from the Options page, like the other pages. Its three rows apply at
+once: the presenter reads them between frames (`Presenter::ApplyHdrLevels` →
+`Rhi::Device::SetHdrLevels`) and the HDR10 metadata follows.
+
+| Row | graphics.ini | Choices |
+|---|---|---|
+| Paper white (nits) | `PaperWhite` | Auto (Windows' SDR content brightness, shown), 80 to 480 |
+| Peak brightness (nits) | `PeakBrightness` | Auto (the display's peak, at most 4x paper white, shown), 300 to 10000 |
+| Black level | `BlackLevel` | -10 to +10, 0 = original. Steps of half a percent of the SDR code range: + crushes the darkest shades, - lifts them; white stays put |
+
+While the page has the focus (`patches/xui_menu_input.cpp` → `Port::HdrCalibrating`), the HDR
+present shader draws two test squares where the menu's photograph is, each in a pale print
+border:
+- **Left:** a disc at the peak setting on a field at 10000 nits, which the display clips to
+  its maximum. Raise Peak until the disc just disappears.
+- **Right:** a disc at a near-black shade (SDR code 0.03 through the black point) on black.
+  Set Black level so it is barely visible.
+
+Without HDR10 output, each row has a single item, "HDR is off" (setting off) or "Not in HDR"
+(the display isn't in HDR mode), so nothing can be changed. The squares are not drawn, and the
+SDR present shader doesn't use any of these settings.
+
+Verified (2026-12-10, RTX 3080 Ti, D3D12, HDR display at 418 nits, scratch config):
+- the page opens with "3 of 3 rows", showing Auto (240) and Auto (418);
+- Paper white → 80, then 100: the log shows `HDR levels: paper white 100 nits, peak 400 nits`,
+  and the menu visibly dimmed;
+- Peak → 300 … 600: logged and saved;
+- Black level → +8: the right disc vanished and the shadows darkened. → -8: the disc and
+  shadows were clearly lifted;
+- the squares were hidden again on Back;
+- SDR (`HDR = off`) with `BlackLevel = 8`, `PaperWhite = 100`, `PeakBrightness = 1000` against
+  the defaults: the picture area of two screenshots was identical (maximum difference 0).
+
 ## Milestone 4: borderless fullscreen, VRR, background frame rate, pause on focus loss
 
 `graphics.ini`:

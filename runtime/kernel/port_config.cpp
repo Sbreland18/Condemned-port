@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -24,6 +25,9 @@ namespace Port
         std::vector<SettingsOwner*> g_settings_owners;     // AddSettingsOwner
         std::atomic<int> g_borderless_request{-1};         // -1 none, else 0 / 1
         std::atomic<bool> g_menu_active{false};
+        std::mutex g_hdr_mutex;
+        HdrDisplay g_hdr_display;
+        std::atomic<bool> g_hdr_calibrating{false};
 
         constexpr char kDefaultFile[] = R"(# Condemned PC port graphics and frame-rate options. Edit and restart the game, or change them
 # in the game: Options > PC Settings (saved here).
@@ -54,6 +58,9 @@ AspectRatio = auto
 HDR = on
 PaperWhite = auto
 PeakBrightness = auto
+# Black point (PC Settings > HDR calibration): -10 lifts the darkest shades, 10 crushes them, in
+# steps of half a percent; 0 = as the game draws it. HDR only.
+BlackLevel = 0
 
 # Start in borderless fullscreen (on) or in a window (off). Alt+Enter or F11 switches.
 Borderless = off
@@ -305,6 +312,14 @@ Preset = custom
                     ok = ParseNits(value, true, c.paper_white);
                 else if (Is(name, "PeakBrightness"))
                     ok = ParseNits(value, true, c.peak_brightness);
+                else if (Is(name, "BlackLevel"))
+                {
+                    char* end = nullptr;
+                    const long v = strtol(value.c_str(), &end, 10);
+                    ok = end != value.c_str() && *end == 0 && v >= -10 && v <= 10;
+                    if (ok)
+                        c.black_level = int(v);
+                }
                 else if (Is(name, "HeadBob"))
                     ok = ParseBool(value, c.head_bob);
                 else if (Is(name, "CameraShake"))
@@ -640,6 +655,28 @@ Preset = custom
         return g_menu_active.load();
     }
 
+    void SetHdrDisplay(const HdrDisplay& hdr)
+    {
+        std::lock_guard lock(g_hdr_mutex);
+        g_hdr_display = hdr;
+    }
+
+    HdrDisplay GetHdrDisplay()
+    {
+        std::lock_guard lock(g_hdr_mutex);
+        return g_hdr_display;
+    }
+
+    void SetHdrCalibrating(bool on)
+    {
+        g_hdr_calibrating = on;
+    }
+
+    bool HdrCalibrating()
+    {
+        return g_hdr_calibrating.load();
+    }
+
     const Config& Config::Get()
     {
         return g_config;
@@ -666,6 +703,8 @@ Preset = custom
                   c.unlock_fps ? "on" : "off", static_cast<double>(c.fps_limit), c.vsync ? "on" : "off", c.hdr ? "on" : "off",
                   c.paper_white > 0 ? std::to_string(int(c.paper_white)).c_str() : "auto",
                   c.peak_brightness > 0 ? std::to_string(int(c.peak_brightness)).c_str() : "auto");
+        if (c.black_level != 0)
+            LOG_PATCH(INFO, "Graphics settings: HDR black level %+d", c.black_level);
     }
 
     void ResolveRenderSize(int display_width, int display_height)
