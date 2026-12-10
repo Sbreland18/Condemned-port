@@ -119,6 +119,30 @@ SDKS = [
             ('3rd-party-licenses.md', 'cb251639994465f31d2178c16acedf1ff4f9cef1c370a09782ed36d4c86c1dca'),
         ],
     },
+    {
+        # Microsoft DirectStorage 1.4.0 (NuGet Microsoft.Direct3D.DirectStorage; the package is a
+        # zip archive): async file reads straight into D3D12 resources, for /mods/ texture packs
+        # (runtime/gpu/d3d12/d3d12_direct_storage.cpp). Microsoft Software License Terms
+        # (LICENSE.txt; the package does not require licence acceptance): dstorage.dll and
+        # dstoragecore.dll may be redistributed (distributable_files.txt). Headers MIT
+        # (LICENSE-CODE.txt).
+        'name': 'Microsoft DirectStorage 1.4.0',
+        'archive': 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.4.0/'
+                   'microsoft.direct3d.directstorage.1.4.0.nupkg',
+        'archive_sha256': '0838e7f71b14acfbd1ac7ecc5e943f6c95e4f4e679e8a67f8ff6e7c102414321',
+        'dest': 'runtime/thirdparty/directstorage',
+        'files': [
+            ('native/include/dstorage.h', '3f966750423b59145bd05b2ccd889b819f0484813baafbc1345cb16e544b4f87'),
+            ('native/include/dstorageerr.h', '07ea8182503c25dd1684d3f9105db7b6fa70fc96dcdab18bd9de75fcec427fa2'),
+            ('native/lib/x64/dstorage.lib', '1b7115378305cf9efe74dae22a821e1bb5be4e04fd7a642436eea32ab5279c3f'),
+            ('native/bin/x64/dstorage.dll', '7f8d110fff4aaba15ba50135daf0584faa098942dc24f5853abfc66bd617e19d'),
+            ('native/bin/x64/dstoragecore.dll', '7a5d3c9b5dee9ac9ac10af6761f5bb46b498f57c45b87bfa50aaf95210490cd8'),
+            ('LICENSE.txt', 'bb689acff3c600d66216dab91dfcec34016cb0b7dffd7a19bd8b761df7932803'),
+            ('LICENSE-CODE.txt', '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c'),
+            ('NOTICES.txt', 'f4fa68f4ac01bc7ec29c589fb819225f0c360f710ee53d6066c356f2b18cdd90'),
+            ('distributable_files.txt', 'ecbae1d2e73ec2ff1ffc96a001329326ebada704495adedb6d79625bcf2c67b4'),
+        ],
+    },
 ]
 
 

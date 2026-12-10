@@ -121,6 +121,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_upscaler_xess.cpp
         gpu/d3d12/d3d12_streamline.cpp
         gpu/d3d12/d3d12_antilag.cpp
+        gpu/d3d12/d3d12_direct_storage.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     # Upscaler SDKs (tools/fetch_sdks.py fetches the pinned files into git-ignored folders;
@@ -144,6 +145,18 @@ if(CONDEMNED_RHI_D3D12)
     else()
         set(CONDEMNED_HAS_XESS OFF)
         message(STATUS "Intel XeSS SDK: not found, XeSS is left out (run tools/fetch_sdks.py)")
+    endif()
+    # Microsoft DirectStorage 1.4.0: the header, and its two DLLs next to the executable (loaded
+    # at run time).
+    set(DIRECTSTORAGE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/directstorage/native")
+    if(EXISTS "${DIRECTSTORAGE_SDK_DIR}/include/dstorage.h" AND EXISTS "${DIRECTSTORAGE_SDK_DIR}/bin/x64/dstorage.dll")
+        set(CONDEMNED_HAS_DIRECTSTORAGE ON)
+        target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_DIRECTSTORAGE=1)
+        target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${DIRECTSTORAGE_SDK_DIR}/include")
+        message(STATUS "Microsoft DirectStorage: found (${DIRECTSTORAGE_SDK_DIR})")
+    else()
+        set(CONDEMNED_HAS_DIRECTSTORAGE OFF)
+        message(STATUS "Microsoft DirectStorage: not found, /mods/ files are read directly (run tools/fetch_sdks.py)")
     endif()
     # AMD Anti-Lag 2 SDK: one header; the driver does the work.
     set(ANTILAG2_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/antilag2")
@@ -280,6 +293,14 @@ if(CONDEMNED_RHI_D3D12)
             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxcompiler.dll"
             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxil.dll"
             "$<TARGET_FILE_DIR:Condemned>")
+    if(CONDEMNED_HAS_DIRECTSTORAGE)
+        # Microsoft's DirectStorage DLLs (redistributable), loaded at run time.
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${DIRECTSTORAGE_SDK_DIR}/bin/x64/dstorage.dll"
+                "${DIRECTSTORAGE_SDK_DIR}/bin/x64/dstoragecore.dll"
+                "$<TARGET_FILE_DIR:Condemned>")
+    endif()
     if(CONDEMNED_HAS_FSR)
         # AMD-signed FSR DLLs, loaded at run time from the executable's folder.
         add_custom_command(TARGET Condemned POST_BUILD

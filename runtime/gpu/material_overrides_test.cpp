@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 
 namespace
 {
@@ -16,6 +17,37 @@ namespace
             g_failures++;
     }
     bool Near(float a, float b) { return a > b - 1e-5f && a < b + 1e-5f; }
+
+    // A streamer whose reads complete on the second Poll (the file is copied then).
+    class FakeStreamer final : public Rhi::FileStreamer
+    {
+    public:
+        uint64_t Read(const std::filesystem::path& path, uint64_t offset, uint32_t bytes, void* dest) override
+        {
+            m_path = path, m_offset = offset, m_bytes = bytes, m_dest = dest;
+            return 7;
+        }
+        void Submit() override { submitted++; }
+        State Poll(uint64_t ticket) override
+        {
+            if (ticket != 7)
+                return State::Failed;
+            if (++polls < 2)
+                return State::Pending;
+            std::ifstream f(m_path, std::ios::binary);
+            f.seekg(std::streamoff(m_offset));
+            f.read(static_cast<char*>(m_dest), m_bytes);
+            return f ? State::Done : State::Failed;
+        }
+        const char* Name() const override { return "fake"; }
+        int submitted = 0, polls = 0;
+
+    private:
+        std::filesystem::path m_path;
+        uint64_t m_offset = 0;
+        uint32_t m_bytes = 0;
+        void* m_dest = nullptr;
+    };
 }
 
 int main()
@@ -87,6 +119,31 @@ int main()
                a != MaterialOverrides::Identity(Rhi::Format::BC1_UNORM, 16, 4, bc1.data(), bc1.size()),
            "identity depends on format and size");
     Expect(MaterialOverrides::IdentityText(0xABCull) == "0000000000000ABC", "identity text is 16 upper-case digits");
+
+    // Replacements read through a streamer: pending until its read completes.
+    {
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "condemned_material_overrides_test";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir / "materials", ec);
+        const uint64_t id = MaterialOverrides::Identity(Rhi::Format::BC1_UNORM, 8, 8, bc1.data(), bc1.size());
+        {
+            std::ofstream out(dir / "materials" / (MaterialOverrides::IdentityText(id) + ".dds"), std::ios::binary);
+            out.write(reinterpret_cast<const char*>(file.data()), std::streamsize(file.size()));
+        }
+        MaterialOverrides overrides;
+        overrides.Configure(dir, {});
+        auto streamer = std::make_unique<FakeStreamer>();
+        FakeStreamer* fake = streamer.get();
+        overrides.SetStreamer(std::move(streamer));
+        const MaterialOverrides::Entry& e = overrides.Find(id);
+        Expect(e.pending && e.replacement == nullptr && fake->submitted == 1, "a streamed replacement starts pending and is submitted");
+        Expect(!overrides.Poll(id) && e.pending, "pending while the read is in flight");
+        Expect(overrides.Poll(id) && !e.pending && e.replacement != nullptr && e.replacement->data == bc1,
+               "ready with the file's texels once the read is done");
+        Expect(overrides.Poll(id), "an identity with nothing in flight polls ready");
+        std::filesystem::remove_all(dir, ec);
+    }
 
     std::printf(g_failures == 0 ? "all passed\n" : "%d failed\n", g_failures);
     return g_failures == 0 ? 0 : 1;

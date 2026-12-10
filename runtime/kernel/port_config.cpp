@@ -105,6 +105,8 @@ RtRayReconstruction = on
 # named by each texture's identity (--dump-textures DIR lists them; docs/phase5-rt.md
 # "Material overrides"). Applied at once.
 MaterialOverrides = on
+# Read the replacement textures with DirectStorage, in the background (applied at the next start).
+DirectStorage = on
 # Path tracing: the ray-traced GI (turned on with it, with ReSTIR) follows each light path for
 # RtBounces bounces (1-8) and adds the specular reflection of glossy materials. Heavier than the
 # hybrid RT above, which stays the default.
@@ -288,6 +290,8 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.rt_ray_reconstruction);
                 else if (Is(name, "MaterialOverrides"))
                     ok = ParseBool(value, c.material_overrides);
+                else if (Is(name, "DirectStorage"))
+                    ok = ParseBool(value, c.direct_storage);
                 else if (Is(name, "RtPathTracing"))
                     ok = ParseBool(value, c.rt_path_tracing);
                 else if (Is(name, "RtBounces"))

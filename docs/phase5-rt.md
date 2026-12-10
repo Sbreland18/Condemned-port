@@ -1077,3 +1077,42 @@ Level 1 alley, 160 s after the menu, with the scratch mods folders of "Material 
   specular lobe is never sampled.
 - The specular light goes through the diffuse denoiser (NRD ReBLUR diffuse), which smooths
   sharp reflections; a specular denoiser is the next item.
+
+## DirectStorage for /mods/ texture packs (`DirectStorage`)
+
+graphics.ini `DirectStorage = on` (default; PC Settings, Ray Tracing page, "Mods via
+DirectStorage"; applied at the next start). The replacement textures of material overrides
+(`mods\materials\<identity>.dds`) are read with Microsoft DirectStorage 1.4.0, in the
+background, instead of with a blocking read while the frame is being recorded.
+
+### How it works
+
+- `Rhi::FileStreamer` (rhi.h): queue a file read into memory, submit, poll. The D3D12 backend
+  makes one with DirectStorage (`gpu/d3d12/d3d12_direct_storage.cpp`): one file-source queue
+  with memory destinations and a 512-entry status array. `dstorage.dll` is loaded at run time;
+  without it, or in a build without the SDK, the streamer is null and files are read directly
+  as before (logged).
+- `MaterialOverrides::Find` queues the `.dds` read and returns the entry as pending. The
+  texture keeps the title's own texels meanwhile. Each frame the texture is used,
+  `Poll` checks the read; once it is done the DDS is parsed and the texture is uploaded again
+  with the replacement. The material `.ini` files are small and still read directly.
+- The log names each replacement with the time from request to ready, and a running
+  average every 50.
+
+### Verification
+
+- `material_overrides` ctest: a fake streamer; the entry is pending, stays pending while the
+  read is in flight, then carries the file's texels.
+- In game (scratch pack of 18 checkerboard DDS files, `--gpu-validation`): "DirectStorage:
+  file reads for /mods/ through a DirectStorage queue"; all 18 replaced "read by DirectStorage"
+  in 40-380 ms from request to ready (the first batch includes DirectStorage's start-up and
+  the level load); the checkerboards show on the walls, doorway and board as with direct
+  reads; no debug-layer errors.
+
+### Limits
+
+- Reads go to memory and the upload goes through the renderer's normal texture upload; there
+  is no GPU decompression (GDeflate) and no read straight into the D3D12 resource. Packs are
+  plain DDS files; a GDeflate pack format would be needed for that.
+- A texture whose replacement is still being read shows the title's texture for those frames.
+- The time logged runs until the texture is next used, so it overstates the read itself.

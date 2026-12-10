@@ -13,6 +13,7 @@
 // EndFrame submits the frame and presents it.
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -68,6 +69,21 @@ namespace Rhi
     };
 
     enum class TextureKind : uint8_t { Texture2D, Texture3D, Cube };
+
+    // Asynchronous file reads into memory (Device::CreateFileStreamer). Read queues a read of
+    // `bytes` at `offset` of the file into `dest`, which must stay valid until the read is no
+    // longer Pending; it returns 0 if the file cannot be opened. Submit starts what was queued.
+    // Single-threaded (the caller's thread).
+    class FileStreamer
+    {
+    public:
+        enum class State : uint8_t { Pending, Done, Failed };
+        virtual ~FileStreamer() = default;
+        virtual uint64_t Read(const std::filesystem::path& path, uint64_t offset, uint32_t bytes, void* dest) = 0;
+        virtual void Submit() = 0;
+        virtual State Poll(uint64_t ticket) = 0;
+        virtual const char* Name() const = 0;
+    };
 
     struct TextureDesc
     {
@@ -469,6 +485,10 @@ namespace Rhi
         virtual bool InitOverlay() { return false; }
         virtual void BeginOverlayFrame() {}
         virtual void SetOverlay(ImDrawData* draw_data) { (void)draw_data; }
+
+        // Asynchronous file reads (DirectStorage on D3D12), or nullptr if this build or system
+        // has none (logged). Used for /mods/ texture packs (material_overrides.h).
+        virtual std::unique_ptr<FileStreamer> CreateFileStreamer() { return nullptr; }
 
         // A temporal upscaler, or nullptr if this build or GPU has none of that kind (logged).
         virtual std::unique_ptr<Upscaler> CreateUpscaler(const UpscalerDesc& desc)

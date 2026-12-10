@@ -92,6 +92,24 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - License: MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. Keep the copyright and
   permission notice with copies of the header.
 
+## Microsoft DirectStorage: asynchronous reads of `/mods/` texture packs
+
+- Source: NuGet package `Microsoft.Direct3D.DirectStorage` 1.4.0
+  (<https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0>).
+  `tools/fetch_sdks.py` downloads the `.nupkg` (a zip archive) from api.nuget.org, checks it
+  against a pinned SHA-256, and keeps only the files below, each also pinned, in the
+  git-ignored `runtime/thirdparty/directstorage/`. The package's nuspec says
+  `requireLicenseAcceptance` is false; no sign-in or licence click-through is involved.
+- Files: `native/include/dstorage.h`, `dstorageerr.h`, `native/lib/x64/dstorage.lib`,
+  `native/bin/x64/dstorage.dll`, `dstoragecore.dll`, `LICENSE.txt`, `LICENSE-CODE.txt`,
+  `NOTICES.txt`, `distributable_files.txt`. The build copies the two DLLs next to
+  `Condemned.exe`; the game loads them at run time and starts without them.
+- License: Microsoft Software License Terms for the DirectStorage SDK (`LICENSE.txt`).
+  `dstorage.dll` and `dstoragecore.dll` are listed in `distributable_files.txt` and may be
+  redistributed with an application that adds significant functionality, under the terms'
+  distribution requirements (section 2). The headers are MIT (`LICENSE-CODE.txt`).
+  Third-party notices: `NOTICES.txt`.
+
 ## NVIDIA Streamline SDK: DLSS Super Resolution, Ray Reconstruction (and Reflex)
 
 - **Source.** <https://github.com/NVIDIA-RTX/Streamline>, release `v2.14.16`, tag commit

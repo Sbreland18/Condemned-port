@@ -1324,6 +1324,10 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
     if (gt.checked_frame != m_frames)
     {
         gt.checked_frame = m_frames;
+        // A replacement that was still being read when the texture was uploaded: uploaded
+        // again once it is ready.
+        if (gt.waiting && m_materials.Poll(gt.identity))
+            gt.waiting = false, gt.uploaded = false;
         const uint32_t bpp = 1u << log2_bpp, pitch_blocks = pitch / block;
         const uint32_t pitch_aligned = (std::max(pitch_blocks, blocks_w) + 31) & ~31u;
         // Slices (Xenia texture_util GetGuestTextureLayout): rows of pitch (tiled: aligned to
@@ -1386,6 +1390,8 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
                     const MaterialOverrides::Entry& e = m_materials.Find(identity);
                     image = e.replacement.get();
                     gt.material = e.material;
+                    gt.identity = identity;
+                    gt.waiting = e.pending;
                 }
             }
             if (z == 0 && image != gt.replacement && !create(image))

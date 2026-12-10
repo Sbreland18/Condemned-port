@@ -4,6 +4,7 @@
 
 #include "d3d12_backend.h"
 #include "d3d12_antilag.h"
+#include "d3d12_direct_storage.h"
 #include "d3d12_streamline.h"
 #include "d3d12_upscalers.h"
 #include "log.h"
@@ -668,6 +669,8 @@ float4 main(V i) : SV_Target
             D3D12Device& m_owner;
             std::unique_ptr<Rhi::D3D12::UpscalerBackend> m_backend;
         };
+
+        std::unique_ptr<Rhi::FileStreamer> CreateFileStreamer() override { return Rhi::D3D12::CreateDirectStorageStreamer(); }
 
         std::unique_ptr<Rhi::Upscaler> CreateUpscaler(const Rhi::UpscalerDesc& desc) override
         {

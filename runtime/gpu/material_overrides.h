@@ -56,6 +56,7 @@ public:
     {
         Material material;
         std::shared_ptr<const Image> replacement; // null: the title's texture
+        bool pending = false; // its replacement is still being read (Poll)
     };
 
     // Overrides come from <mods_dir>\materials (mods_dir empty: none); dump_dir: write the
@@ -69,8 +70,18 @@ public:
     static uint64_t Identity(Rhi::Format format, uint32_t width, uint32_t height, const uint8_t* texels, size_t bytes);
     static std::string IdentityText(uint64_t identity);
 
-    // The texture's override, read on first use and kept (also when there is none).
+    // Reads replacement files through this streamer (DirectStorage; null: read directly, the
+    // default). Before the first frame.
+    void SetStreamer(std::unique_ptr<Rhi::FileStreamer> streamer);
+    const char* StreamerName() const { return m_streamer != nullptr ? m_streamer->Name() : "direct reads"; }
+
+    // The texture's override, read on first use and kept (also when there is none). With a
+    // streamer the replacement is read asynchronously: the entry is pending, without one,
+    // until Poll finds the read complete.
     const Entry& Find(uint64_t identity);
+    // False while the identity's replacement is still being read; true once it is ready, or
+    // failed, or was never pending.
+    bool Poll(uint64_t identity);
     // Writes the texture to the dump directory once per identity (formats DDS can hold).
     void Dump(uint64_t identity, Rhi::Format format, uint32_t width, uint32_t height, const uint8_t* texels, size_t bytes);
 
@@ -87,4 +98,16 @@ private:
     std::unordered_map<uint64_t, Entry> m_entries;
     std::unordered_map<uint64_t, bool> m_dumped;
     uint32_t m_dumps = 0;
+    std::unique_ptr<Rhi::FileStreamer> m_streamer;
+    struct Read
+    {
+        uint64_t ticket = 0;
+        std::vector<uint8_t> file; // the read's destination
+        std::filesystem::path path;
+        double started = 0;        // seconds (steady clock)
+    };
+    std::unordered_map<uint64_t, Read> m_reads; // by identity
+    uint32_t m_streamed = 0;
+    uint64_t m_streamed_bytes = 0;
+    double m_streamed_seconds = 0;
 };

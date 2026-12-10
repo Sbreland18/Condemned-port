@@ -16,7 +16,10 @@ The measurement is in `docs/phase4-modern.md`, "DirectStorage: measured, deferre
 - **What.** Stream the pack textures with DirectStorage async I/O, preferably GPU-compressed
   (GDeflate), straight into D3D12 resources, without stalling the game thread. This goes
   through the RHI, with the D3D12 parts in `/runtime/gpu/d3d12/` (CLAUDE.md §2).
-- **Package.** `Microsoft.Direct3D.DirectStorage` on NuGet, to be pinned to one release when
-  the work starts. 1.4.0 (November 2026) needs no licence acceptance. It is fetched by
-  `tools/fetch_sdks.py` into a git-ignored folder and recorded in
+- **Done** (Spencer approved fetching 1.4.0 on 10 December 2026): see
+  `docs/phase5-rt.md` "DirectStorage for /mods/ texture packs". GPU decompression is not used
+  yet (its "Limits").
+- **Package.** `Microsoft.Direct3D.DirectStorage` on NuGet, pinned to 1.4.0 (November 2026),
+  which needs no licence acceptance. It is fetched by `tools/fetch_sdks.py` into a
+  git-ignored folder and recorded in
   `docs/third-party-licenses.md`, as the other SDKs are.

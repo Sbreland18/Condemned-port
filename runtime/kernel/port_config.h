@@ -85,6 +85,9 @@ namespace Port
         // PBR material overrides (runtime/gpu/material_overrides.h): texture replacements and
         // materials (roughness, metallic, emissive) from <mods>\materials. Applied at once.
         bool material_overrides = true;
+        // DirectStorage (runtime/gpu/d3d12/d3d12_direct_storage.h): material overrides' texture
+        // files are read asynchronously, without holding up the frame. Applied at the next start.
+        bool direct_storage = true;
         // Path tracing (docs/phase5-rt.md "Path tracing"): the ray-traced GI (ReSTIR, turned on
         // with it) follows each path for RtBounces diffuse bounces (1-8) and samples each
         // surface's specular lobe as well. Off: the hybrid RT of the other options.

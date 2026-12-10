@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -54,6 +55,11 @@ namespace
         while (b > a && std::isspace(uint8_t(s[b - 1])))
             b--;
         return s.substr(a, b - a);
+    }
+
+    double Now()
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
     bool ReadFile(const std::filesystem::path& path, std::vector<uint8_t>& out)
@@ -108,7 +114,24 @@ const MaterialOverrides::Entry& MaterialOverrides::Find(uint64_t identity)
     const std::string name = IdentityText(identity);
     std::error_code ec;
     const std::filesystem::path dds = m_dir / (name + ".dds"), ini = m_dir / (name + ".ini");
-    if (std::filesystem::is_regular_file(dds, ec))
+    const uintmax_t dds_bytes = std::filesystem::is_regular_file(dds, ec) ? std::filesystem::file_size(dds, ec) : 0;
+    if (m_streamer != nullptr && dds_bytes > 0 && dds_bytes < (1ull << 31))
+    {
+        // Asynchronous: the texture stays the title's until Poll sees the read done.
+        Read& r = m_reads[identity];
+        r.file.resize(size_t(dds_bytes));
+        r.path = dds;
+        r.started = Now();
+        r.ticket = m_streamer->Read(dds, 0, uint32_t(dds_bytes), r.file.data());
+        if (r.ticket != 0)
+        {
+            m_streamer->Submit();
+            e.pending = true;
+        }
+        else
+            m_reads.erase(identity); // read directly below
+    }
+    if (!e.pending && std::filesystem::is_regular_file(dds, ec))
     {
         std::vector<uint8_t> file;
         auto image = std::make_shared<Image>();
@@ -141,6 +164,49 @@ const MaterialOverrides::Entry& MaterialOverrides::Find(uint64_t identity)
         }
     }
     return e;
+}
+
+void MaterialOverrides::SetStreamer(std::unique_ptr<Rhi::FileStreamer> streamer)
+{
+    m_streamer = std::move(streamer);
+}
+
+bool MaterialOverrides::Poll(uint64_t identity)
+{
+    const auto it = m_reads.find(identity);
+    if (it == m_reads.end())
+        return true;
+    Read& r = it->second;
+    const Rhi::FileStreamer::State state = m_streamer->Poll(r.ticket);
+    if (state == Rhi::FileStreamer::State::Pending)
+        return false;
+    Entry& e = m_entries[identity];
+    e.pending = false;
+    const std::string name = r.path.filename().string();
+    if (state == Rhi::FileStreamer::State::Failed)
+        LOG_GPU(WARN, "Material overrides: %s could not be read (%s)", name.c_str(), m_streamer->Name());
+    else
+    {
+        auto image = std::make_shared<Image>();
+        std::string error;
+        if (!ReadDds(r.file, *image, error))
+            LOG_GPU(WARN, "Material overrides: %s: %s", name.c_str(), error.c_str());
+        else
+        {
+            const double seconds = Now() - r.started;
+            m_streamed++;
+            m_streamed_bytes += r.file.size();
+            m_streamed_seconds += seconds;
+            LOG_GPU(INFO, "Material overrides: texture %s replaced by %s (%ux%u), read by %s in %.2f ms", IdentityText(identity).c_str(),
+                    name.c_str(), image->width, image->height, m_streamer->Name(), seconds * 1000.0);
+            if (m_streamed % 50 == 0)
+                LOG_GPU(INFO, "Material overrides: %u replacements read by %s so far, %.1f MB, %.1f ms on average from request to ready",
+                        m_streamed, m_streamer->Name(), double(m_streamed_bytes) / 1048576.0, m_streamed_seconds * 1000.0 / m_streamed);
+            e.replacement = std::move(image);
+        }
+    }
+    m_reads.erase(it);
+    return true;
 }
 
 void MaterialOverrides::Dump(uint64_t identity, Rhi::Format format, uint32_t width, uint32_t height, const uint8_t* texels, size_t bytes)

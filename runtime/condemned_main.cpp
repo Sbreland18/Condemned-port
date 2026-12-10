@@ -241,7 +241,7 @@ int main(int argc, char** argv)
     CommandProcessor command_processor(&presenter.GetDevice());
     command_processor.SetDrawTrace(trace_draw_frames, trace_draw_first);
     command_processor.SetShaderDumpDir(shader_dump_dir);
-    command_processor.ConfigureMaterials(Vfs::ModsDirectory(), texture_dump_dir);
+    command_processor.ConfigureMaterials(Vfs::ModsDirectory(), texture_dump_dir, Port::Config::Get().direct_storage);
     command_processor.SetShowResolve(show_resolve);
     command_processor.SetShowDraw(show_draw);
     command_processor.SetSceneDebugView(scene_view);

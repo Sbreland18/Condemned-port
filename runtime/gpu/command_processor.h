@@ -10,6 +10,7 @@
 // texture is the frame to present.
 
 #include "kernel_video.h"
+#include "log.h"
 #include "material_overrides.h"
 #include "rhi.h"
 #include "scene_buffers.h"
@@ -49,9 +50,14 @@ public:
     void SetShaderDumpDir(std::string dir) { m_shader_dump_dir = std::move(dir); }
     // PBR material overrides (material_overrides.h): from <mods_dir>\materials, used while
     // graphics.ini MaterialOverrides is on; dump_dir (--dump-textures) receives every texture.
-    void ConfigureMaterials(const std::filesystem::path& mods_dir, const std::filesystem::path& dump_dir)
+    // direct_storage: read the replacements asynchronously (graphics.ini DirectStorage).
+    void ConfigureMaterials(const std::filesystem::path& mods_dir, const std::filesystem::path& dump_dir, bool direct_storage)
     {
         m_materials.Configure(mods_dir, dump_dir);
+        if (direct_storage && m_materials.HasOverrides() && m_device != nullptr)
+            m_materials.SetStreamer(m_device->CreateFileStreamer());
+        if (m_materials.HasOverrides())
+            LOG_GPU(INFO, "Material overrides: replacement textures read by %s", m_materials.StreamerName());
     }
     // Debugging (--scene-view): present a scene buffer (scene_buffers.h) instead of the frame.
     void SetSceneDebugView(SceneBuffers::DebugView view) { m_scene.SetDebugView(view); }
@@ -210,6 +216,8 @@ private:
         // surface's material (its top level's identity's).
         const MaterialOverrides::Image* replacement = nullptr;
         MaterialOverrides::Material material;
+        uint64_t identity = 0; // its top level's
+        bool waiting = false;  // for its replacement's read (DirectStorage)
     };
     struct ResolvedTexture
     {
