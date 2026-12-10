@@ -620,6 +620,62 @@ void WriteNrd(int2 p, bool surface, float3 c, float3 n, float3 irradiance, float
 #endif
 }
 #endif
+#ifdef RESTIR_FSR
+// RtRayRegeneration: FSR Ray Regeneration's inputs for the tile (Rhi::RayDenoiseParams), at
+// tile-local pixels: u0 motion, u1 the light without the texture with its hit distance, u2
+// normals, u3 signed view depth; with RESTIR_FSR_SPEC, u4 the specular light likewise.
+#ifdef RESTIR_FSR_SPEC
+RWTexture2D<float4> g_FsrSpecular : register(u4);
+#endif
+// Octahedral encoding, as AMD's guide gives it (denoising.md, "Encoding normals").
+float2 FsrOctahedron(float3 n)
+{
+    n.xy /= abs(n.x) + abs(n.y) + abs(n.z);
+    const float2 k = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    if (n.z < 0.0)
+        n.xy = (1.0 - abs(n.yx)) * k;
+    return n.xy * 0.5 + 0.5;
+}
+void WriteFsr(int2 p, bool surface, float3 c, float3 n, float3 irradiance, float3 specular, float roughness, float hit)
+{
+    const int2 t = p - int2(g_Rect.xy);
+    if (!surface)
+    {
+        // A depth beyond the bounds: the denoiser passes the pixel through.
+        g_Output[t] = 0.0;
+        g_ReservoirA[t] = 0.0;
+        g_ReservoirB[t] = float4(0.5, 0.5, 1.0, 0.0);
+        g_ReservoirC[t] = g_NrdHit.w;
+#ifdef RESTIR_FSR_SPEC
+        g_FsrSpecular[t] = 0.0;
+#endif
+        return;
+    }
+    const float depth = dot(g_ViewZ.xyz, c) + g_ViewZ.w;
+    // Motion: where the surface was in the last frame (the world is taken as static), in the
+    // tile's uv, and its view depth then less now.
+    float3 motion = 0.0;
+    if (g_PrevShift.w > 0.0)
+    {
+        const float4 h = float4(c, 1.0);
+        const float4 pc = float4(dot(g_PrevClip[0], h), dot(g_PrevClip[1], h), dot(g_PrevClip[2], h), dot(g_PrevClip[3], h));
+        if (pc.w > 0.0)
+        {
+            const float2 ndc = pc.xy / pc.w;
+            const float2 prev = float2(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * float2(g_Info.yz);
+            motion.xy = (prev - (float2(p) + 0.5)) / float2(g_Rect.zw - g_Rect.xy);
+        }
+        motion.z = dot(g_PrevViewZ.xyz, c) + g_PrevViewZ.w - depth;
+    }
+    g_Output[t] = float4(motion, 0.0);
+    g_ReservoirA[t] = float4(max(irradiance, 0.0), hit);
+    g_ReservoirB[t] = float4(FsrOctahedron(n), roughness, 0.0); // material type 0 everywhere
+    g_ReservoirC[t] = depth;
+#ifdef RESTIR_FSR_SPEC
+    g_FsrSpecular[t] = float4(max(specular, 0.0), hit);
+#endif
+}
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -634,8 +690,10 @@ void main(uint3 id : SV_DispatchThreadID)
 #endif
     if (info.r < 0.0 || C.w <= 0.0)
     {
-#ifdef RESTIR_NRD
+#if defined(RESTIR_NRD)
         WriteNrd(p, false, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+#elif defined(RESTIR_FSR)
+        WriteFsr(p, false, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0);
 #else
         g_Output[p] = float4(0.0, 0.0, 0.0, info.a);
 #endif
@@ -673,7 +731,7 @@ void main(uint3 id : SV_DispatchThreadID)
         Add(r, a.xyz, b.rgb, Target(a.xyz, b.rgb, c, n) * a.w * b.w, b.w, rng);
     }
     float3 irradiance = 0.0; // the light arriving, before the texture
-    float3 specular = 0.0;   // RESTIR_NRD_SPEC: its specular part (before the specular albedo)
+    float3 specular = 0.0;   // RESTIR_NRD_SPEC, RESTIR_FSR_SPEC: its specular part (before the specular albedo)
     float hit = g_Params.z;  // the distance it comes from (nothing found: the gather length)
     const float target = Target(r.x, r.L, c, n);
     if (target > 0.0)
@@ -701,8 +759,8 @@ void main(uint3 id : SV_DispatchThreadID)
             {
                 float3 diffuse_part, specular_part;
                 BrdfCosParts(s_material, n, -normalize(c), ray.Direction, diffuse_part, specular_part);
-#ifdef RESTIR_NRD_SPEC
-                // Denoised apart (ReBLUR specular), each divided by its own albedo.
+#if defined(RESTIR_NRD_SPEC) || defined(RESTIR_FSR_SPEC)
+                // Denoised apart (ReBLUR or FSR Ray Regeneration specular), each divided by its own albedo.
                 irradiance = diffuse_part * r.L * W / max(info.rgb, 0.02);
                 specular = specular_part * r.L * W / max(SpecularAlbedo(s_material), 0.02);
 #else
@@ -718,18 +776,25 @@ void main(uint3 id : SV_DispatchThreadID)
     if (s_path_tracing)
         g_RrHitDistance[p] = hit;
 #endif
-#ifdef RESTIR_NRD
+#if defined(RESTIR_NRD)
     WriteNrd(p, true, c, n, irradiance, specular, s_path_tracing ? s_material.roughness : 1.0, hit);
+#elif defined(RESTIR_FSR)
+    WriteFsr(p, true, c, n, irradiance, specular, s_path_tracing ? s_material.roughness : 1.0, hit);
 #else
     g_Output[p] = float4(info.rgb * irradiance, info.a);
 #endif
 }
 )HLSL";
 
-#if CONDEMNED_HAS_NRD
-    // RtNrd: the tile's denoised light (NrdDiffuse's output, tile-local; texture index
-    // g_Reservoirs.x) times each pixel's texture, with its occlusion, into the GI output.
+    // RtNrd, RtRayRegeneration: the tile's denoised light (the denoiser's output, tile-local;
+    // texture index g_Reservoirs.x) times each pixel's texture, with its occlusion, into the GI
+    // output. NRD's is packed (REBLUR); FSR Ray Regeneration's (RESTIR_FSR) is the light itself.
     constexpr char kNrdCompositeMain[] = R"HLSL(
+#ifdef RESTIR_FSR
+#define DENOISED(d) (d).rgb
+#else
+#define DENOISED(d) REBLUR_BackEnd_UnpackRadianceAndNormHitDist(d).rgb
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -741,8 +806,8 @@ void main(uint3 id : SV_DispatchThreadID)
     if (info.r >= 0.0)
     {
         const float4 d = g_Textures[g_Reservoirs.x].Load(int3(p - int2(g_Rect.xy), 0));
-        bounce = info.rgb * max(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(d).rgb, 0.0);
-#ifdef RESTIR_NRD_SPEC
+        bounce = info.rgb * max(DENOISED(d), 0.0);
+#if defined(RESTIR_NRD_SPEC) || defined(RESTIR_FSR_SPEC)
         // Path tracing: the denoised specular (g_Reservoirs.y) times the specular albedo of the
         // pixel's material (the surface: g_Reservoirs.z, this frame's reservoir C).
         const float4 C = g_Textures[g_Reservoirs.z].Load(int3(p, 0));
@@ -752,14 +817,47 @@ void main(uint3 id : SV_DispatchThreadID)
             uint index = 0;
             const bool found = g_TableInfo.x > 0 && PixelTexture(C.xyz, colour, index);
             const float4 s = g_Textures[g_Reservoirs.y].Load(int3(p - int2(g_Rect.xy), 0));
-            bounce += SpecularAlbedo(PixelMaterial(info.rgb, found, index)) * max(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(s).rgb, 0.0);
+            bounce += SpecularAlbedo(PixelMaterial(info.rgb, found, index)) * max(DENOISED(s), 0.0);
         }
 #endif
     }
     g_Output[p] = float4(bounce, info.a);
 }
 )HLSL";
+
+    // RtRayRegeneration: the tile's albedo, the denoiser's guides (sqrt-encoded, tile-local):
+    // u0 diffuse (the pixel's texture, which the composite multiplies the diffuse light by);
+    // with RESTIR_FSR_SPEC, u1 specular (the material's, as the composite's).
+    constexpr char kFsrAlbedoMain[] = R"HLSL(
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(g_Rect.xy + id.xy);
+    if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
+        return;
+    const int2 t = p - int2(g_Rect.xy);
+    const float4 info = g_Textures[g_Reservoirs.w].Load(int3(p, 0));
+    float3 diffuse = 0.0, specular = 0.0;
+    if (info.r >= 0.0)
+    {
+        diffuse = info.rgb;
+#ifdef RESTIR_FSR_SPEC
+        const float4 C = g_Textures[g_Reservoirs.z].Load(int3(p, 0));
+        if (C.w > 0.0)
+        {
+            float3 colour;
+            uint index = 0;
+            const bool found = g_TableInfo.x > 0 && PixelTexture(C.xyz, colour, index);
+            specular = SpecularAlbedo(PixelMaterial(info.rgb, found, index));
+        }
 #endif
+    }
+    g_Output[t] = float4(sqrt(saturate(diffuse)), 1.0);
+#ifdef RESTIR_FSR_SPEC
+    g_ReservoirA[t] = float4(sqrt(saturate(specular)), 1.0);
+#endif
+}
+)HLSL";
 
     // Static geometry cache: each captured draw's bounds (RtScene::RequestBounds), one group per draw.
     constexpr char kBoundsShader[] = R"HLSL(
@@ -1223,6 +1321,7 @@ cbuffer TraceConstants : register(b0)
     uint4 g_Reuse;        // x: spatial neighbours, y: their radius in pixels, z: the history's sample count cap
     float4 g_ViewZ;       // RtNrd: this frame's eye-relative world to linear view depth (the view matrix's z row)
     float4 g_NrdHit;      // RtNrd: xyz: REBLUR's hit distance parameters (A, B, C); w: the depth marking no surface
+    float4 g_PrevViewZ;   // RtRayRegeneration: eye-relative world to the last frame's view depth
 };
 RaytracingAccelerationStructure g_Scene : register(t0);
 ByteAddressBuffer g_Vertices : register(t1); // float4 position, float4 TEXCOORD0; three per triangle
@@ -2211,9 +2310,9 @@ namespace
         uint32_t reuse[4];      // spatial neighbours, their radius in pixels, history count cap
         float view_z[4];        // RtNrd: eye-relative world to linear view depth
         float nrd_hit[4];       // RtNrd: hit distance parameters, depth marking no surface
+        float prev_view_z[4];   // RtRayRegeneration: eye-relative world to the last frame's view depth
     };
 
-#if CONDEMNED_HAS_NRD
     // 4x4 inverse (Gauss-Jordan, partial pivoting); false if singular.
     bool Invert4(const double (&m)[16], double (&out)[16])
     {
@@ -2293,7 +2392,6 @@ namespace
             }
         return true;
     }
-#endif
 }
 
 Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
@@ -2430,12 +2528,120 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
     for (int i = 0; i < 3; i++)
         c.reservoirs[i] = m_device.TextureIndex(*written[i], Rhi::Swizzle{});
     c.reservoirs[3] = m_device.TextureIndex(*m_restir_info, Rhi::Swizzle{});
-    // With NRD: the resolve writes the tile's denoiser inputs, then the denoiser, then the
-    // composite. Not with DLSS Ray Reconstruction (query.guides), which denoises the frame itself.
-    // Path tracing denoises the specular part apart (ReBLUR diffuse and specular).
+    // With FSR Ray Regeneration (query.ray_regeneration, where the GPU has it) or NRD: the
+    // resolve writes the tile's denoiser inputs, then the denoiser, then the composite. Not with
+    // DLSS Ray Reconstruction (query.guides), which denoises the frame itself. Path tracing
+    // denoises the specular part apart.
     const bool specular = m_path_bounces > 0;
+    bool regenerated = false;
+    FsrTile* fsr = query.ray_regeneration && !query.guides && !m_fsr_failed ? FsrTileFor(c.trace.rect, width, height, specular) : nullptr;
+    if (fsr != nullptr)
+    {
+        static const std::string resolve_source = "#define RESTIR_FSR 1\n" + GiWith(kRestirCommon, kRestirResolveMain);
+        static const std::string resolve_spec_source =
+            "#define RESTIR_FSR 1\n#define RESTIR_FSR_SPEC 1\n" + GiWith(kRestirCommon, kRestirResolveMain);
+        static const std::string albedo_source = "#define RESTIR_FSR 1\n" + GiWith(kRestirCommon, kFsrAlbedoMain);
+        static const std::string albedo_spec_source = "#define RESTIR_FSR 1\n#define RESTIR_FSR_SPEC 1\n" + GiWith(kRestirCommon, kFsrAlbedoMain);
+        static const std::string composite_source = "#define RESTIR_FSR 1\n" + GiWith(kRestirCommon, kNrdCompositeMain);
+        static const std::string composite_spec_source =
+            "#define RESTIR_FSR 1\n#define RESTIR_FSR_SPEC 1\n" + GiWith(kRestirCommon, kNrdCompositeMain);
+        TracePass& resolve_pass = specular ? m_fsr_resolve_spec : m_fsr_resolve;
+        TracePass& albedo_pass = specular ? m_fsr_albedo_spec : m_fsr_albedo;
+        TracePass& composite_pass = specular ? m_fsr_composite_spec : m_fsr_composite;
+        const std::pair<TracePass*, const std::string*> fsr_passes[3] = {
+            {&resolve_pass, specular ? &resolve_spec_source : &resolve_source},
+            {&albedo_pass, specular ? &albedo_spec_source : &albedo_source},
+            {&composite_pass, specular ? &composite_spec_source : &composite_source}};
+        for (auto [pass, source] : fsr_passes)
+            if (pass->pipeline == nullptr && !m_fsr_failed)
+            {
+                std::string error;
+                pass->pipeline = m_device.CreateComputePipeline(Source(source->c_str()), "FSR Ray Regeneration: inputs and composite", error);
+                if (pass->pipeline == nullptr)
+                {
+                    LOG_RT(ERROR, "FSR Ray Regeneration: a compute shader did not build; NRD denoises instead:\n%s", error.c_str());
+                    m_fsr_failed = true;
+                }
+            }
+        Rhi::RayDenoiseParams dp;
+        double rows[16], prev_rows[16];
+        float prev_view_to_clip[16], prev_world_to_view[16];
+        const float(&eye)[3] = query.camera.eye;
+        const Video::SceneCamera& prev_camera = m_restir_history ? m_restir_camera_prev : query.camera;
+        if (!m_fsr_failed && NrdMatrices(query.camera, eye, c.trace.rect, width, height, dp.view_to_clip, dp.world_to_view, rows) &&
+            NrdMatrices(prev_camera, eye, c.trace.rect, width, height, prev_view_to_clip, prev_world_to_view, prev_rows))
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                c.view_z[i] = float(rows[8 + i]);
+                c.prev_view_z[i] = float(prev_rows[8 + i]);
+            }
+            c.nrd_hit[3] = NrdDenoiser::kOutside;
+            bind.output = fsr->motion.get();
+            bind.more_outputs[0] = fsr->diffuse.get();
+            bind.more_outputs[1] = fsr->normals.get();
+            bind.more_outputs[2] = fsr->depth.get();
+            bind.more_outputs[3] = specular ? fsr->specular_in.get() : nullptr;
+            bind.more_outputs[4] = nullptr;
+            {
+                Rhi::ScopedMarker marker(m_device, "ReSTIR GI: spatial reuse and FSR Ray Regeneration inputs");
+                m_device.Dispatch(*resolve_pass.pipeline, bind, groups_x, groups_y, 1);
+            }
+            bind.output = fsr->diffuse_albedo.get();
+            for (auto& more : bind.more_outputs)
+                more = nullptr;
+            bind.more_outputs[0] = specular ? fsr->specular_albedo.get() : nullptr;
+            {
+                Rhi::ScopedMarker marker(m_device, "FSR Ray Regeneration: albedo");
+                m_device.Dispatch(*albedo_pass.pipeline, bind, groups_x, groups_y, 1);
+            }
+            dp.linear_depth = fsr->depth.get();
+            dp.motion = fsr->motion.get();
+            dp.normals = fsr->normals.get();
+            dp.diffuse_albedo = fsr->diffuse_albedo.get();
+            dp.diffuse = fsr->diffuse.get();
+            dp.diffuse_out = fsr->diffuse_out.get();
+            if (specular)
+            {
+                dp.specular_albedo = fsr->specular_albedo.get();
+                dp.specular = fsr->specular_in.get();
+                dp.specular_out = fsr->specular_out.get();
+            }
+            for (int i = 0; i < 3; i++)
+                dp.camera_delta[i] = prev_camera.eye[i] - eye[i];
+            dp.jitter[0] = query.jitter[0];
+            dp.jitter[1] = query.jitter[1];
+            dp.depth_min = 0.0f;
+            dp.depth_max = NrdDenoiser::kRange;
+            dp.reset = !m_restir_history || fsr->frame == UINT64_MAX || fsr->frame + 1 != m_frames;
+            dp.frame = ++fsr->index;
+            fsr->frame = m_frames;
+            if (fsr->denoiser->Denoise(dp))
+            {
+                c.reservoirs[0] = m_device.TextureIndex(*fsr->diffuse_out, Rhi::Swizzle{});
+                if (specular)
+                {
+                    c.reservoirs[1] = m_device.TextureIndex(*fsr->specular_out, Rhi::Swizzle{});
+                    c.reservoirs[2] = m_device.TextureIndex(*written[2], Rhi::Swizzle{});
+                }
+                bind.output = m_restir_resolve.output.get();
+                for (auto& more : bind.more_outputs)
+                    more = nullptr;
+                Rhi::ScopedMarker marker(m_device, "FSR Ray Regeneration: composite");
+                m_device.Dispatch(*composite_pass.pipeline, bind, groups_x, groups_y, 1);
+                regenerated = true;
+            }
+            else
+            {
+                LOG_RT(ERROR, "FSR Ray Regeneration: the denoiser did not run; NRD denoises instead");
+                m_fsr_failed = true;
+                for (int i = 0; i < 3; i++)
+                    c.reservoirs[i] = m_device.TextureIndex(*written[i], Rhi::Swizzle{});
+            }
+        }
+    }
     const NrdDenoiser::Kind kind = specular ? NrdDenoiser::Kind::DiffuseSpecular : NrdDenoiser::Kind::Diffuse;
-    NrdTile* tile = !query.guides && m_nrd && !m_nrd_failed ? NrdTileFor(c.trace.rect, width, height, kind) : nullptr;
+    NrdTile* tile = !regenerated && !query.guides && m_nrd && !m_nrd_failed ? NrdTileFor(c.trace.rect, width, height, kind) : nullptr;
 #if CONDEMNED_HAS_NRD
     if (tile != nullptr)
     {
@@ -2532,7 +2738,7 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
         }
     }
 #endif
-    if (tile == nullptr)
+    if (tile == nullptr && !regenerated)
     {
         bind.output = m_restir_resolve.output.get();
         for (auto& more : bind.more_outputs)
@@ -2822,6 +3028,64 @@ RtScene::NrdTile* RtScene::NrdTileFor(const uint32_t (&rect)[4], uint32_t width,
     LOG_RT(INFO, "NRD: a denoiser for rectangle %u,%u-%u,%u of %ux%u (%zu in use)", rect[0], rect[1], rect[2], rect[3], width,
            height, m_nrd_tiles.size());
     return &t;
+}
+
+RtScene::FsrTile* RtScene::FsrTileFor(const uint32_t (&rect)[4], uint32_t width, uint32_t height, bool specular)
+{
+    for (FsrTile& t : m_fsr_tiles)
+        if (std::equal(rect, rect + 4, t.rect) && t.width == width && t.height == height && t.specular == specular)
+            return &t;
+    std::erase_if(m_fsr_tiles, [&](const FsrTile& t) { return t.frame != UINT64_MAX && t.frame + kNrdTileFrames < m_frames; });
+    if (m_fsr_tiles.size() >= kNrdTiles)
+        return nullptr;
+    const uint32_t w = rect[2] - rect[0], h = rect[3] - rect[1];
+    Rhi::RayDenoiserDesc desc;
+    desc.width = w;
+    desc.height = h;
+    desc.specular = specular;
+    std::string error;
+    auto denoiser = m_device.CreateRayDenoiser(desc, error);
+    if (denoiser == nullptr)
+    {
+        LOG_RT(WARN, "FSR Ray Regeneration: not available (%s); NRD denoises the bounce light instead", error.c_str());
+        m_fsr_failed = true;
+        return nullptr;
+    }
+    FsrTile t;
+    std::copy(rect, rect + 4, t.rect);
+    t.width = width;
+    t.height = height;
+    t.specular = specular;
+    auto make = [&](std::unique_ptr<Rhi::Texture>& texture, Rhi::Format format, const char* name) {
+        Rhi::TextureDesc td;
+        td.width = w;
+        td.height = h;
+        td.format = format;
+        td.unordered_access = true;
+        td.name = name;
+        texture = m_device.CreateTexture(td);
+        return texture != nullptr;
+    };
+    bool made = make(t.motion, Rhi::Format::R16G16B16A16_FLOAT, "FSR Ray Regeneration: motion") &&
+                make(t.diffuse, Rhi::Format::R16G16B16A16_FLOAT, "FSR Ray Regeneration: diffuse light") &&
+                make(t.normals, Rhi::Format::R16G16B16A16_FLOAT, "FSR Ray Regeneration: normals") &&
+                make(t.depth, Rhi::Format::R32_FLOAT, "FSR Ray Regeneration: view depth") &&
+                make(t.diffuse_albedo, Rhi::Format::R8G8B8A8_UNORM, "FSR Ray Regeneration: diffuse albedo") &&
+                make(t.diffuse_out, Rhi::Format::R16G16B16A16_FLOAT, "FSR Ray Regeneration: denoised diffuse light");
+    if (made && specular)
+        made = make(t.specular_in, Rhi::Format::R16G16B16A16_FLOAT, "FSR Ray Regeneration: specular light") &&
+               make(t.specular_albedo, Rhi::Format::R8G8B8A8_UNORM, "FSR Ray Regeneration: specular albedo") &&
+               make(t.specular_out, Rhi::Format::R16G16B16A16_FLOAT, "FSR Ray Regeneration: denoised specular light");
+    if (!made)
+    {
+        LOG_RT(ERROR, "FSR Ray Regeneration: its textures could not be made; NRD denoises instead");
+        m_fsr_failed = true;
+        return nullptr;
+    }
+    t.denoiser = std::move(denoiser);
+    LOG_RT(INFO, "%s: a denoiser for rectangle %u,%u-%u,%u of %ux%u (%zu in use)", t.denoiser->Name().c_str(), rect[0], rect[1],
+           rect[2], rect[3], width, height, m_fsr_tiles.size() + 1);
+    return &m_fsr_tiles.emplace_back(std::move(t));
 }
 
 Rhi::Texture* RtScene::TraceIndirect(const TraceQuery& query, bool occlusion)

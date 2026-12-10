@@ -86,6 +86,11 @@ namespace Port
         // GeForce RTX GPU, DLSS denoises the ray-traced GI as it upscales, in place of NRD
         // (which stays the denoiser elsewhere). Used only with RtGi and RtRestir.
         bool rt_ray_reconstruction = true;
+        // AMD FSR Ray Regeneration (docs/phase5-rt.md "FSR Ray Regeneration"): with Upscaler =
+        // fsr on an AMD Radeon RX 9000 series GPU or later, it denoises the ray-traced GI before
+        // FSR upscales, in place of NRD (which stays the denoiser elsewhere). Used only with
+        // RtGi and RtRestir.
+        bool rt_ray_regeneration = true;
         // PBR material overrides (runtime/gpu/material_overrides.h): texture replacements and
         // materials (roughness, metallic, emissive) from <mods>\materials. Applied at once.
         bool material_overrides = true;

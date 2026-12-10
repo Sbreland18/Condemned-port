@@ -634,6 +634,7 @@ RT_ROWS = [
     ('RT_Restir', 'check', 'ReSTIR bounce light'),
     ('RT_Nrd', 'check', 'Denoiser (NRD)'),
     ('RT_RayRecon', 'check', 'DLSS Ray Reconstruction'),
+    ('RT_RayRegen', 'check', 'FSR Ray Regeneration'),
     ('RT_Materials', 'check', 'Material overrides (mods)'),
     ('RT_DirectStorage', 'check', 'Mods via DirectStorage'),
     ('RT_PathTracing', 'check', 'Path tracing (multi-bounce)'),

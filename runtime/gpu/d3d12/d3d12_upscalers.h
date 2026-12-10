@@ -51,6 +51,32 @@ namespace Rhi::D3D12
     // are missing or refuse the device (logged).
     std::unique_ptr<UpscalerBackend> CreateFsrUpscaler(ID3D12Device* device, const UpscalerDesc& desc);
 
+    // AMD FSR Ray Regeneration through the same API loader (amd_fidelityfx_denoiser_dx12.dll,
+    // d3d12_ray_regeneration.cpp). Resources as for UpscaleResources: inputs readable, outputs
+    // in UNORDERED_ACCESS, on entry and on return.
+    class RayDenoiserBackend
+    {
+    public:
+        virtual ~RayDenoiserBackend() = default;
+        virtual const std::string& Name() const = 0;
+        struct Resources
+        {
+            ID3D12Resource* linear_depth = nullptr;
+            ID3D12Resource* motion = nullptr;
+            ID3D12Resource* normals = nullptr;
+            ID3D12Resource* diffuse_albedo = nullptr;
+            ID3D12Resource* specular_albedo = nullptr; // with specular only
+            ID3D12Resource* diffuse = nullptr;
+            ID3D12Resource* specular = nullptr;
+            ID3D12Resource* diffuse_out = nullptr;
+            ID3D12Resource* specular_out = nullptr;
+        };
+        virtual bool Dispatch(ID3D12GraphicsCommandList* list, const Resources& resources, const RayDenoiseParams& params) = 0;
+    };
+    // nullptr (error set) without the SDK in the build, without the DLLs, or where the GPU or
+    // driver has no FSR Ray Regeneration.
+    std::unique_ptr<RayDenoiserBackend> CreateFsrRayDenoiser(ID3D12Device* device, const RayDenoiserDesc& desc, std::string& error);
+
     // Intel XeSS through libxess.dll next to the executable (d3d12_upscaler_xess.cpp); nullptr
     // as above.
     std::unique_ptr<UpscalerBackend> CreateXessUpscaler(ID3D12Device* device, const UpscalerDesc& desc);

@@ -18,7 +18,8 @@ ctest tests passed.
 | ReSTIR DI | **Not done**: nothing to resample with a handful of engine lights a scene | ReSTIR GI, Limits |
 | NRD (ReBLUR) | Done: diffuse, diffuse and specular, and SIGMA for soft shadows | Denoising; Denoising reflections and shadows |
 | DLSS Ray Reconstruction | Done, with the specular guides (albedo, roughness, hit distance) | Denoising; Denoising reflections and shadows |
-| FSR Ray Regeneration, FSR Radiance Caching | **Not done** (see below) | — |
+| FSR Ray Regeneration | Added after this page was first written (`RtRayRegeneration`): with `Upscaler = fsr` on Radeon RX 9000 series and later, NRD elsewhere. Not yet seen running (no such card here) | FSR Ray Regeneration |
+| FSR Radiance Caching | **Not done** (see below) | — |
 | PBR material overrides from `/mods/` | Done (`MaterialOverrides`): roughness, metallic, emissive by texture hash | Material overrides |
 | DirectStorage streaming of `/mods/` texture packs (carried over from Phase 4) | Done (`DirectStorage`), without GPU decompression | DirectStorage for /mods/ texture packs |
 | Photo Mode | Done: free camera, frozen world, FOV, depth of field, HUD toggle | Photo Mode |
@@ -49,9 +50,8 @@ material pack, DirectStorage):
 
 ## Not done in Phase 5
 
-- **FSR Ray Regeneration and FSR Radiance Caching.** Left out on the coordinator's plan. They
-  need an AMD FidelityFX SDK release that has not been pinned or fetched. On AMD and Intel
-  GPUs NRD is the denoiser, so ray tracing works there without them.
+- **FSR Radiance Caching.** Left out on the coordinator's plan. (FSR Ray Regeneration, listed
+  here at first, has since been added from the FSR SDK release already pinned.)
 - **ReSTIR DI.** Direct light comes from the engine's own raster lighting (or the traced
   shadows). With a handful of lights a scene there is nothing to resample yet.
 - **The engine's culling is not widened.** Geometry the camera has never seen is not in the
@@ -78,8 +78,8 @@ material pack, DirectStorage):
 
 1. **Push:** main is ahead of origin by the Phase 5 commits, this page included. They are
    ready for you to push.
-2. **FSR Ray Regeneration:** do you want it fetched and added later? It needs an AMD SDK
-   download, so I would ask first.
+2. **FSR Ray Regeneration:** added since (you chose it). It still needs a look on a Radeon RX
+   9000 series card, which this machine does not have.
 
 ## Next
 

@@ -118,6 +118,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/display_info.cpp
         gpu/d3d12/d3d12_shader_compiler.cpp
         gpu/d3d12/d3d12_upscaler_fsr.cpp
+        gpu/d3d12/d3d12_ray_regeneration.cpp
         gpu/d3d12/d3d12_upscaler_xess.cpp
         gpu/d3d12/d3d12_streamline.cpp
         gpu/d3d12/d3d12_antilag.cpp
@@ -132,6 +133,16 @@ if(CONDEMNED_RHI_D3D12)
         target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_FSR=1)
         target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${FSR_SDK_DIR}/api/include" "${FSR_SDK_DIR}/upscalers/include")
         message(STATUS "AMD FSR SDK: found (${FSR_SDK_DIR})")
+        # FSR Ray Regeneration (the SDK's denoiser), from the same release.
+        if(EXISTS "${FSR_SDK_DIR}/denoisers/include/ffx_denoiser.h" AND EXISTS "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_denoiser_dx12.dll")
+            set(CONDEMNED_HAS_FSR_DENOISER ON)
+            target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_FSR_DENOISER=1)
+            target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${FSR_SDK_DIR}/denoisers/include")
+            message(STATUS "AMD FSR Ray Regeneration: found")
+        else()
+            set(CONDEMNED_HAS_FSR_DENOISER OFF)
+            message(STATUS "AMD FSR Ray Regeneration: not found, left out (run tools/fetch_sdks.py)")
+        endif()
     else()
         set(CONDEMNED_HAS_FSR OFF)
         message(STATUS "AMD FSR SDK: not found, FSR is left out (run tools/fetch_sdks.py)")
@@ -308,6 +319,11 @@ if(CONDEMNED_RHI_D3D12)
                 "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll"
                 "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll"
                 "$<TARGET_FILE_DIR:Condemned>")
+    endif()
+    if(CONDEMNED_HAS_FSR_DENOISER)
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_denoiser_dx12.dll" "$<TARGET_FILE_DIR:Condemned>")
     endif()
     if(CONDEMNED_HAS_XESS)
         # Intel-signed XeSS DLL, loaded at run time from the executable's folder.

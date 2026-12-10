@@ -147,6 +147,24 @@ private:
     TracePass m_restir_resolve_rr;
     std::unique_ptr<Rhi::Texture> m_rr_albedo, m_rr_normal, m_rr_specular, m_rr_hit_distance;
     bool m_nrd = false, m_nrd_failed = false, m_nrd_checked = false;
+    // AMD FSR Ray Regeneration (TraceQuery::ray_regeneration; docs/phase5-rt.md "FSR Ray
+    // Regeneration"): as NRD, one denoiser per tile with its own history and inputs, freed
+    // after kNrdTileFrames frames unused. m_fsr_failed (the GPU has none, or it failed): NRD.
+    struct FsrTile
+    {
+        uint32_t rect[4] = {};
+        uint32_t width = 0, height = 0; // of the depth it is a part of
+        bool specular = false;
+        std::unique_ptr<Rhi::RayDenoiser> denoiser;
+        std::unique_ptr<Rhi::Texture> motion, diffuse, specular_in, normals, depth, diffuse_albedo, specular_albedo;
+        std::unique_ptr<Rhi::Texture> diffuse_out, specular_out;
+        uint64_t frame = UINT64_MAX; // m_frames when it last ran
+        uint32_t index = 0;          // its frame number (the denoiser's)
+    };
+    FsrTile* FsrTileFor(const uint32_t (&rect)[4], uint32_t width, uint32_t height, bool specular);
+    std::vector<FsrTile> m_fsr_tiles;
+    TracePass m_fsr_resolve, m_fsr_resolve_spec, m_fsr_albedo, m_fsr_albedo_spec, m_fsr_composite, m_fsr_composite_spec;
+    bool m_fsr_failed = false;
     // Soft shadows (TraceShadows with TraceQuery::soft): the penumbra pass writes SIGMA's
     // inputs for the light's rectangle, one SIGMA instance (no history) denoises it, and the
     // apply pass blends it with the light's own history (ShadowHistory) and writes the fraction

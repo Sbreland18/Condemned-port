@@ -1284,6 +1284,93 @@ own value. Ray Reconstruction then gets per-pixel noise, which is what it denois
 - Hybrid GI and AO with Ray Reconstruction (`--gpu-validation`): no visible change in noise
   against the earlier run, and no debug-layer messages apart from ID 820.
 
+## FSR Ray Regeneration (`RtRayRegeneration`)
+
+AMD FSR Ray Regeneration is the FSR SDK's denoiser for ray-traced light. With `Upscaler = fsr`
+it denoises ReSTIR GI's light in NRD's place, before FSR upscales the frame. Where the GPU
+lacks it, NRD stays the denoiser.
+
+**Settings:**
+- `RtRayRegeneration = on` (graphics.ini, default on). PC Settings > Ray tracing has the row
+  "FSR Ray Regeneration". Like the other ray-tracing rows, it applies at the next start.
+- Used only with `RtGi` and `RtRestir` (or `RtPathTracing`), and only while FSR is the active
+  upscaler.
+
+**Requirements** (AMD's guide, `Kits/FidelityFX/docs/techniques/denoising.md`,
+"Requirements"): an AMD Radeon RX 9000 series GPU or later, DirectX 12 and Shader Model 6.6.
+
+**The SDK.** The pinned FSR SDK v2.4.0 (the release FSR upscaling already uses) ships it.
+`tools/fetch_sdks.py` now also fetches `denoisers/include/ffx_denoiser.h(pp)` and
+`signedbin/amd_fidelityfx_denoiser_dx12.dll` (AMD-signed), each against a pinned SHA-256. They
+are MIT-licensed, as the other files used (docs/third-party-licenses.md). No sign-in or
+click-through. CMake defines `CONDEMNED_HAS_FSR_DENOISER` when the files are present and copies
+the DLL next to the executable. The API loader finds the denoiser there.
+
+### How it works
+
+**The RHI boundary.**
+- `Rhi::RayDenoiser` (`runtime/gpu/rhi.h`), from `Device::CreateRayDenoiser`, is the
+  interface.
+- The D3D12 backend (`runtime/gpu/d3d12/d3d12_ray_regeneration.cpp`) records the SDK's
+  dispatch into its command list.
+- `D3D12Device::DispatchRayDenoiser` sets the resource states and restores the root state
+  afterwards. It puts a PIX marker named after the denoiser (for example "AMD FSR Ray
+  Regeneration 1.2.1") around the dispatch.
+- Nothing in `runtime/rt/` calls D3D12.
+
+**Per tile.** As with NRD, there is one denoiser instance per GI tile (`RtScene::FsrTile`), each
+with its own history and input textures. Signals:
+- Indirect diffuse.
+- With path tracing, indirect specular as well (two signals, as ReBLUR's).
+
+**The passes, for each tile** (each with a PIX marker):
+1. "ReSTIR GI: spatial reuse and FSR Ray Regeneration inputs": the resolve (`RESTIR_FSR`)
+   writes the denoiser's inputs at tile-local pixels:
+   - motion: the previous uv less this one, and the view depth then less now;
+   - the light without the texture (as NRD's), with its hit distance in alpha;
+   - the octahedral world normal, roughness and material type 0;
+   - the signed view depth.
+   A pixel with no surface gets a depth outside the bounds, so the denoiser passes it through.
+2. "FSR Ray Regeneration: albedo": the diffuse albedo guide (the pixel's texture), and with path
+   tracing the specular albedo guide (the material's). Both are sqrt-encoded, the SDK's default.
+   These are the albedos the composite multiplies the denoised light by.
+3. The denoiser.
+4. "FSR Ray Regeneration: composite": NRD's composite (`kNrdCompositeMain`) reading the light
+   as it is, not REBLUR-packed.
+
+**Matrices.** The view and projection are NRD's for the tile (`NrdMatrices`): column vectors
+stored column by column, which the SDK's header takes as a direct copy. The camera position
+delta, jitter and frame index (reset on a gap in the history) come with them.
+
+**Falling back.** If creating the context fails (the GPU or driver lacks it), a shader does not
+build, or a dispatch fails, the log says why and NRD takes over for the rest of the run.
+
+### Verification
+
+On this machine (NVIDIA GeForce RTX 3080 Ti), with `--gpu-validation`, `Upscaler = fsr`
+(Quality):
+- **Hybrid GI** (`RtGi`, `RtRestir`, soft shadows): the log reads "FSR Ray Regeneration: not
+  available (creating the context failed (4) ...); NRD denoises the bounce light instead". 4 is
+  `FFX_API_RETURN_NO_PROVIDER`. NRD then made its three tile denoisers as before. No
+  debug-layer messages apart from ID 820.
+- **Path tracing** (`RtPathTracing`): the same fallback; no debug-layer messages apart from ID
+  820.
+- ctest: 9 of 9.
+
+**Not verified:** the denoiser itself has not run here, since this card has no FSR Ray
+Regeneration. Its inputs follow AMD's guide and the header, but how it looks has to be checked
+on an RX 9000 series card. Things to look at there:
+- the motion vectors and depth (the SDK's debug view, `FFX_DENOISER_ENABLE_DEBUGGING`, has a
+  "View Centered Pos" view for checking the camera inputs);
+- whether ReSTIR's spatial reuse leaves correlated noise, which AMD's guide warns about.
+
+### Limits
+
+- Soft shadows stay on NRD SIGMA. FSR Ray Regeneration's shadow signal is for one dominant
+  light, and the game's shadows are per light.
+- Material type 0 everywhere. AMD's guide recommends starting there.
+- The guide's tunables (`FfxApiConfigureDenoiserKey`) are left at their defaults.
+
 ## Ray tracing pipelines in the pipeline cache
 
 CLAUDE.md §8 asks for every new pipeline to be in the startup pipeline cache. The draw

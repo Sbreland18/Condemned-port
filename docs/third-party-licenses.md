@@ -46,7 +46,7 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - Used by `runtime/kernel/game_archive.cpp` (files inside `Layer*.Arch00`), for the
   launch-time shader build (see `docs/phase4-modern.md`, first-run shader stutter).
 
-## AMD FSR SDK (FidelityFX SDK): FSR upscaling
+## AMD FSR SDK (FidelityFX SDK): FSR upscaling and FSR Ray Regeneration
 
 - Source: <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK>, release `v2.4.0`
   (commit 7539ae8b6568ad29ed78a753404351daf3b5cca7), files under `Kits/FidelityFX/` fetched
@@ -54,15 +54,19 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   `runtime/thirdparty/fidelityfx/`, each checked against a pinned SHA-256. No sign-in or
   licence click-through is involved.
 - Files: the FFX API headers (`api/include/ffx_api*.h(pp)`, `api/include/dx12/`), the
-  upscaler headers (`upscalers/include/ffx_upscale.h(pp)`), and the AMD-signed binaries
-  `signedbin/amd_fidelityfx_loader_dx12.dll` and `signedbin/amd_fidelityfx_upscaler_dx12.dll`
-  (Authenticode: Advanced Micro Devices), copied next to the executable by the build.
+  upscaler headers (`upscalers/include/ffx_upscale.h(pp)`), the denoiser headers
+  (`denoisers/include/ffx_denoiser.h(pp)`), and the AMD-signed binaries
+  `signedbin/amd_fidelityfx_loader_dx12.dll`, `signedbin/amd_fidelityfx_upscaler_dx12.dll` and
+  `signedbin/amd_fidelityfx_denoiser_dx12.dll` (Authenticode: Advanced Micro Devices), copied
+  next to the executable by the build.
 - License: MIT. `Kits/FidelityFX/docs/license.md` (fetched with them) lists these files
   under its MIT section. The rest of the SDK, which is not used, is under AMD's binary-only
   licence in the same file. Ship the MIT notice with binary builds.
 - Not in git: the binaries are fetched, as are the headers, so the repository holds only
   the script and its pinned hashes.
-- Used by `runtime/gpu/d3d12/d3d12_upscaler_fsr.cpp` (see `docs/phase4-modern.md`, AMD FSR).
+- Used by `runtime/gpu/d3d12/d3d12_upscaler_fsr.cpp` (see `docs/phase4-modern.md`, AMD FSR)
+  and `runtime/gpu/d3d12/d3d12_ray_regeneration.cpp` (see `docs/phase5-rt.md`, FSR Ray
+  Regeneration).
 
 ## Intel XeSS SDK: XeSS Super Resolution
 

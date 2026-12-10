@@ -106,6 +106,9 @@ RtLightRadius = 2
 # For RtGi with RtRestir and Upscaler = dlss (GeForce RTX): DLSS Ray Reconstruction denoises the
 # bounce light as it upscales, in place of NRD.
 RtRayReconstruction = on
+# For RtGi with RtRestir and Upscaler = fsr (AMD Radeon RX 9000 series and later): AMD FSR Ray
+# Regeneration denoises the bounce light before FSR upscales it, in place of NRD.
+RtRayRegeneration = on
 # Texture replacements and PBR materials (roughness, metallic, emissive) from mods\materials,
 # named by each texture's identity (--dump-textures DIR lists them; docs/phase5-rt.md
 # "Material overrides"). Applied at once.
@@ -293,6 +296,8 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.rt_nrd);
                 else if (Is(name, "RtRayReconstruction"))
                     ok = ParseBool(value, c.rt_ray_reconstruction);
+                else if (Is(name, "RtRayRegeneration"))
+                    ok = ParseBool(value, c.rt_ray_regeneration);
                 else if (Is(name, "MaterialOverrides"))
                     ok = ParseBool(value, c.material_overrides);
                 else if (Is(name, "DirectStorage"))

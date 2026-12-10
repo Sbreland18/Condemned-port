@@ -93,7 +93,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 40> g_rows = {{
+    std::array<Row, 41> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -131,6 +131,7 @@ namespace
         {kRtPage, "RT_Restir", "RtRestir", false, {}},
         {kRtPage, "RT_Nrd", "RtNrd", false, {}},
         {kRtPage, "RT_RayRecon", "RtRayReconstruction", false, {}},
+        {kRtPage, "RT_RayRegen", "RtRayRegeneration", false, {}},
         {kRtPage, "RT_Materials", "MaterialOverrides", false, {}},
         {kRtPage, "RT_DirectStorage", "DirectStorage", false, {}},
         {kRtPage, "RT_PathTracing", "RtPathTracing", false, {}},
@@ -299,6 +300,8 @@ namespace
             return c.rt_soft_shadows;
         if (strcmp(row.setting, "RtRayReconstruction") == 0)
             return c.rt_ray_reconstruction;
+        if (strcmp(row.setting, "RtRayRegeneration") == 0)
+            return c.rt_ray_regeneration;
         if (strcmp(row.setting, "MaterialOverrides") == 0)
             return c.material_overrides;
         if (strcmp(row.setting, "DirectStorage") == 0)

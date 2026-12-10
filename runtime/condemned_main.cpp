@@ -268,7 +268,11 @@ int main(int argc, char** argv)
                 LOG_RT(INFO, "Global illumination sampling: %s (graphics.ini RtRestir)",
                        rt_restir ? "ReSTIR" : "twelve fixed rays a pixel");
             if (rt_gi && rt_restir)
+            {
                 LOG_RT(INFO, "Global illumination denoiser: %s (graphics.ini RtNrd)", Port::Config::Get().rt_nrd ? "NRD ReBLUR" : "none");
+                if (Port::Config::Get().rt_ray_regeneration && Port::Config::Get().upscaler == Port::Config::Upscaler::Fsr)
+                    LOG_RT(INFO, "With Upscaler = fsr: AMD FSR Ray Regeneration in NRD's place where the GPU has it (graphics.ini RtRayRegeneration)");
+            }
             if (!Port::Config::Get().rt_static_cache)
                 LOG_RT(INFO, "Static geometry cache off (graphics.ini RtStaticCache): only what the camera draws blocks rays");
             command_processor.SetSceneObserver(&rt_scene);

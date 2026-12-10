@@ -297,6 +297,46 @@ namespace Rhi
         virtual bool RayReconstruction() const { return false; }
     };
 
+    // A vendor denoiser for ray-traced light, run on its own before the upscaler (CLAUDE.md
+    // §5.4): AMD FSR Ray Regeneration, on AMD Radeon RX 9000 series GPUs and later. Implemented
+    // by the backend (the SDK records into its command lists). One instance denoises one
+    // rectangle of a fixed size and keeps its history.
+    struct RayDenoiserDesc
+    {
+        uint32_t width = 0, height = 0;
+        bool specular = false; // a specular signal besides the diffuse one (path tracing)
+    };
+    // One frame's inputs and outputs, all at the instance's size. Inputs are sampled; outputs
+    // need unordered_access.
+    struct RayDenoiseParams
+    {
+        Texture* linear_depth = nullptr;    // R: signed view depth (the z of world_to_view's result)
+        Texture* motion = nullptr;          // RG: previous uv - this uv (uv 0-1 over the size); B: previous depth - this depth
+        Texture* normals = nullptr;         // RG: octahedral world normal (0-1); B: linear roughness; A: material type / 3
+        Texture* diffuse_albedo = nullptr;  // RGB: sqrt of the diffuse albedo
+        Texture* specular_albedo = nullptr; // RGB: sqrt of the specular albedo
+        Texture* diffuse = nullptr;         // RGB: light without the first surface's albedo; A: hit distance (world units)
+        Texture* specular = nullptr;        // likewise (RayDenoiserDesc::specular)
+        Texture* diffuse_out = nullptr;     // RGB: denoised (A kept)
+        Texture* specular_out = nullptr;
+        // Column vectors, stored column by column (as NrdDenoiser::Frame's); not jittered.
+        float world_to_view[16] = {};
+        float view_to_clip[16] = {};
+        float camera_delta[3] = {};         // world: the previous camera position less this one
+        float jitter[2] = {};               // pixels
+        float depth_min = 0.0f, depth_max = 0.0f; // |depth| outside: left as it is
+        uint32_t frame = 0;                 // one more than the last Denoise's, else a reset
+        bool reset = false;
+    };
+    class RayDenoiser
+    {
+    public:
+        virtual ~RayDenoiser() = default;
+        virtual const std::string& Name() const = 0; // e.g. "AMD FSR Ray Regeneration 1.2.1"
+        // Records the denoiser (a PIX marker around it). False on failure (logged).
+        virtual bool Denoise(const RayDenoiseParams& params) = 0;
+    };
+
     // Ray tracing (Phase 5, runtime/rt/): DXR 1.1, traced with inline ray queries from compute
     // shaders. On a device without it RayTracingSupported is false and the calls below create
     // nothing and record nothing; the raster path never needs any of it.
@@ -496,6 +536,13 @@ namespace Rhi
         virtual std::unique_ptr<Upscaler> CreateUpscaler(const UpscalerDesc& desc)
         {
             (void)desc;
+            return nullptr;
+        }
+        // FSR Ray Regeneration, or nullptr (error set) if this build, driver or GPU has none.
+        virtual std::unique_ptr<RayDenoiser> CreateRayDenoiser(const RayDenoiserDesc& desc, std::string& error)
+        {
+            (void)desc;
+            error = "this backend has no ray denoiser";
             return nullptr;
         }
 

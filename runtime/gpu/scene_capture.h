@@ -71,6 +71,11 @@ struct TraceQuery
     // TraceIndirect: the frame is upscaled by DLSS Ray Reconstruction, which denoises the
     // light itself and needs its guides (SceneObserver::RayReconstructionGuides) for the rectangle.
     bool guides = false;
+    // TraceIndirect: the frame is upscaled by FSR and RtRayRegeneration is on, so AMD FSR Ray
+    // Regeneration may denoise the light (where the GPU has it; NRD otherwise). jitter: the
+    // frame's, in depth's pixels (+x right, +y down).
+    bool ray_regeneration = false;
+    float jitter[2] = {};
     // TraceShadows: soft shadows wanted (the mask's red is then the fraction of the light
     // blocked; hard shadows, 0 or 1, if they cannot be made).
     bool soft = false;

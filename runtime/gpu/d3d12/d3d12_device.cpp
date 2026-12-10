@@ -734,6 +734,65 @@ float4 main(V i) : SV_Target
             return ok;
         }
 
+        class RayDenoiser final : public Rhi::RayDenoiser
+        {
+        public:
+            RayDenoiser(D3D12Device& owner, std::unique_ptr<Rhi::D3D12::RayDenoiserBackend> backend)
+                : m_owner(owner), m_backend(std::move(backend))
+            {
+            }
+            const std::string& Name() const override { return m_backend->Name(); }
+            bool Denoise(const Rhi::RayDenoiseParams& p) override { return m_owner.DispatchRayDenoiser(*m_backend, p); }
+
+        private:
+            D3D12Device& m_owner;
+            std::unique_ptr<Rhi::D3D12::RayDenoiserBackend> m_backend;
+        };
+
+        std::unique_ptr<Rhi::RayDenoiser> CreateRayDenoiser(const Rhi::RayDenoiserDesc& desc, std::string& error) override
+        {
+            auto backend = Rhi::D3D12::CreateFsrRayDenoiser(m_device.Get(), desc, error);
+            if (backend == nullptr)
+                return nullptr;
+            return std::make_unique<RayDenoiser>(*this, std::move(backend));
+        }
+
+        bool DispatchRayDenoiser(Rhi::D3D12::RayDenoiserBackend& backend, const Rhi::RayDenoiseParams& p)
+        {
+            const bool specular = p.specular != nullptr;
+            if (p.linear_depth == nullptr || p.motion == nullptr || p.normals == nullptr || p.diffuse_albedo == nullptr ||
+                p.diffuse == nullptr || p.diffuse_out == nullptr ||
+                (specular && (p.specular_albedo == nullptr || p.specular_out == nullptr)) || !EnsureOpen())
+                return false;
+            auto get = [](Rhi::Texture* t) { return t != nullptr ? &static_cast<D3D12Texture&>(*t) : nullptr; };
+            D3D12Texture* in[7] = {get(p.linear_depth), get(p.motion), get(p.normals), get(p.diffuse_albedo),
+                                   get(p.specular_albedo), get(p.diffuse), get(p.specular)};
+            D3D12Texture* out[2] = {get(p.diffuse_out), get(p.specular_out)};
+            PIXScopedEvent event(m_list.Get(), backend.Name().c_str());
+            TransitionPending();
+            constexpr D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            for (D3D12Texture* t : in)
+                if (t != nullptr)
+                    Use(*t, read);
+            for (D3D12Texture* t : out)
+                if (t != nullptr)
+                    Use(*t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            auto res = [](D3D12Texture* t) { return t != nullptr ? t->resource.Get() : nullptr; };
+            Rhi::D3D12::RayDenoiserBackend::Resources r;
+            r.linear_depth = res(in[0]);
+            r.motion = res(in[1]);
+            r.normals = res(in[2]);
+            r.diffuse_albedo = res(in[3]);
+            r.specular_albedo = res(in[4]);
+            r.diffuse = res(in[5]);
+            r.specular = res(in[6]);
+            r.diffuse_out = res(out[0]);
+            r.specular_out = res(out[1]);
+            const bool ok = backend.Dispatch(m_list.Get(), r, p);
+            BindRootState();
+            return ok;
+        }
+
         bool LowLatencyAvailable() const override
         {
             return (m_streamline != nullptr && m_streamline->ReflexAvailable()) || m_antilag != nullptr;

@@ -2915,6 +2915,13 @@ float4 main(float4 pos : SV_Position) : SV_Target
     if (!MakeTraceQuery(m_ao_rect, width, height, query))
         return;
     query.guides = m_upscaler != nullptr && m_upscaler->RayReconstruction();
+    query.ray_regeneration = !query.guides && m_upscaler != nullptr && Port::Config::Get().upscaler == Port::Config::Upscaler::Fsr &&
+                             Port::Config::Get().rt_ray_regeneration;
+    if (m_jittered)
+    {
+        query.jitter[0] = m_jitter[0];
+        query.jitter[1] = m_jitter[1];
+    }
     Rhi::Texture* ao = m_rt_gi ? m_observer->TraceIndirect(query, m_rt_ao) : m_observer->TraceAmbientOcclusion(query);
     if (ao == nullptr)
         return;
