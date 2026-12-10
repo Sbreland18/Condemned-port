@@ -1831,6 +1831,7 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
 {
     if (!Available() || scene.positions == nullptr || scene.vertex_count < 3)
         return nullptr;
+    m_linalg.Update(m_device);
     if (m_blas == nullptr)
     {
         m_blas = m_device.CreateAccelerationStructure("scene BLAS (opaque)");

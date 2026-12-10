@@ -1475,6 +1475,40 @@ create the state object.
 * Only the sample pass is reordered. The resolve pass traces one visibility ray per pixel, and
   there is little to regroup.
 
+## SM 6.10 LinAlg: the neural features' check
+
+Neural Radiance Caching and Neural Texture Compression run small networks with the Shader Model
+6.10 LinAlg matrix API. Before either may run, `runtime/rt/rt_linalg.h` checks once, at the
+first ray-traced frame:
+
+1. **Compile, on every GPU.** It compiles one network layer for `cs_6_10` with the pinned DXC
+   1.10. The layer multiplies a vector by a 16x16 half-precision matrix (`dx::linalg::Matrix`,
+   thread scope, row-major from a `ByteAddressBuffer`), adds a bias (`MultiplyAdd`) and applies
+   ReLU. The runtime compiler adds `-enable-16bit-types` for SM 6.10 profiles; without it
+   `dx/linalg.h` fails in `MultiplyAdd`'s bias conversion.
+2. **Run and compare, where possible.** Only where the GPU reports SM 6.10 and LinAlg tier 1.0
+   (`D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT` = 77, from the Agility SDK 1.621 header;
+   `RenderCaps::Neural`) is the layer run, on weights chosen to be exact in half precision. Its
+   16 outputs are read back and compared with the same layer computed in C++ (within 2%).
+   `RtScene::NeuralReady()` is true only after that comparison passes.
+
+The RHI gained `CreateLinAlgComputePipeline`: it compiles whatever the GPU, then makes a pipeline
+only where `Neural()` holds. Its DXIL is cached as `*_cs610.dxil`. The PIX marker is
+"SM 6.10 LinAlg: self-test".
+
+**Verification:**
+
+* `ctest`: `rt_linalg` checks the weights' half encodings and the reference layer. 8 of the 16
+  outputs are positive, so ReLU both keeps and clears values.
+* RTX 3080 Ti, level 1, path tracing on, current driver. The log says: "the test layer compiled
+  for cs_6_10 (2872 bytes of DXIL), but the GPU or driver reports no SM 6.10 LinAlg tier
+  (shader model 6.9, LinAlg tier 0x0); neural features (NRC, NTC) off".
+* Before it was wired in, I compiled the same layer by hand with `dxc -T cs_6_10`. The DXIL uses
+  `linAlgMatrixLoadFromDescriptor`.
+* The GPU half of the check has not run yet: this GPU and driver report no LinAlg. It runs
+  unchanged on a GPU and driver that report SM 6.10 with LinAlg, for example the RTX 5090 once
+  its driver does.
+
 ## Ray tracing pipelines in the pipeline cache
 
 CLAUDE.md §8 asks for every new pipeline to be in the startup pipeline cache. The draw

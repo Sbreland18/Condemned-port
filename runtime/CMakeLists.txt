@@ -400,9 +400,13 @@ endif()
 
 # Ray tracing / path tracing (Phase 5): uses the renderer only through the RHI and the scene
 # capture interface (gpu/scene_capture.h); the renderer does not depend on it.
-add_library(CondemnedRt STATIC rt/rt_scene.cpp rt/rt_denoiser.cpp)
+add_library(CondemnedRt STATIC rt/rt_scene.cpp rt/rt_denoiser.cpp rt/rt_linalg.cpp)
 target_include_directories(CondemnedRt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/rt")
 target_link_libraries(CondemnedRt PUBLIC CondemnedGpu)
+
+add_executable(LinAlgTest rt/rt_linalg_test.cpp)
+target_link_libraries(LinAlgTest PRIVATE CondemnedRt)
+add_test(NAME rt_linalg COMMAND LinAlgTest)
 
 # NVIDIA NRD v4.18.0 (runtime/thirdparty/nrd and its build's helpers in nrd-deps, fetched by
 # tools/fetch_sdks.py; docs/third-party-licenses.md): ReBLUR denoises the ray-traced GI

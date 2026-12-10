@@ -2244,7 +2244,33 @@ namespace
             return p;
         }
 
-        std::unique_ptr<Rhi::ComputePipeline> MakeComputePipeline(const std::string& hlsl, const char* name, std::string& error)
+        // Shader model 6.10 with the LinAlg matrix API (Rhi::Device::CreateLinAlgComputePipeline):
+        // compiled whatever the GPU, so the compiler path is proven and logged; a pipeline only
+        // where the GPU reports SM 6.10 and a LinAlg tier (RenderCaps::Neural).
+        std::unique_ptr<Rhi::ComputePipeline> CreateLinAlgComputePipeline(const std::string& hlsl, const char* name, std::string& error,
+                                                                           size_t* dxil_bytes) override
+        {
+            if (dxil_bytes != nullptr)
+                *dxil_bytes = 0;
+            std::vector<uint8_t> bytecode;
+            if (!Rhi::CompileD3D12ShaderProfile(hlsl, L"cs_6_10", bytecode, error))
+                return nullptr;
+            if (dxil_bytes != nullptr)
+                *dxil_bytes = bytecode.size();
+            if (!m_caps.Neural())
+            {
+                error = "the GPU or driver reports no SM 6.10 LinAlg tier";
+                return nullptr;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            auto p = MakeComputePipeline(hlsl, name, error, L"cs_6_10", "cs610");
+            m_compute_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            m_compute_work_count++;
+            return p;
+        }
+
+        std::unique_ptr<Rhi::ComputePipeline> MakeComputePipeline(const std::string& hlsl, const char* name, std::string& error,
+                                                                   const wchar_t* profile = L"cs_6_5", const char* tag = "cs65")
         {
             if (m_compute_root == nullptr)
             {
@@ -2254,7 +2280,7 @@ namespace
             // DXIL from the disk cache (read ahead by the prebuild) when there, as CompileShader.
             std::vector<uint8_t> bytecode;
             char file[48];
-            snprintf(file, sizeof(file), "%016llx_cs65.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())));
+            snprintf(file, sizeof(file), "%016llx_%s.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())), tag);
             if (!m_cache_dir.empty())
             {
                 std::lock_guard lock(m_prebuilt_mutex);
@@ -2269,7 +2295,7 @@ namespace
                     bytecode.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
             if (bytecode.empty())
             {
-                if (!Rhi::CompileD3D12ShaderProfile(hlsl, L"cs_6_5", bytecode, error))
+                if (!Rhi::CompileD3D12ShaderProfile(hlsl, profile, bytecode, error))
                     return nullptr;
                 if (!m_cache_dir.empty())
                     WriteCachedShader(file, bytecode);

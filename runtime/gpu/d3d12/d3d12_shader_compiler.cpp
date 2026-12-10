@@ -73,6 +73,8 @@ bool Rhi::CompileD3D12ShaderProfile(const std::string& hlsl, const wchar_t* prof
     source.Size = hlsl.size();
     source.Encoding = DXC_CP_UTF8;
     const std::wstring target = std::wstring(L"-T ") + profile;
+    // Shader model 6.10 (the LinAlg matrix API's half-precision matrices) needs 16-bit types.
+    const bool sm610 = std::wstring(profile).ends_with(L"_6_10");
     const wchar_t* args[] = {
         target.c_str(),
         L"-HV 2021",
@@ -80,9 +82,11 @@ bool Rhi::CompileD3D12ShaderProfile(const std::string& hlsl, const wchar_t* prof
         L"-Wno-ignored-attributes",
         L"-Qstrip_reflect",
         L"-Qstrip_debug",
+        L"-enable-16bit-types",
     };
+    const UINT count = UINT(std::size(args)) - (sm610 ? 0 : 1);
     ComPtr<IDxcResult> result;
-    if (FAILED(t_compiler->Compile(&source, args, UINT(std::size(args)), nullptr, IID_PPV_ARGS(&result))))
+    if (FAILED(t_compiler->Compile(&source, args, count, nullptr, IID_PPV_ARGS(&result))))
     {
         error = "IDxcCompiler3::Compile failed";
         return false;

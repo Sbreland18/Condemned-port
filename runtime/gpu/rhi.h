@@ -691,6 +691,18 @@ namespace Rhi
         {
             (void)pipeline, (void)bindings, (void)width, (void)height; // VERIFIED_NOOP: no pipeline is made without CreateRayGenPipeline
         }
+        // A compute shader for shader model 6.10 with the LinAlg matrix API (dx/linalg.h; the
+        // registers of ComputeBindings): compiled whatever the GPU (dxil_bytes: its size, 0 if
+        // it did not compile), a pipeline only where RenderCaps::Neural; else nullptr and why.
+        virtual std::unique_ptr<ComputePipeline> CreateLinAlgComputePipeline(const std::string& hlsl, const char* name, std::string& error,
+                                                                             size_t* dxil_bytes = nullptr)
+        {
+            (void)hlsl, (void)name;
+            if (dxil_bytes != nullptr)
+                *dxil_bytes = 0;
+            error = "no shader model 6.10 on this device";
+            return nullptr;
+        }
         virtual std::unique_ptr<ComputePipeline> CreateComputePipeline(const std::string& hlsl, const char* name, std::string& error)
         {
             (void)hlsl, (void)name;

@@ -22,6 +22,7 @@
 //   behind   the cache view looking the other way (the view mirrored), to see that what was
 //            kept stays in the structures when it is off screen
 
+#include "rt_linalg.h"
 #include "rhi.h"
 #include "rt_denoiser.h"
 #include "scene_capture.h"
@@ -39,6 +40,8 @@ public:
     explicit RtScene(Rhi::Device& device) : m_device(device) {}
     // Ray tracing runs when the device has it and the rendering tier is not the raster
     // baseline (runtime/gpu/render_caps.h).
+    // SM 6.10 LinAlg ran and checked out on this GPU (rt_linalg.h).
+    bool NeuralReady() const { return m_linalg.Ready(); }
     bool Available() const { return m_device.RayTracingSupported() && Rhi::ActiveTier() != Rhi::RenderTier::Raster; }
     void SetDebugView(DebugView view) { m_view = view; }
     // The static geometry cache (below; graphics.ini RtStaticCache). On by default.
@@ -122,6 +125,9 @@ private:
     bool m_restir = true;
     uint32_t m_path_bounces = 0;
     TracePass m_restir_sample, m_restir_resolve;
+    // SM 6.10 LinAlg (rt_linalg.h): checked at the first ray-traced frame; the neural features
+    // gate on it.
+    LinAlgCheck m_linalg;
     // The sample pass as a ray generation shader with Shader Execution Reordering (RtSer,
     // RenderCaps::ser_on), when it builds.
     std::unique_ptr<Rhi::ComputePipeline> m_restir_sample_ser;
