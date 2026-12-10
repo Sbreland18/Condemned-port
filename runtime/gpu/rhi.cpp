@@ -2,6 +2,7 @@
 
 #include "rhi.h"
 #include "d3d12/d3d12_backend.h"
+#include "vulkan/vulkan_backend.h"
 #include "log.h"
 
 std::unique_ptr<Rhi::Device> Rhi::CreateDevice(Backend backend, const DeviceDesc& desc)
@@ -10,6 +11,8 @@ std::unique_ptr<Rhi::Device> Rhi::CreateDevice(Backend backend, const DeviceDesc
     {
     case Backend::D3D12:
         return CreateD3D12Device(desc);
+    case Backend::Vulkan:
+        return CreateVulkanDevice(desc);
     }
     LOG_GPU(ERROR, "RHI: unknown backend %d", int(backend));
     return nullptr;

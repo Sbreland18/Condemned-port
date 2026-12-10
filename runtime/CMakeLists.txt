@@ -194,6 +194,12 @@ if(CONDEMNED_RHI_D3D12)
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
     target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel CondemnedImGuiD3D12 d3d12 dxgi dxguid)
 
+    # Vulkan RHI backend (Phase 6, docs/phase6-vulkan.md): the only target that will include
+    # Vulkan headers. The loader (vulkan-1.dll) comes with the GPU driver and is loaded at run time.
+    add_library(CondemnedGpuVulkan STATIC gpu/vulkan/vulkan_device.cpp)
+    target_include_directories(CondemnedGpuVulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    target_link_libraries(CondemnedGpuVulkan PRIVATE CondemnedKernel)
+
     # API-neutral renderer: RHI backend selection, command processor, presenter.
     add_library(CondemnedGpu STATIC
         gpu/command_processor.cpp
@@ -210,7 +216,7 @@ if(CONDEMNED_RHI_D3D12)
     )
     target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     target_include_directories(CondemnedGpu SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
-    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuD3D12 CondemnedImGui)
+    target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuD3D12 CondemnedGpuVulkan CondemnedImGui)
 
     # Ray tracing / path tracing (Phase 5): uses the renderer only through the RHI and the scene
     # capture interface (gpu/scene_capture.h); the renderer does not depend on it.

@@ -89,7 +89,15 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
     desc.paper_white_nits = Port::Config::Get().paper_white;
     if (const char* base = SDL_GetBasePath(); base != nullptr)
         desc.cache_dir = std::string(base) + "shader_cache"; // next to the executable (build output, never committed)
-    m_device = Rhi::CreateDevice(Rhi::Backend::D3D12, desc);
+    // graphics.ini Backend: Vulkan where it starts, else D3D12 (the default).
+    if (Port::Config::Get().backend == Port::Config::GraphicsBackend::Vulkan)
+    {
+        m_device = Rhi::CreateDevice(Rhi::Backend::Vulkan, desc);
+        if (m_device == nullptr)
+            LOG_GPU(WARN, "Presenter: the Vulkan backend did not start (graphics.ini Backend = vulkan); using D3D12");
+    }
+    if (m_device == nullptr)
+        m_device = Rhi::CreateDevice(Rhi::Backend::D3D12, desc);
     if (m_device == nullptr)
         return false;
     m_overlay = std::make_unique<PerfOverlay>(*m_device);

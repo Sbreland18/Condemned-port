@@ -18,6 +18,11 @@ namespace Port
         // Host swap chain: wait for the display's vertical blank. Off presents immediately
         // (with tearing where the display allows it, e.g. VRR / G-Sync / FreeSync).
         bool vsync = true;
+        // The graphics API (runtime/gpu/rhi.h backends; docs/phase6-vulkan.md): D3D12, or the
+        // Phase 6 Vulkan backend. Read at startup; where Vulkan cannot start the game uses D3D12
+        // (logged).
+        enum class GraphicsBackend : unsigned char { D3D12, Vulkan };
+        GraphicsBackend backend = GraphicsBackend::D3D12;
         // Aspect ratio of the game's back buffer (patches/widescreen.cpp): 0 = the desktop
         // display's. Wider than 16:9 widens the picture (Hor+: the same height, more to the
         // sides); 16:9 and narrower keep the Xbox 360's 1280x720.

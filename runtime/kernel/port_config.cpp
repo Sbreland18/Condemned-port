@@ -38,6 +38,10 @@ FrameRateLimit = 0
 # G-Sync or FreeSync).
 VSync = on
 
+# Graphics API: d3d12, or vulkan (Phase 6, in progress: docs/phase6-vulkan.md; until it is done
+# the game falls back to d3d12, logged). Applied at the next start.
+Backend = d3d12
+
 # Picture aspect ratio: auto (the desktop display's), 16:9, 21:9, 32:9 or W:H. Wider than 16:9
 # shows more to the sides (Hor+); 16:9 and narrower keep the original 1280x720 picture.
 AspectRatio = auto
@@ -321,6 +325,16 @@ SubtitleSize = normal
                     ok = end != value.c_str() && *end == 0 && v >= 1 && v <= 8;
                     if (ok)
                         c.rt_bounces = uint32_t(v);
+                }
+                else if (Is(name, "Backend"))
+                {
+                    ok = true;
+                    if (Is(value, "d3d12"))
+                        c.backend = Config::GraphicsBackend::D3D12;
+                    else if (Is(value, "vulkan"))
+                        c.backend = Config::GraphicsBackend::Vulkan;
+                    else
+                        ok = false;
                 }
                 else if (Is(name, "Upscaler"))
                 {

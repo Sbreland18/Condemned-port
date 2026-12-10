@@ -24,7 +24,7 @@ namespace Rhi
 {
     struct NativeWindow
     {
-        void* hwnd = nullptr; // Win32 HWND
+        void* hwnd = nullptr; // Win32 HWND (both backends on Windows; other systems come later)
     };
 
     enum class Format : uint8_t
@@ -388,7 +388,8 @@ namespace Rhi
         Texture* more_outputs[5] = {};        // u1-u5 (RWTexture2D, written; not read back as UAVs)
     };
 
-    // A compute shader compiled elsewhere (DXIL, shader model 6.x) whose resources are in fixed
+    // A compute shader compiled elsewhere (DXIL, shader model 6.x, for D3D12; SPIR-V for Vulkan,
+    // each backend taking its own and failing without it) whose resources are in fixed
     // registers rather than the bindless tables: a denoiser library's own shaders
     // (runtime/rt/rt_denoiser.cpp). It declares
     //   cbuffer at b<constants_register> space<constants_space>         the constants (if any)
@@ -400,6 +401,8 @@ namespace Rhi
     {
         const void* dxil = nullptr;
         size_t dxil_size = 0;
+        const void* spirv = nullptr; // the same shader as SPIR-V, where the library has it
+        size_t spirv_size = 0;
         const char* name = "";
         uint32_t constants_register = 0, constants_space = 0;
         uint32_t samplers_register = 0, samplers_space = 0, sampler_count = 0;
@@ -669,14 +672,15 @@ namespace Rhi
 
     enum class Backend
     {
-        D3D12, // primary (Windows)
+        D3D12,  // primary (Windows)
+        Vulkan, // Phase 6 (runtime/gpu/vulkan/, docs/phase6-vulkan.md)
     };
 
     struct DeviceDesc
     {
         NativeWindow window;
         uint32_t width = 0, height = 0;
-        bool validation = false; // backend debug/validation layer (D3D12 debug layer)
+        bool validation = false; // backend debug/validation layer (D3D12 debug layer, Vulkan validation layers)
         bool gpu_based_validation = false; // and its GPU-based validation (slow; implies validation)
         bool streamline = true;  // NVIDIA Streamline (DLSS) on NVIDIA GPUs, when the build has it
         // Folder for the backend's on-disk shader and pipeline caches (created if missing);
