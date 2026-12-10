@@ -608,6 +608,10 @@ namespace Rhi
         virtual void SetLowLatency(LowLatencyMode mode) { (void)mode; }               // VERIFIED_NOOP: no low-latency SDK
         virtual void LatencySleep(uint64_t frame) { (void)frame; }                    // VERIFIED_NOOP: no low-latency SDK
         virtual void MarkLatency(LatencyMarker marker, uint64_t frame) { (void)marker, (void)frame; } // VERIFIED_NOOP: as above
+        // Element masks (element_masks.h): the frame's colour without the HUD, for frame
+        // features that take it (Streamline's kBufferTypeHUDLessColor). Backends without
+        // Streamline ignore it.
+        virtual void TagHudLessColour(Texture& colour, uint64_t frame) { (void)colour, (void)frame; } // VERIFIED_NOOP: no Streamline
 
         // Ray tracing (see AccelerationStructure above). Stream output: a buffer the capture
         // pipelines (PipelineDesc::stream_output) write to, also readable as RayGeometry and as

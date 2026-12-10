@@ -652,6 +652,8 @@ RT_NOTE = 'Applied at the next start.'
 ADV_ROWS = [
     ('ADV_Tier', 'list', 'Rendering tier'),
     ('ADV_Agility', 'check', 'DirectX 12 Agility SDK'),
+    ('ADV_Masks', 'check', 'HUD and arms masks'),
+    ('ADV_Dlss5', 'list', 'DLSS 5 (your own files)'),
 ]
 ADV_NOTE = 'Applied at the next start.'
 # The HDR calibration page (PC Settings > HDR, frontEnd_PCHdr.xur): the HDR10 levels, applied

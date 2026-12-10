@@ -105,7 +105,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 53> g_rows = {{
+    std::array<Row, 55> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -156,6 +156,8 @@ namespace
         {kRtPage, "RT_PathTracing", "RtPathTracing", false, {}},
         {kAdvPage, "ADV_Tier", "RenderTier", true, {}}, // applied at the next start (presenter.cpp)
         {kAdvPage, "ADV_Agility", "AgilitySdk", false, {}},
+        {kAdvPage, "ADV_Masks", "MaskBuffers", false, {}},
+        {kAdvPage, "ADV_Dlss5", "Dlss5", true, {}}, // applied at the next start (dlss5_slot.h)
         {kHdrPage, "HDR_PaperWhite", "PaperWhite", true, {}}, // applied at once (presenter.cpp)
         {kHdrPage, "HDR_Peak", "PeakBrightness", true, {}},
         {kHdrPage, "HDR_Black", "BlackLevel", true, {}},
@@ -276,6 +278,13 @@ namespace
                   {"Medium", "medium"}, {"Low", "low"}, {"Steam Deck", "steam_deck"}, {"Custom", "custom"}};
             constexpr const char* kValues[] = {"custom", "steam_deck", "auto", "ultra", "high", "medium", "low"}; // Config::Preset order
             current = kValues[size_t(c.preset)];
+        }
+        else if (strcmp(row.setting, "Dlss5") == 0)
+        {
+            // Off / On, with what the slot found at start (runtime/gpu/dlss5_slot.h).
+            const std::string found = " (" + Port::Dlss5Status() + ")";
+            ch = {{"Off" + found, "off"}, {"On" + found, "on"}};
+            current = c.dlss5 ? "on" : "off";
         }
         else if (strcmp(row.setting, "DetectedGpu") == 0)
         {
@@ -404,6 +413,8 @@ namespace
             return c.rt_path_tracing;
         if (strcmp(row.setting, "AgilitySdk") == 0)
             return c.agility_sdk;
+        if (strcmp(row.setting, "MaskBuffers") == 0)
+            return c.mask_buffers;
         if (strcmp(row.setting, "Backend") == 0)
             return c.backend == Port::Config::GraphicsBackend::Vulkan;
         return c.hdr;

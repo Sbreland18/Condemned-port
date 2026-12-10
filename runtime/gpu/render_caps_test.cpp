@@ -1,5 +1,10 @@
-// Unit test for the rendering-tier choice (render_caps.h). No GPU needed.
+// Unit test for the rendering-tier choice (render_caps.h) and the DLSS 5 slot's gates
+// (dlss5_slot.h). No GPU needed.
+#include "dlss5_slot.h"
 #include "render_caps.h"
+
+#include <filesystem>
+#include <fstream>
 
 #include <cstdio>
 #include <cstdlib>
@@ -63,6 +68,28 @@ int main()
     neural.linalg_tier = 0x10;
     Expect(neural.Neural(), "SM 6.10 + LinAlg 1.0 is neural");
     Expect(!Rhi::DescribeCaps(neural, RenderTier::RayTraced, TierRequest::Auto).empty(), "description");
+
+    // The DLSS 5 slot: a scratch folder standing for the game's.
+    namespace fs = std::filesystem;
+    const fs::path game = fs::temp_directory_path() / "condemned_dlss5_slot_test";
+    fs::remove_all(game);
+    fs::create_directories(game);
+    Dlss5Slot::Contents none = Dlss5Slot::Scan(game);
+    Expect(none.files.empty() && Dlss5Slot::Describe(none, true) == "not supplied", "slot: no folder, not supplied");
+    Expect(Dlss5Slot::Gate(false, none, rtx5090) == "Dlss5 = off", "slot: off first");
+    Expect(Dlss5Slot::Gate(true, none, rtx5090).find("no files") == 0, "slot: no files");
+    fs::create_directories(game / "dlss5");
+    std::ofstream(game / "dlss5" / "b.dll") << "x";
+    std::ofstream(game / "dlss5" / "a.dll") << "xy";
+    const Dlss5Slot::Contents two = Dlss5Slot::Scan(game);
+    Expect(two.files.size() == 2 && two.files[0].name == "a.dll" && two.files[0].size == 2, "slot: files listed, sorted");
+    Expect(Dlss5Slot::Describe(two, false) == "2 files, off", "slot: described");
+    Expect(Dlss5Slot::Gate(true, two, rtx3080).find("needs a GeForce RTX 50") == 0, "slot: 3080 Ti refused");
+    Expect(Dlss5Slot::Gate(true, two, rx9070).find("needs a GeForce RTX 50") == 0, "slot: Radeon refused");
+    Expect(Dlss5Slot::Gate(true, two, no_dlss).find("needs DLSS") == 0, "slot: no DLSS refused");
+    Expect(Dlss5Slot::Gate(true, two, no_dlss, false).empty(), "slot: DLSS not known yet passes");
+    Expect(Dlss5Slot::Gate(true, two, rtx5090).empty(), "slot: 5090 with files opens");
+    fs::remove_all(game);
 
     if (g_failures != 0)
         return EXIT_FAILURE;

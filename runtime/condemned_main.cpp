@@ -10,7 +10,8 @@
 //   --show-resolve A   present the resolve target at guest address A (hex) instead of the frame
 //   --show-draw N      present the logical render target as it is after draw N of each frame
 //   --scene-view V     present a scene buffer instead of the frame (runtime/gpu/scene_buffers.h):
-//                      depth, normals, motion, reprojection or objects (per-object motion)
+//                      depth, normals, motion, reprojection or objects (per-object motion);
+//                      masks: the element masks (element_masks.h, with MaskBuffers = on)
 //   --rt-view V        ray tracing (Phase 5): capture the scene geometry, build its acceleration
 //                      structures and present a traced view of them instead of the frame
 //                      (runtime/rt/rt_scene.h): normals, depth, draws, lights, cache or behind
@@ -125,6 +126,7 @@ int main(int argc, char** argv)
     const char* shader_dump_dir = "";
     uint32_t show_resolve = 0, show_draw = 0;
     SceneBuffers::DebugView scene_view = SceneBuffers::DebugView::Off;
+    bool mask_view = false;
     RtScene::DebugView rt_view = RtScene::DebugView::Off;
     bool jitter = false;
     bool object_motion = true;
@@ -169,6 +171,8 @@ int main(int argc, char** argv)
             jitter = true, consumed = 1;
         else if (strcmp(argv[i], "--no-object-motion") == 0)
             object_motion = false, consumed = 1;
+        else if (strcmp(argv[i], "--scene-view") == 0 && i + 1 < argc && strcmp(argv[i + 1], "masks") == 0)
+            mask_view = true, consumed = 2; // element_masks.h (needs MaskBuffers = on)
         else if (strcmp(argv[i], "--scene-view") == 0 && i + 1 < argc)
         {
             if (!SceneBuffers::ParseDebugView(argv[i + 1], scene_view))
@@ -299,6 +303,7 @@ int main(int argc, char** argv)
     command_processor.SetShowResolve(show_resolve);
     command_processor.SetShowDraw(show_draw);
     command_processor.SetSceneDebugView(scene_view);
+    command_processor.SetMaskDebugView(mask_view);
     // Ray tracing: only when asked for, and only on a device that has it.
     RtScene rt_scene(presenter.GetDevice());
     const bool rt_shadows = Port::Config::Get().rt_shadows, rt_ao = Port::Config::Get().rt_ao;

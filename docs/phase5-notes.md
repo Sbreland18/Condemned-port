@@ -113,3 +113,55 @@ Verified (2026-12-10, scratch config):
   stepping the row to Ultra, High and Medium wrote each level; changing Upscaler mode by hand
   turned the row to Custom;
 - `graphics_preset` (ctest): each simulated GPU's level and each level's settings.
+
+## Element masks: HUD-less colour, HUD and arms (`MaskBuffers`)
+
+PC Settings > Advanced > "HUD and arms masks" (graphics.ini `MaskBuffers`, read each frame, off by
+default). Code: `runtime/gpu/element_masks.h/.cpp`. Per frame, at the display size, it builds:
+
+* **HUD-less colour**: the frame after post-processing but before the HUD was drawn. It is tagged
+  for Streamline as `kBufferTypeHUDLessColor` on viewport 0, valid until present.
+* **Masks**: r = HUD, g = first-person arms and weapon, b = either.
+
+**Where the HUD starts.** I traced level 1 (frame 15001, `--trace-draws`). After the scene colour is
+resolved, every post-processing draw samples a texture the title resolved: the bloom chain, the
+composite and the large post shader. The HUD's draws sample only ordinary textures: XUI's quads and
+the health bar. So the first such draw in each predicated tile copies that tile's rectangle (three
+rectangles a frame). The HUD mask is where the final picture differs from that copy. A
+post-processing draw over a tile after its HUD began is logged as a warning; none occur in level 1.
+
+**The arms.** They are drawn with their own camera (near plane 0.01, against the scene's 4.3;
+`patches/scene_camera.cpp`). The per-object motion shader knows the scene camera's near plane, and
+compares it with the draw's own (clip w − z), then writes the flag to the motion target's w. The
+masks read the flag from the scene buffers' copy. With the masks on, the scene's draws use the motion
+variants even without an upscaler.
+
+**Checks** (`--scene-view masks`: the frame dimmed, the HUD red, the arms green):
+
+* Level 1, DLSS on: only the health bar shows red. In that view the player holds nothing, so no
+  green shows.
+* Self-check with a wrong near plane (temporary, not committed): every scene pixel turned green.
+  That confirms the flag reaches the mask from both the upscaler and no-upscaler paths.
+* PIX markers: "Element masks: HUD-less copy", "Element masks".
+
+## DLSS 5: your own files (`Dlss5`)
+
+PC Settings > Advanced > "DLSS 5 (your own files)" (graphics.ini `Dlss5`, off, next start). The
+port ships no DLSS 5 files and never downloads any. The slot is the folder `dlss5\` beside
+`Condemned.exe` (`runtime/gpu/dlss5_slot.h`). It opens only when all of these hold:
+
+* the setting is on;
+* the folder holds files;
+* the GPU is a GeForce RTX 50;
+* DLSS is available through Streamline.
+
+When it opens, the folder is added to Streamline's plugin paths, and the port asks Streamline whether
+`kFeatureDLSS_NR` is supported, then logs the answer. Streamline 2.14.16 has no DLSS 5 interface, so
+nothing is evaluated, and I have not guessed at an API. Streamline checks each plugin's signature, so
+files that are not NVIDIA-signed do not load. The menu row and `--caps` show:
+
+* "not supplied";
+* "present, not loaded";
+* "present, feature reported by Streamline".
+
+The masks above are the inputs it would take. `RenderCapsTest` checks the gates.

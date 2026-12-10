@@ -35,7 +35,8 @@ namespace Rhi
         bool omm = false;               // Opacity Micromaps (DXR 1.2)
         bool dlss = false;              // DLSS Super Resolution through Streamline
         bool dlss_rr = false;           // DLSS Ray Reconstruction
-        bool dlss5_files = false;       // user-supplied DLSS 5 files present (never shipped)
+        bool dlss5_files = false;       // user-supplied DLSS 5 files present (never shipped; dlss5_slot.h)
+        bool dlss5_feature = false;     // ... and Streamline reported its feature from them
         uint32_t agility_version = 0;   // the Agility SDK runtime in use (621), 0: Windows's own
 
         bool Rtx50() const;             // GeForce RTX 50 series (from the adapter name)

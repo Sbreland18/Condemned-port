@@ -86,6 +86,12 @@ public:
     Rhi::Texture* LinearDepth() const { return m_linear.get(); }
     Rhi::Texture* Normals() const { return m_normals.get(); }
     Rhi::Texture* MotionVectors() const { return m_motion.get(); }
+    // The copy of the per-object motion target made this frame (render size; w: the arms flag,
+    // object_motion_shader.h), or nullptr. Valid until EndFrame.
+    Rhi::Texture* ObjectMotionThisFrame() const
+    {
+        return m_object_captured || (m_exported_now && m_has_object_motion) ? m_object_motion.get() : nullptr;
+    }
     uint64_t Exported() const { return m_exported_frame; }
     // Of the last export: the scene's device depth (R32_FLOAT copy), whether the previous
     // frame was exported too (motion vectors have history), the camera's near plane and

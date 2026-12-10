@@ -398,7 +398,17 @@ void CommandProcessor::TraceDraw(uint32_t opcode, const uint32_t* data, uint32_t
 void CommandProcessor::EndFrame(uint64_t swap_index)
 {
     FlushShadowLight();
+    // Element masks (element_masks.h), before the scene buffers' frame ends (their copy of the
+    // motion target, with the arms flags, is this frame's until then).
+    Rhi::Texture* mask_view = nullptr;
+    if (Port::Config::Get().mask_buffers && m_front != nullptr)
+    {
+        Rhi::Texture* motion = m_scene.ObjectMotionThisFrame();
+        mask_view = m_masks.EndFrame(swap_index, *m_front, motion, motion != nullptr ? motion->Width() : 0, motion != nullptr ? motion->Height() : 0);
+    }
     m_present = m_scene.EndFrame(swap_index, m_front, m_jittered ? m_jitter : nullptr);
+    if (mask_view != nullptr)
+        m_present = mask_view;
     EndCaptureFrame(swap_index);
     EndObjectFrame();
     if (!m_jittered)

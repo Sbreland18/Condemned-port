@@ -10,7 +10,9 @@
 // carry the same jitter (this frame's NDC offset), so it cancels in their difference.
 // Pixel shader: the translated main runs unchanged (alpha test included) and the wrapper also
 // writes SV_Target1 = (previous - current position in pixels, +y down; 1 = has object motion;
-// 0), or 0 where the draw has no previous constants (the camera motion is used there).
+// arms), or (0, 0, 0, arms) where the draw has no previous constants (the camera motion is used
+// there). arms: 1 where the draw's near plane (clip w - z) is not the scene camera's
+// (g_MotionParams.w): the first-person arms' own camera (element_masks.h).
 //
 // The previous-constants block: float4 g_PreviousConstants[256] (c0-c255 of the previous
 // frame, or this frame's when there is none) and float4 g_MotionParams (x: 1 if the previous

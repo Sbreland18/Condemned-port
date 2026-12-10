@@ -12,6 +12,7 @@
 #include "kernel_video.h"
 #include "log.h"
 #include "button_glyphs.h"
+#include "element_masks.h"
 #include "port_config.h"
 #include "material_overrides.h"
 #include "rhi.h"
@@ -37,7 +38,7 @@ class CommandProcessor final : public Video::CommandSink
 {
 public:
     // device: compiles the translated shaders; nullptr skips translation.
-    explicit CommandProcessor(Rhi::Device* device) : m_device(device), m_scene(device) {}
+    explicit CommandProcessor(Rhi::Device* device) : m_device(device), m_scene(device), m_masks(device) {}
 
     // Debugging aids. Log every draw's state for the first rames frames; write each
     // translated shader's HLSL to dump_dir (empty: none).
@@ -67,6 +68,8 @@ public:
     }
     // Debugging (--scene-view): present a scene buffer (scene_buffers.h) instead of the frame.
     void SetSceneDebugView(SceneBuffers::DebugView view) { m_scene.SetDebugView(view); }
+    // --scene-view masks (element_masks.h): the frame dimmed, the HUD red, the arms green.
+    void SetMaskDebugView(bool on) { m_masks.SetDebugView(on); }
     // Sub-pixel camera jitter for temporal upscalers (see m_jitter below); also the runner's
     // --jitter, to check its cancellation in the scene buffers without an upscaler.
     void SetJitter(bool on) { m_jitter_on = on; }
@@ -336,9 +339,13 @@ private:
     int32_t m_scene_colour_right = 0;  // resolved from x = 0 up to here
     bool m_scene_resolved = false;     // the scene colour is resolved across the whole width
     mutable int m_scene_camera = -1; // this frame: -1 not known yet, 0 none, 1 has one
+    mutable float m_scene_near = 0;  // its near plane (view_to_clip row 2 = (0, 0, 1, -near)), 0 if none
     uint64_t m_last_swap = 0;        // index of the last swap (the frame drawn now is the next)
     bool m_frame_started = false;    // a packet of the next frame was executed (RenderSubmitStart marked)
     SceneBuffers m_scene;
+    // Element mask buffers (element_masks.h, graphics.ini MaskBuffers): the HUD-less colour and
+    // the HUD / arms masks, built at each swap.
+    ElementMasks m_masks;
 
     // Temporal upscaler (graphics.ini Upscaler, PC Settings > Upscaler). Once the scene colour
     // is resolved across the width, the scene buffers are exported and the upscaler

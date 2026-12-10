@@ -146,6 +146,16 @@ RtBounces = 3
 # Applied at the next start.
 AgilitySdk = on
 
+# Element mask buffers: each frame, the picture before the HUD is drawn, a mask of the HUD and
+# a mask of the first-person arms and weapon, handed to the upscaler's frame generation and to
+# the DLSS 5 slot below. on / off.
+MaskBuffers = off
+
+# DLSS 5 slot (GeForce RTX 50 only): on loads DLSS 5 files that you supply yourself, from your
+# own authorised NVIDIA SDK, placed in the dlss5 folder next to the game. Nothing is included
+# or downloaded. Applied at the next start.
+Dlss5 = off
+
 # Rendering tier: auto (from the GPU at start), full (RTX 50: path tracing + DLSS), ray_traced
 # (ray tracing, neural rendering where the GPU supports it) or raster (the original look, no ray
 # tracing). A tier above what the GPU can do falls back to the next one. Applied at the next start.
@@ -387,6 +397,10 @@ Preset = auto
                 }
                 else if (Is(name, "AgilitySdk"))
                     ok = ParseBool(value, c.agility_sdk);
+                else if (Is(name, "MaskBuffers"))
+                    ok = ParseBool(value, c.mask_buffers);
+                else if (Is(name, "Dlss5"))
+                    ok = ParseBool(value, c.dlss5);
                 else if (Is(name, "RenderTier"))
                 {
                     using T = Config::RenderTier;
@@ -597,6 +611,23 @@ Preset = auto
     {
         std::lock_guard lock(g_detected_mutex);
         return g_detected_level;
+    }
+
+    namespace
+    {
+        std::string g_dlss5_status = "no files";
+    }
+
+    void SetDlss5Status(const std::string& status)
+    {
+        std::lock_guard lock(g_detected_mutex);
+        g_dlss5_status = status;
+    }
+
+    std::string Dlss5Status()
+    {
+        std::lock_guard lock(g_detected_mutex);
+        return g_dlss5_status;
     }
 
     bool SetConfigValue(const char* name, const std::string& value, bool from_preset)

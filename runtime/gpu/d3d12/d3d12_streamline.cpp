@@ -122,7 +122,8 @@ struct Rhi::D3D12::Streamline::State
     }
 };
 
-std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Device* device, uint32_t vendor_id, const _LUID& adapter)
+std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Device* device, uint32_t vendor_id, const _LUID& adapter,
+                                                                        const std::wstring& dlss5_folder)
 {
     if (vendor_id != 0x10DE)
     {
@@ -163,13 +164,17 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
         return nullptr;
     }
 
-    static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureReflex, sl::kFeaturePCL};
-    const wchar_t* plugin_paths[] = {s.folder.c_str()};
+    // The DLSS 5 slot (dlss5_slot.h): the player's folder is searched for plugins too, and the
+    // one feature ID the pinned SDK declares without an interface is requested from it.
+    // Streamline verifies each plugin's NVIDIA signature before loading it.
+    const bool slot = !dlss5_folder.empty();
+    static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureReflex, sl::kFeaturePCL, sl::kFeatureDLSS_NR};
+    const wchar_t* plugin_paths[] = {s.folder.c_str(), dlss5_folder.c_str()};
     sl::Preferences pref{};
     pref.showConsole = false;
     pref.logLevel = sl::LogLevel::eDefault;
     pref.pathsToPlugins = plugin_paths;
-    pref.numPathsToPlugins = 1;
+    pref.numPathsToPlugins = slot ? 2 : 1;
     pref.logMessageCallback = Message;
     // Manual hooking; no over-the-air updates (only the pinned DLLs run). Command list state
     // is restored by the backend after each evaluation (BindRootState).
@@ -177,7 +182,7 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
     pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking |
                  sl::PreferenceFlags::eUseFrameBasedResourceTagging;
     pref.featuresToLoad = features;
-    pref.numFeaturesToLoad = uint32_t(std::size(features));
+    pref.numFeaturesToLoad = uint32_t(std::size(features)) - (slot ? 0 : 1);
     pref.engine = sl::EngineType::eCustom;
     pref.engineVersion = "1.0";
     pref.projectId = "5f0f2a6e-8d3c-4b8e-9b1e-2c7d4a1e6f30"; // this port's own id (any GUID)
@@ -201,6 +206,14 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
     sl->m_dlss = dlss == sl::Result::eOk;
     const sl::Result dlss_rr = s.is_supported(sl::kFeatureDLSS_RR, info);
     sl->m_dlss_rr = dlss_rr == sl::Result::eOk;
+    if (slot)
+    {
+        const sl::Result nr = s.is_supported(sl::kFeatureDLSS_NR, info);
+        sl->m_dlss5_feature = nr == sl::Result::eOk;
+        // No interface for it is public: nothing is evaluated (dlss5_slot.h).
+        LOG_GPU(INFO, "DLSS 5 slot: Streamline %s the feature from the supplied files (%s); not evaluated: the pinned SDK has no interface for it",
+                sl->m_dlss5_feature ? "reports" : "does not report", ResultName(nr));
+    }
     // Reflex and PC Latency: their functions once the device is set; slReflexSetOptions must
     // be called once even with Reflex off.
     void* fn = nullptr;
@@ -321,6 +334,28 @@ void Rhi::D3D12::Streamline::Mark(LatencyMarker marker, uint64_t frame)
     const sl::Result r = token != nullptr ? m_state->pcl_marker(kMarkers[size_t(marker)], *token) : sl::Result::eErrorInvalidParameter;
     if (r != sl::Result::eOk && m_state->failures++ < 8)
         LOG_GPU(WARN, "Reflex: slPCLSetMarker %u failed (%s)", unsigned(marker), ResultName(r));
+}
+
+void Rhi::D3D12::Streamline::TagHudLessColour(ID3D12GraphicsCommandList* list, ID3D12Resource* colour, uint64_t frame)
+{
+    if (!m_dlss)
+        return; // VERIFIED_NOOP: no DLSS on this GPU (logged at start); nothing would read the tag
+    sl::FrameToken* token = m_state->Token(frame);
+    constexpr uint32_t read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    sl::Resource hudless(sl::ResourceType::eTex2d, colour, read);
+    const sl::ResourceTag tag(&hudless, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent);
+    const sl::ViewportHandle viewport{uint32_t(0)}; // the DLSS upscaler's
+    const sl::Result r = token != nullptr ? m_state->set_tags(*token, viewport, &tag, 1, reinterpret_cast<sl::CommandBuffer*>(list))
+                                          : sl::Result::eErrorInvalidParameter;
+    static bool logged = false;
+    if (r != sl::Result::eOk && m_state->failures++ < 8)
+        LOG_GPU(WARN, "Element masks: tagging the HUD-less colour failed (%s)", ResultName(r));
+    else if (r == sl::Result::eOk && !logged)
+    {
+        logged = true;
+        LOG_GPU(INFO, "Element masks: HUD-less colour tagged for Streamline (kBufferTypeHUDLessColor), frame %llu",
+                static_cast<unsigned long long>(frame));
+    }
 }
 
 namespace
@@ -632,15 +667,21 @@ struct Rhi::D3D12::Streamline::State
 {
 };
 
-std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Device* device, uint32_t vendor_id, const _LUID& adapter)
+std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Device* device, uint32_t vendor_id, const _LUID& adapter,
+                                                                        const std::wstring& dlss5_folder)
 {
-    (void)device, (void)adapter;
+    (void)device, (void)adapter, (void)dlss5_folder;
     if (vendor_id == 0x10DE)
         LOG_GPU(INFO, "Streamline: this build has no Streamline SDK (run tools/fetch_sdks.py, then reconfigure and rebuild)");
     return nullptr;
 }
 
 Rhi::D3D12::Streamline::~Streamline() = default;
+
+void Rhi::D3D12::Streamline::TagHudLessColour(ID3D12GraphicsCommandList* list, ID3D12Resource* colour, uint64_t frame)
+{
+    (void)list, (void)colour, (void)frame; // VERIFIED_NOOP: no Streamline SDK in this build (Create returned nullptr)
+}
 
 bool Rhi::D3D12::Streamline::Upgrade(void** object)
 {

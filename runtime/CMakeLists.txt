@@ -203,6 +203,11 @@ endif()
 target_include_directories(CondemnedDisplayInfo PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
 target_link_libraries(CondemnedDisplayInfo PRIVATE CondemnedKernel)
 
+# What the GPU can do and the DLSS 5 slot's folder (API-neutral; render_caps.h, dlss5_slot.h):
+# used by the backends and the renderer alike.
+add_library(CondemnedGpuCaps STATIC gpu/render_caps.cpp gpu/dlss5_slot.cpp)
+target_include_directories(CondemnedGpuCaps PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+
 if(CONDEMNED_RHI_D3D12)
     add_library(CondemnedImGuiD3D12 STATIC "${IMGUI_DIR}/backends/imgui_impl_dx12.cpp")
     target_include_directories(CondemnedImGuiD3D12 SYSTEM PUBLIC "${IMGUI_DIR}/backends")
@@ -294,7 +299,8 @@ if(CONDEMNED_RHI_D3D12)
     endif()
     target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
-    target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel CondemnedImGuiD3D12 CondemnedDisplayInfo d3d12 dxgi dxguid)
+    target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedKernel CondemnedImGuiD3D12 CondemnedDisplayInfo d3d12 dxgi dxguid
+                          PUBLIC CondemnedGpuCaps)
 endif() # CONDEMNED_RHI_D3D12
 
 # Vulkan RHI backend (Phase 6, docs/phase6-vulkan.md): the only target that will include
@@ -365,8 +371,8 @@ add_library(CondemnedGpu STATIC
     gpu/button_glyphs.cpp
     gpu/perf_overlay.cpp
     gpu/achievement_popup.cpp
-    gpu/render_caps.cpp
     gpu/graphics_preset.cpp
+    gpu/element_masks.cpp
     gpu/presenter.cpp
     gpu/scene_buffers.cpp
     gpu/rhi.cpp
@@ -377,7 +383,7 @@ add_library(CondemnedGpu STATIC
 )
 target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
 target_include_directories(CondemnedGpu SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
-target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuVulkan CondemnedImGui
+target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp CondemnedGpuCaps SDL3::SDL3-static PRIVATE CondemnedGpuVulkan CondemnedImGui
     CondemnedZlib)
 if(CONDEMNED_RHI_D3D12)
     target_link_libraries(CondemnedGpu PRIVATE CondemnedGpuD3D12)
@@ -653,7 +659,7 @@ endif()
 add_test(NAME achievements COMMAND AchievementsTest)
 
 # The rendering-tier choice (gpu/render_caps.h); no GPU needed.
-add_executable(RenderCapsTest gpu/render_caps_test.cpp gpu/render_caps.cpp)
+add_executable(RenderCapsTest gpu/render_caps_test.cpp gpu/render_caps.cpp gpu/dlss5_slot.cpp)
 if(NOT WIN32)
     target_compile_options(RenderCapsTest PRIVATE "${CONDEMNED_HOST_COMPAT}")
 endif()

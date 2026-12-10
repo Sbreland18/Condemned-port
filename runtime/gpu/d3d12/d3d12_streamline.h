@@ -27,7 +27,9 @@ namespace Rhi::D3D12
         // it and initialises Streamline for the device. nullptr when this build has no
         // Streamline, the GPU is not NVIDIA, or anything fails (logged); the backend then runs
         // without it.
-        static std::unique_ptr<Streamline> Create(ID3D12Device* device, uint32_t vendor_id, const _LUID& adapter);
+        // dlss5_folder: the DLSS 5 slot's folder (dlss5_slot.h) when its gates passed, else empty.
+        static std::unique_ptr<Streamline> Create(ID3D12Device* device, uint32_t vendor_id, const _LUID& adapter,
+                                                  const std::wstring& dlss5_folder = {});
         // slShutdown. Release every proxy (swap chain, factory, device) first.
         ~Streamline();
 
@@ -38,6 +40,8 @@ namespace Rhi::D3D12
 
         bool DlssSupported() const { return m_dlss; }
         bool RayReconstructionSupported() const { return m_dlss_rr; }
+        // The DLSS 5 slot: Streamline reported the feature from the player's folder.
+        bool Dlss5SlotFeature() const { return m_dlss5_feature; }
 
         // Reflex: Low Latency available on this GPU (for the menu; the markers and the sleep
         // are used regardless, as Streamline's Reflex guide asks). Mark and Sleep are thread
@@ -47,13 +51,16 @@ namespace Rhi::D3D12
         void SetReflexMode(LowLatencyMode mode);
         void Sleep(uint64_t frame);
         void Mark(LatencyMarker marker, uint64_t frame);
+        // Tags the frame's colour without the HUD (kBufferTypeHUDLessColor, valid until the
+        // present; element_masks.h), in a readable state, for Streamline's frame features.
+        void TagHudLessColour(ID3D12GraphicsCommandList* list, ID3D12Resource* colour, uint64_t frame);
 
         struct State;
 
     private:
         Streamline() = default;
         std::unique_ptr<State> m_state;
-        bool m_dlss = false, m_dlss_rr = false;
+        bool m_dlss = false, m_dlss_rr = false, m_dlss5_feature = false;
         bool m_reflex = false, m_pcl = false, m_reflex_low_latency = false;
 
         friend std::unique_ptr<UpscalerBackend> CreateDlssUpscaler(Streamline* streamline, const UpscalerDesc& desc);

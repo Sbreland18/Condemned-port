@@ -83,7 +83,7 @@ namespace Rhi
                  c.omm ? "yes" : "no",
                  c.Neural() ? "yes" : (c.shader_model >= 0x6A ? "no (driver reports no LinAlg tier; NVIDIA's needs its developer driver)"
                                                                : "no (needs SM 6.10: the Agility SDK runtime and a driver with it)"),
-                 c.dlss ? "yes" : "no", c.dlss_rr ? "yes" : "no", c.dlss5_files ? "present" : "not supplied", TierName(tier),
+                 c.dlss ? "yes" : "no", c.dlss_rr ? "yes" : "no", c.dlss5_files ? (c.dlss5_feature ? "present, feature reported by Streamline" : "present, not loaded") : "not supplied", TierName(tier),
                  requests[size_t(request) & 3]);
         return buf;
     }

@@ -923,7 +923,10 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     const bool scaled = ScaledDraw();
     const bool scene_draw = scaled || SceneDraw();
     bool motion = false;
-    if (m_object_motion && scene_draw && desc.depth_write && !desc.blend && desc.write_mask != 0 && prim != 0x08)
+    // With the element masks on, the scene's draws take the variants without an upscaler too:
+    // their motion target carries the arms flag (element_masks.h).
+    const bool masks_scene = Port::Config::Get().mask_buffers && SceneCameraDraw();
+    if (m_object_motion && (scene_draw || masks_scene) && desc.depth_write && !desc.blend && desc.write_mask != 0 && prim != 0x08)
     {
         const CompiledShader* mvs = GetMotionShader(false, vs, m_vs);
         const CompiledShader* mps = mvs != nullptr ? GetMotionShader(true, ps, m_ps) : nullptr;
@@ -983,6 +986,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     // Shared constants: texture and sampler indices for s0-s15, then c16-c19
     // (xenos_shader_common.h).
     uint32_t shared[80] = {};
+    bool reads_resolved = false; // a resolve target is sampled (post-processing, element_masks.h)
     std::vector<uint32_t> fetches = vs.translation.texture_fetches;
     fetches.insert(fetches.end(), ps.translation.texture_fetches.begin(), ps.translation.texture_fetches.end());
     for (uint32_t n : fetches)
@@ -995,6 +999,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         uint32_t kind = 0;
         const uint32_t index = BindTexture(n, shared[48 + n], kind);
         shared[16 * kind + n] = index;
+        reads_resolved = reads_resolved || m_resolved.count(R(Reg::FETCH_CONSTANTS + 6 * n + 1) & 0x1FFFF000) != 0;
         if (Tracing())
         {
             const uint32_t base = R(Reg::FETCH_CONSTANTS + 6 * n + 1) & 0x1FFFF000;
@@ -1135,12 +1140,18 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     // Ray-traced shadows: shadow volumes whose stencil the traced pass has written are not drawn.
     if (m_rt_shadows && m_observer != nullptr && RtShadowDraw(desc, depth_control, stencil_ref, vs_constants, scissor, RW, RH))
         return; // VERIFIED_NOOP: the traced stencil pass wrote what this shadow volume would have.
+    // Element masks: after the scene's resolve, a draw that reads no resolved texture is the
+    // HUD's; the first in a tile copies the picture before it (element_masks.h).
+    if (m_scene_resolved && desc.write_mask != 0 && Port::Config::Get().mask_buffers)
+        m_masks.NoteDraw(*m_rt, scissor, reads_resolved);
     if (motion)
     {
         m_device->SetRenderTargets(*m_rt, *m_object_motion_rt, m_depth.get());
         uint32_t previous[ObjectMotionShader::kPreviousBlockFloat4s * 4];
         memcpy(previous, previous_constants != nullptr ? previous_constants : vs_constants, sizeof(vs_constants));
-        const float params[4] = {previous_constants != nullptr ? 1.0f : 0.0f, RW, RH, 0.0f};
+        // w: the scene camera's near plane, for the arms flag (element_masks.h), with the masks on.
+        const float params[4] = {previous_constants != nullptr ? 1.0f : 0.0f, RW, RH,
+                                 Port::Config::Get().mask_buffers ? m_scene_near : 0.0f};
         memcpy(&previous[1024], params, sizeof(params));
         m_device->SetConstants(Rhi::ConstantBlock::Previous, previous, sizeof(previous));
     }
@@ -1659,6 +1670,7 @@ bool CommandProcessor::SceneCameraDraw() const
         // thread before its objects are drawn, so it is known by the time they reach us.
         Video::SceneCamera camera;
         m_scene_camera = Video::GetSceneCamera(m_last_swap + 1, camera) ? 1 : 0;
+        m_scene_near = m_scene_camera == 1 ? -camera.view_to_clip[11] : 0.0f;
     }
     return m_scene_camera == 1;
 }

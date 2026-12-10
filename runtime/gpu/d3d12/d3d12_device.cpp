@@ -7,6 +7,8 @@
 #include "d3d12_direct_storage.h"
 #include "d3d12_streamline.h"
 #include "d3d12_upscalers.h"
+#include "dlss5_slot.h"
+#include "port_config.h"
 #include "log.h"
 #include "present_shaders.h"
 
@@ -422,8 +424,25 @@ namespace
 
             // NVIDIA Streamline (DLSS; d3d12_streamline.h), manual hooking: the queue comes from
             // its proxy of the device and the swap chain from its proxy of the factory.
+            // The DLSS 5 slot (dlss5_slot.h): its folder goes to Streamline when the setting,
+            // the files and the GPU allow; DLSS itself is checked once Streamline is up.
+            {
+                wchar_t exe[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exe, MAX_PATH);
+                m_dlss5 = Dlss5Slot::Scan(std::filesystem::path(exe).parent_path());
+                Rhi::RenderCaps gpu;
+                gpu.adapter = m_adapter_name;
+                gpu.vendor = m_vendor_id == 0x10DE ? Rhi::GpuVendor::Nvidia : Rhi::GpuVendor::Other;
+                const std::string closed = Dlss5Slot::Gate(Port::Config::Get().dlss5, m_dlss5, gpu, false);
+                LOG_GPU(INFO, "DLSS 5 slot: %s%s%s", Dlss5Slot::Describe(m_dlss5, Port::Config::Get().dlss5).c_str(),
+                        closed.empty() ? "; folder given to Streamline" : "; closed: ", closed.c_str());
+                for (const Dlss5Slot::File& f : m_dlss5.files)
+                    LOG_GPU(INFO, "DLSS 5 slot:   %s (%llu bytes)", f.name.c_str(), static_cast<unsigned long long>(f.size));
+                if (closed.empty() && streamline)
+                    m_dlss5_folder = m_dlss5.folder.wstring();
+            }
             if (streamline)
-                m_streamline = Rhi::D3D12::Streamline::Create(m_device.Get(), adapter_desc.VendorId, adapter_desc.AdapterLuid);
+                m_streamline = Rhi::D3D12::Streamline::Create(m_device.Get(), adapter_desc.VendorId, adapter_desc.AdapterLuid, m_dlss5_folder);
             else
                 LOG_GPU(INFO, "Streamline: off (--no-streamline)");
             if (m_streamline != nullptr)
@@ -562,7 +581,9 @@ namespace
             {
                 c.dlss = m_streamline->DlssSupported();
                 c.dlss_rr = m_streamline->RayReconstructionSupported();
+                c.dlss5_feature = m_streamline->Dlss5SlotFeature();
             }
+            c.dlss5_files = !m_dlss5.files.empty();
             // The Agility SDK runtime is in use when D3D12Core.dll was loaded from the D3D12
             // folder next to the executable (condemned_main.cpp exports D3D12SDKVersion).
             if (HMODULE core = GetModuleHandleW(L"D3D12Core.dll"); core != nullptr)
@@ -815,6 +836,17 @@ namespace
                 m_latency_frame = frame;
             if (m_streamline != nullptr)
                 m_streamline->Mark(marker, frame);
+        }
+
+        void TagHudLessColour(Rhi::Texture& colour, uint64_t frame) override
+        {
+            if (m_streamline == nullptr || !EnsureOpen())
+                return; // VERIFIED_NOOP: no Streamline (logged at start)
+            auto& t = static_cast<D3D12Texture&>(colour);
+            TransitionPending();
+            Use(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            TransitionPending();
+            m_streamline->TagHudLessColour(m_list.Get(), t.resource.Get(), frame);
         }
 
         float GpuFrameMs() const override { return m_gpu_frame_ms.load(); }
@@ -3899,6 +3931,8 @@ namespace
         uint8_t m_stencil_ref = 0;
         uint32_t m_width = 0, m_height = 0;
         std::string m_adapter_name;
+        Dlss5Slot::Contents m_dlss5;  // the DLSS 5 slot's folder (dlss5_slot.h)
+        std::wstring m_dlss5_folder;  // given to Streamline when the slot's gates passed
         UINT m_vendor_id = 0;
         Rhi::RenderCaps m_caps; // QueryCapabilities
         // Overlay (Dear ImGui).

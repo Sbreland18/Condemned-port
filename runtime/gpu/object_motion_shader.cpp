@@ -13,7 +13,7 @@ namespace ObjectMotionShader
 cbuffer PreviousVertexConstants : register(b3, space4)
 {
     float4 g_PreviousConstants[256];
-    float4 g_MotionParams; // x: has previous constants, yz: viewport size (pixels)
+    float4 g_MotionParams; // x: has previous constants, yz: viewport size (pixels), w: the scene camera's near plane (0: unknown)
 };
 )HLSL";
 
@@ -174,9 +174,14 @@ cbuffer PreviousVertexConstants : register(b3, space4)
         out += "#ifndef __spirv__\n[shader(\"pixel\")]\n#endif\n";
         out += "void main(" + params + ",\n\tout float4 oMotion : SV_Target1)\n{\n";
         out += "\txenosPixel(" + args + ");\n";
-        out += "\tif (g_MotionParams.x == 0 || iMotionCurrent.w <= 0 || iMotionPrevious.w <= 0)\n\t{\n\t\toMotion = 0;\n\t\treturn;\n\t}\n";
+        // w: 1 for a draw made with another camera than the scene's (the first-person arms,
+        // element_masks.h). With a projection that has no far plane, clip w - z is the near
+        // plane for every point of the draw: 4.3 for the scene, 0.01 for the arms.
+        out += "\tconst float near = iMotionCurrent.w - iMotionCurrent.z;\n";
+        out += "\tconst float arms = g_MotionParams.w > 0 && abs(near - g_MotionParams.w) > 0.25 * g_MotionParams.w ? 1.0 : 0.0;\n";
+        out += "\tif (g_MotionParams.x == 0 || iMotionCurrent.w <= 0 || iMotionPrevious.w <= 0)\n\t{\n\t\toMotion = float4(0, 0, 0, arms);\n\t\treturn;\n\t}\n";
         out += "\tfloat2 current = iMotionCurrent.xy / iMotionCurrent.w, previous = iMotionPrevious.xy / iMotionPrevious.w;\n";
-        out += "\toMotion = float4((previous - current) * float2(0.5, -0.5) * g_MotionParams.yz, 1, 0);\n}\n";
+        out += "\toMotion = float4((previous - current) * float2(0.5, -0.5) * g_MotionParams.yz, 1, arms);\n}\n";
         return true;
     }
 }

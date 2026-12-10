@@ -122,6 +122,14 @@ namespace Port
         // executable, runtime/gpu/d3d12/d3d12_agility.cpp): Shader Model 6.10 and the newer
         // feature queries. Off, or without the folder: Windows's own D3D12. Next start.
         bool agility_sdk = true;
+        // Element mask buffers (runtime/gpu/element_masks.h): each frame, the colour before the
+        // HUD is drawn, a HUD mask and a first-person arms mask, for the upscalers / frame
+        // generation (Streamline tags) and the DLSS 5 slot. Read each frame.
+        bool mask_buffers = false;
+        // The DLSS 5 slot (runtime/gpu/dlss5_slot.h): with files the player supplies in the
+        // dlss5 folder next to the game, on a GeForce RTX 50, Streamline is asked to load them.
+        // Nothing is shipped or downloaded. Next start.
+        bool dlss5 = false;
         // Rendering tier (runtime/gpu/render_caps.h): auto picks from what the GPU reports at
         // start; the others cap it (a tier the GPU cannot run falls back). Full: RTX 50 path
         // tracing + DLSS; RayTraced: ray tracing + neural rendering where the GPU has LinAlg;
@@ -195,6 +203,10 @@ namespace Port
     void SetDetectedGpu(const std::string& gpu, const std::string& level);
     std::string DetectedGpu();
     std::string DetectedLevel();
+    // The DLSS 5 slot's state at start, for PC Settings > Advanced (set by the presenter from
+    // runtime/gpu/dlss5_slot.h): "no files", "files", "loaded".
+    void SetDlss5Status(const std::string& status);
+    std::string Dlss5Status();
 
     // Settings kept in the runner's other files (bindings.ini: HostInput, audio.ini: HostAudio),
     // set from the PC Settings pages too. Each file's owner registers itself before the guest
