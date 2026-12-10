@@ -48,6 +48,9 @@ public:
     // Path tracing (graphics.ini RtPathTracing, RtBounces; docs/phase5-rt.md "Path tracing"):
     // ReSTIR GI with paths of `bounces` diffuse bounces and each pixel's specular lobe; 0 off.
     void SetPathTracing(uint32_t bounces) { m_path_bounces = bounces; }
+    // Soft shadows (graphics.ini RtSoftShadows, RtLightRadius): lights taken as discs of this
+    // radius in world units, one ray a pixel, denoised by NRD SIGMA. 0: hard shadows.
+    void SetSoftShadows(float light_radius) { m_soft_radius = light_radius; }
 
     Rhi::Texture* OnSceneCaptured(const CapturedScene& scene) override;
     // Ray-traced shadows: rays from each pixel of the rectangle to the light, through the last
@@ -132,16 +135,27 @@ private:
     {
         uint32_t rect[4] = {};
         uint32_t width = 0, height = 0; // of the depth it is a part of
-        std::unique_ptr<NrdDiffuse> nrd;
+        std::unique_ptr<NrdDenoiser> nrd;
         uint64_t frame = UINT64_MAX;    // m_frames when it last ran
     };
-    NrdTile* NrdTileFor(const uint32_t (&rect)[4], uint32_t width, uint32_t height);
+    NrdTile* NrdTileFor(const uint32_t (&rect)[4], uint32_t width, uint32_t height, NrdDenoiser::Kind kind);
     std::vector<NrdTile> m_nrd_tiles;
     TracePass m_restir_resolve_nrd, m_nrd_composite;
+    // Path tracing: diffuse and specular denoised apart (ReBLUR diffuse and specular).
+    TracePass m_restir_resolve_nrd_spec, m_nrd_composite_spec;
     // DLSS Ray Reconstruction (TraceQuery::guides): the resolve also writes its guides.
     TracePass m_restir_resolve_rr;
-    std::unique_ptr<Rhi::Texture> m_rr_albedo, m_rr_normal, m_rr_specular;
+    std::unique_ptr<Rhi::Texture> m_rr_albedo, m_rr_normal, m_rr_specular, m_rr_hit_distance;
     bool m_nrd = false, m_nrd_failed = false, m_nrd_checked = false;
+    // Soft shadows (TraceShadows with TraceQuery::soft): the penumbra pass writes SIGMA's
+    // inputs for the light's rectangle, one SIGMA instance (no history) denoises it, and the
+    // apply pass writes the fraction blocked into the full-size mask. nullptr: use hard shadows.
+    Rhi::Texture* TraceSoftShadows(const TraceQuery& query, const float (&params)[4]);
+    float m_soft_radius = 0.0f;
+    TracePass m_soft_shadow_pass, m_shadow_apply_pass;
+    std::unique_ptr<NrdDenoiser> m_sigma;
+    bool m_sigma_failed = false;
+    uint64_t m_soft_queries = 0;
     // Static geometry cache (docs/phase5-rt.md "Static geometry cache"). The frame's BVH holds
     // only what the camera drew, so geometry off screen casts no shadow. Every frame a compute
     // pass finds each captured draw's world bounds, read back a few frames later. A draw whose

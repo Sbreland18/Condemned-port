@@ -273,6 +273,12 @@ int main(int argc, char** argv)
                 LOG_RT(INFO, "Static geometry cache off (graphics.ini RtStaticCache): only what the camera draws blocks rays");
             command_processor.SetSceneObserver(&rt_scene);
             command_processor.SetRtShadows(rt_shadows);
+            const bool soft_shadows = rt_shadows && Port::Config::Get().rt_soft_shadows;
+            command_processor.SetRtSoftShadows(soft_shadows);
+            rt_scene.SetSoftShadows(soft_shadows ? Port::Config::Get().rt_light_radius : 0.0f);
+            if (soft_shadows)
+                LOG_RT(INFO, "Soft shadows on (graphics.ini RtSoftShadows): lights %.1f units in radius, NRD SIGMA",
+                       double(Port::Config::Get().rt_light_radius));
             command_processor.SetRtAo(rt_ao);
             command_processor.SetRtReflections(rt_reflections);
             command_processor.SetRtGi(rt_gi);

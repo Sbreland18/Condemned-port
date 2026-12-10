@@ -626,6 +626,7 @@ FX_ROWS = [
 # (docs/phase5-rt.md), each applied at the next start, which the page's note says.
 RT_ROWS = [
     ('RT_Shadows', 'check', 'Shadows'),
+    ('RT_SoftShadows', 'check', 'Soft shadows (SIGMA)'),
     ('RT_Ao', 'check', 'Ambient occlusion'),
     ('RT_Reflections', 'check', 'Reflections'),
     ('RT_Gi', 'check', 'Global illumination'),

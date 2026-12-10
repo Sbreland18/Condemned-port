@@ -276,21 +276,35 @@ float Alpha2(Material m)
 }
 // How often the specular lobe is sampled: never for a fully rough dielectric (the default).
 float SpecularChance(Material m) { return saturate(0.5 * (1.0 - m.roughness) + 0.5 * m.metallic); }
-// The BRDF times the cosine for light arriving along l, seen from v (unit vectors).
-float3 BrdfCos(Material m, float3 n, float3 v, float3 l)
+// The specular reflectance at normal incidence: a dielectric's 4%, a metal's colour.
+float3 SpecularAlbedo(Material m) { return lerp(float3(0.04, 0.04, 0.04), m.albedo, m.metallic); }
+// The BRDF times the cosine for light arriving along l, seen from v (unit vectors), in its
+// diffuse and specular parts.
+void BrdfCosParts(Material m, float3 n, float3 v, float3 l, out float3 diffuse, out float3 specular)
 {
+    diffuse = 0.0;
+    specular = 0.0;
     const float ndotl = dot(n, l);
     if (ndotl <= 0.0)
-        return 0.0;
+        return;
     if (SpecularChance(m) <= 0.0)
-        return m.albedo / kPi * ndotl;
+    {
+        diffuse = m.albedo / kPi * ndotl;
+        return;
+    }
     const float ndotv = max(dot(n, v), 1e-4);
     const float3 h = normalize(v + l);
     const float a2 = Alpha2(m);
-    const float3 f0 = lerp(float3(0.04, 0.04, 0.04), m.albedo, m.metallic);
+    const float3 f0 = SpecularAlbedo(m);
     const float3 F = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(v, h)), 5.0);
-    const float3 specular = F * (GgxD(saturate(dot(n, h)), a2) * SmithG1(ndotl, a2) * SmithG1(ndotv, a2) / (4.0 * ndotv));
-    return (1.0 - F) * (1.0 - m.metallic) * m.albedo / kPi * ndotl + specular;
+    specular = F * (GgxD(saturate(dot(n, h)), a2) * SmithG1(ndotl, a2) * SmithG1(ndotv, a2) / (4.0 * ndotv));
+    diffuse = (1.0 - F) * (1.0 - m.metallic) * m.albedo / kPi * ndotl;
+}
+float3 BrdfCos(Material m, float3 n, float3 v, float3 l)
+{
+    float3 diffuse, specular;
+    BrdfCosParts(m, n, v, l, diffuse, specular);
+    return diffuse + specular;
 }
 // The probability density of direction l from SampleDirection.
 float DirectionPdf(Material m, float3 n, float3 v, float3 l)
@@ -539,6 +553,9 @@ void main(uint3 id : SV_DispatchThreadID)
     // it writes the light as usual and the frame's guides in u1-u3 (RayReconstructionGuides).
     constexpr char kRestirResolveMain[] = R"HLSL(
 #ifdef RESTIR_RR
+// Path tracing: the distance to what the pixel's resolved sample came from, Ray
+// Reconstruction's specular hit distance guide (0 without path tracing).
+RWTexture2D<float4> g_RrHitDistance : register(u4);
 // Diffuse albedo (the pixel's texture; grey for a surface whose texture is unknown, black for
 // none), world normal with its roughness, specular albedo: a dielectric's 4%, or a metal's
 // texture colour (with no diffuse). Roughness and metallic come from the material overrides
@@ -560,7 +577,12 @@ void WriteGuides(int2 p, float4 info)
 }
 #endif
 #ifdef RESTIR_NRD
-void WriteNrd(int2 p, bool surface, float3 c, float3 n, float3 irradiance, float hit)
+#ifdef RESTIR_NRD_SPEC
+// Path tracing: the specular part of the light, divided by the specular albedo, for ReBLUR's
+// specular input (the diffuse part goes to g_ReservoirA as before).
+RWTexture2D<float4> g_NrdSpecular : register(u4);
+#endif
+void WriteNrd(int2 p, bool surface, float3 c, float3 n, float3 irradiance, float3 specular, float roughness, float hit)
 {
     const int2 t = p - int2(g_Rect.xy);
     if (!surface)
@@ -569,6 +591,9 @@ void WriteNrd(int2 p, bool surface, float3 c, float3 n, float3 irradiance, float
         g_ReservoirA[t] = 0.0;
         g_ReservoirB[t] = NRD_FrontEnd_PackNormalAndRoughness(float3(0.0, 0.0, 1.0), 1.0, 0.0);
         g_ReservoirC[t] = g_NrdHit.w;
+#ifdef RESTIR_NRD_SPEC
+        g_NrdSpecular[t] = 0.0;
+#endif
         return;
     }
     const float view_z = abs(dot(g_ViewZ.xyz, c) + g_ViewZ.w);
@@ -588,8 +613,11 @@ void WriteNrd(int2 p, bool surface, float3 c, float3 n, float3 irradiance, float
     }
     g_Output[t] = float4(motion, 0.0, 0.0);
     g_ReservoirA[t] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(irradiance, REBLUR_FrontEnd_GetNormHitDist(hit, view_z, g_NrdHit.xyz, 1.0), true);
-    g_ReservoirB[t] = NRD_FrontEnd_PackNormalAndRoughness(n, 1.0, 0.0);
+    g_ReservoirB[t] = NRD_FrontEnd_PackNormalAndRoughness(n, roughness, 0.0);
     g_ReservoirC[t] = view_z;
+#ifdef RESTIR_NRD_SPEC
+    g_NrdSpecular[t] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(specular, REBLUR_FrontEnd_GetNormHitDist(hit, view_z, g_NrdHit.xyz, roughness), true);
+#endif
 }
 #endif
 [numthreads(8, 8, 1)]
@@ -602,11 +630,12 @@ void main(uint3 id : SV_DispatchThreadID)
     const float4 C = g_Textures[g_Reservoirs.z].Load(int3(p, 0));
 #ifdef RESTIR_RR
     WriteGuides(p, info);
+    g_RrHitDistance[p] = 0.0;
 #endif
     if (info.r < 0.0 || C.w <= 0.0)
     {
 #ifdef RESTIR_NRD
-        WriteNrd(p, false, 0.0, 0.0, 0.0, 0.0);
+        WriteNrd(p, false, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0);
 #else
         g_Output[p] = float4(0.0, 0.0, 0.0, info.a);
 #endif
@@ -644,6 +673,7 @@ void main(uint3 id : SV_DispatchThreadID)
         Add(r, a.xyz, b.rgb, Target(a.xyz, b.rgb, c, n) * a.w * b.w, b.w, rng);
     }
     float3 irradiance = 0.0; // the light arriving, before the texture
+    float3 specular = 0.0;   // RESTIR_NRD_SPEC: its specular part (before the specular albedo)
     float hit = g_Params.z;  // the distance it comes from (nothing found: the gather length)
     const float target = Target(r.x, r.L, c, n);
     if (target > 0.0)
@@ -668,14 +698,28 @@ void main(uint3 id : SV_DispatchThreadID)
             // Path tracing: the light the BRDF sends to the eye, divided by the texture as the
             // hybrid's light is before it is applied (and denoised).
             if (s_path_tracing)
-                irradiance = BrdfCos(s_material, n, -normalize(c), ray.Direction) * r.L * W / max(info.rgb, 0.02);
+            {
+                float3 diffuse_part, specular_part;
+                BrdfCosParts(s_material, n, -normalize(c), ray.Direction, diffuse_part, specular_part);
+#ifdef RESTIR_NRD_SPEC
+                // Denoised apart (ReBLUR specular), each divided by its own albedo.
+                irradiance = diffuse_part * r.L * W / max(info.rgb, 0.02);
+                specular = specular_part * r.L * W / max(SpecularAlbedo(s_material), 0.02);
+#else
+                irradiance = (diffuse_part + specular_part) * r.L * W / max(info.rgb, 0.02);
+#endif
+            }
             hit = d;
         }
         else
             hit = q.CommittedRayT();
     }
+#ifdef RESTIR_RR
+    if (s_path_tracing)
+        g_RrHitDistance[p] = hit;
+#endif
 #ifdef RESTIR_NRD
-    WriteNrd(p, true, c, n, irradiance, hit);
+    WriteNrd(p, true, c, n, irradiance, specular, s_path_tracing ? s_material.roughness : 1.0, hit);
 #else
     g_Output[p] = float4(info.rgb * irradiance, info.a);
 #endif
@@ -698,6 +742,19 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         const float4 d = g_Textures[g_Reservoirs.x].Load(int3(p - int2(g_Rect.xy), 0));
         bounce = info.rgb * max(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(d).rgb, 0.0);
+#ifdef RESTIR_NRD_SPEC
+        // Path tracing: the denoised specular (g_Reservoirs.y) times the specular albedo of the
+        // pixel's material (the surface: g_Reservoirs.z, this frame's reservoir C).
+        const float4 C = g_Textures[g_Reservoirs.z].Load(int3(p, 0));
+        if (C.w > 0.0)
+        {
+            float3 colour;
+            uint index = 0;
+            const bool found = g_TableInfo.x > 0 && PixelTexture(C.xyz, colour, index);
+            const float4 s = g_Textures[g_Reservoirs.y].Load(int3(p - int2(g_Rect.xy), 0));
+            bounce += SpecularAlbedo(PixelMaterial(info.rgb, found, index)) * max(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(s).rgb, 0.0);
+        }
+#endif
     }
     g_Output[p] = float4(bounce, info.a);
 }
@@ -827,6 +884,10 @@ cbuffer TraceConstants : register(b0)
     uint4 g_Info;            // x: depth texture index, y: width, z: height, w: frame
     uint4 g_TableInfo;       // the hit table (x: draws, 0 if there is none; y: where they start)
     float4 g_Footprint;
+#if defined(SOFT_SHADOWS) || defined(SHADOW_APPLY)
+    float4 g_ViewZ;          // eye-relative world -> linear view depth (a row of world_to_view)
+    float4 g_Soft;           // x: the light's radius (world units), y: the view depth marking no surface
+#endif
 };
 RaytracingAccelerationStructure g_Scene : register(t0);
 ByteAddressBuffer g_Vertices : register(t1);
@@ -837,6 +898,127 @@ RWTexture2D<float4> g_Output : register(u0);
 
 HIT_HELPERS
 
+// The pixel's position relative to this frame's eye (w: 0 where there is no surface).
+float4 ShadowViewPos(int2 p)
+{
+    if (any(p < 0) || any(p >= int2(g_Info.yz)))
+        return 0.0;
+    const float d = g_Textures[g_Info.x].Load(int3(p, 0)).r;
+    if (d >= 1.0)
+        return 0.0;
+    const float2 ndc = (float2(p) + 0.5) / float2(g_Info.yz) * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    const float4 c = float4(ndc, d, 1.0);
+    const float4 h = float4(dot(g_ClipToWorld[0], c), dot(g_ClipToWorld[1], c), dot(g_ClipToWorld[2], c), dot(g_ClipToWorld[3], c));
+    if (h.w <= 0.0)
+        return 0.0;
+    return float4(h.xyz / h.w, 1.0);
+}
+// The distance along the ray to what blocks it, or -1 if nothing does. Alpha-tested geometry
+// (the chain-link fence, the litter) blocks where its texture's alpha passes (0.5; the draw's
+// own threshold is not captured), so its holes let the light through.
+float Occluder(RayDesc ray)
+{
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
+    q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kSolidMask, ray);
+    q.Proceed();
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        return q.CommittedRayT();
+    if (g_TableInfo.x > 0)
+    {
+        RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> a;
+        a.TraceRayInline(g_Scene, RAY_FLAG_NONE, kAlphaTestedMask, ray);
+        while (a.Proceed())
+        {
+            const uint prim = Prim(a.CandidateInstanceID(), a.CandidateGeometryIndex(), a.CandidatePrimitiveIndex());
+            const uint4 draw = FindDraw(prim);
+            if ((draw.w & 1u) == 0u || SampleDraw(prim, draw, a.CandidateTriangleBarycentrics(), 1.0).a >= 0.5)
+                a.CommitNonOpaqueTriangleHit();
+        }
+        if (a.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            return a.CommittedRayT();
+    }
+    return -1.0;
+}
+
+#if defined(SOFT_SHADOWS)
+// Soft shadows (RtSoftShadows): one ray a pixel toward a random point of the light, taken as a
+// disc of radius g_Soft.x facing the pixel; SIGMA's inputs, tile-local (the rectangle's
+// top-left at 0,0): u0 the penumbra, u1 normal (from the depth) and u2 view depth.
+RWTexture2D<float4> g_NrdNormal : register(u1);
+RWTexture2D<float4> g_NrdViewZ : register(u2);
+uint ShadowHash(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(g_Rect.xy + id.xy);
+    if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
+        return;
+    const int2 t = int2(id.xy);
+    const float4 c = ShadowViewPos(p);
+    float3 n = 0.0;
+    if (c.w > 0.0)
+    {
+        const float4 l = ShadowViewPos(p + int2(-1, 0)), r = ShadowViewPos(p + int2(1, 0));
+        const float4 u = ShadowViewPos(p + int2(0, -1)), d = ShadowViewPos(p + int2(0, 1));
+        const float3 dx = l.w > 0.0 && (r.w == 0.0 || length(c.xyz - l.xyz) < length(r.xyz - c.xyz)) ? c.xyz - l.xyz : r.xyz - c.xyz;
+        const float3 dy = u.w > 0.0 && (d.w == 0.0 || length(c.xyz - u.xyz) < length(d.xyz - c.xyz)) ? c.xyz - u.xyz : d.xyz - c.xyz;
+        n = cross(dy, dx);
+        n = dot(n, n) > 0.0 ? normalize(n) : -normalize(c.xyz);
+        if (dot(n, c.xyz) > 0.0)
+            n = -n;
+    }
+    if (c.w <= 0.0)
+    {
+        g_Output[t] = NRD_FP16_MAX;
+        g_NrdNormal[t] = NRD_FrontEnd_PackNormalAndRoughness(float3(0.0, 0.0, 1.0), 1.0, 0.0);
+        g_NrdViewZ[t] = g_Soft.y;
+        return;
+    }
+    const float3 pos = c.xyz + g_EyeShift.xyz;
+    const float3 centre = g_Light.xyz - pos;
+    const float centre_dist = length(centre);
+    const float3 w = centre / max(centre_dist, 1e-4);
+    const float3 a = normalize(abs(w.z) < 0.9 ? cross(w, float3(0, 0, 1)) : cross(w, float3(1, 0, 0)));
+    const float3 b = cross(w, a);
+    uint rng = ShadowHash(uint(p.x) * 7919u + uint(p.y) * 104729u + g_Info.w * 15485863u);
+    const float r1 = float(rng & 0xFFFFFF) / 16777216.0;
+    rng = ShadowHash(rng);
+    const float phi = 6.2831853 * float(rng & 0xFFFFFF) / 16777216.0;
+    const float3 to = centre + (a * cos(phi) + b * sin(phi)) * (g_Soft.x * sqrt(r1));
+    const float dist = length(to);
+    // As the hard shadows: start off the surface, stop short of the light's fixture.
+    const float bias = 1.0 + 0.002 * length(c.xyz);
+    RayDesc ray;
+    ray.Origin = pos;
+    ray.Direction = to / dist;
+    ray.TMin = bias;
+    ray.TMax = max(dist - 12.0, bias);
+    const float occluder = Occluder(ray);
+    g_Output[t] = SIGMA_FrontEnd_PackPenumbra(occluder >= 0.0 ? occluder : NRD_FP16_MAX, centre_dist, 2.0 * g_Soft.x);
+    g_NrdNormal[t] = NRD_FrontEnd_PackNormalAndRoughness(n, 1.0, 0.0);
+    g_NrdViewZ[t] = abs(dot(g_ViewZ.xyz, c.xyz) + g_ViewZ.w);
+}
+#elif defined(SHADOW_APPLY)
+// Soft shadows: SIGMA's denoised shadow (texture g_Info.x, tile-local) into the full-size
+// mask, red = the fraction blocked.
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(g_Rect.xy + id.xy);
+    if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
+        return;
+    const float lit = saturate(SIGMA_BackEnd_UnpackShadow(g_Textures[g_Info.x].Load(int3(id.xy, 0)).r));
+    g_Output[p] = float4(1.0 - lit, 0.0, 0.0, 1.0);
+}
+#else
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -844,52 +1026,27 @@ void main(uint3 id : SV_DispatchThreadID)
     if (p.x >= g_Rect.z || p.y >= g_Rect.w)
         return;
     float blocked = 0.0;
-    const float d = g_Textures[g_Info.x].Load(int3(p, 0)).r;
-    if (d < 1.0)
+    const float4 c = ShadowViewPos(int2(p));
+    // Every pixel is traced: the game's light draws reach past 1 / inv_radius (a cut there
+    // let the light through shadowed walls).
+    if (c.w > 0.0)
     {
-        const float2 ndc = (float2(p) + 0.5) / float2(g_Info.yz) * float2(2.0, -2.0) + float2(-1.0, 1.0);
-        const float4 c = float4(ndc, d, 1.0);
-        const float4 h = float4(dot(g_ClipToWorld[0], c), dot(g_ClipToWorld[1], c), dot(g_ClipToWorld[2], c), dot(g_ClipToWorld[3], c));
-        const float3 view = h.xyz / h.w;
-        const float3 pos = view + g_EyeShift.xyz;
+        const float3 pos = c.xyz + g_EyeShift.xyz;
         const float3 to = g_Light.xyz - pos;
         const float dist = length(to);
-        // Every pixel is traced: the game's light draws reach past 1 / inv_radius (a cut there
-        // let the light through shadowed walls).
-        if (h.w > 0.0)
-        {
-            // Start off the surface (depth and the captured triangles differ slightly) and stop
-            // short of the light (its own fixture surrounds it).
-            const float bias = 1.0 + 0.002 * length(view);
-            RayDesc ray;
-            ray.Origin = pos;
-            ray.Direction = to / dist;
-            ray.TMin = bias;
-            ray.TMax = max(dist - 12.0, bias);
-            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-            q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kSolidMask, ray);
-            q.Proceed();
-            blocked = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1.0 : 0.0;
-            // Alpha-tested geometry (the chain-link fence, the litter): it blocks where its
-            // texture's alpha passes (0.5; the draw's own threshold is not captured), so its
-            // holes let the light through.
-            if (blocked == 0.0 && g_TableInfo.x > 0)
-            {
-                RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> a;
-                a.TraceRayInline(g_Scene, RAY_FLAG_NONE, kAlphaTestedMask, ray);
-                while (a.Proceed())
-                {
-                    const uint prim = Prim(a.CandidateInstanceID(), a.CandidateGeometryIndex(), a.CandidatePrimitiveIndex());
-                    const uint4 draw = FindDraw(prim);
-                    if ((draw.w & 1u) == 0u || SampleDraw(prim, draw, a.CandidateTriangleBarycentrics(), 1.0).a >= 0.5)
-                        a.CommitNonOpaqueTriangleHit();
-                }
-                blocked = a.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1.0 : 0.0;
-            }
-        }
+        // Start off the surface (depth and the captured triangles differ slightly) and stop
+        // short of the light (its own fixture surrounds it).
+        const float bias = 1.0 + 0.002 * length(c.xyz);
+        RayDesc ray;
+        ray.Origin = pos;
+        ray.Direction = to / dist;
+        ray.TMin = bias;
+        ray.TMax = max(dist - 12.0, bias);
+        blocked = Occluder(ray) >= 0.0 ? 1.0 : 0.0;
     }
     g_Output[p] = float4(blocked, 0.0, 0.0, 1.0);
 }
+#endif
 )HLSL";
 
     // Ray-traced ambient occlusion (TraceAmbientOcclusion): from the position each pixel's
@@ -1973,6 +2130,9 @@ Rhi::Texture* RtScene::TraceShadows(const TraceQuery& query)
     for (int i = 0; i < 3; i++)
         params[i] = float(double(query.light.position[i]) - m_built_eye[i]);
     params[3] = query.light.inv_radius;
+    if (query.soft && m_soft_radius > 0.0f && !m_sigma_failed)
+        if (Rhi::Texture* mask = TraceSoftShadows(query, params))
+            return mask;
     return RunTrace(m_shadow_pass, "Ray-traced shadows", kShadowShader, query, params, Rhi::Format::R8G8B8A8_UNORM,
                     HitTable::IfAny);
 }
@@ -2222,15 +2382,25 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
     c.reservoirs[3] = m_device.TextureIndex(*m_restir_info, Rhi::Swizzle{});
     // With NRD: the resolve writes the tile's denoiser inputs, then the denoiser, then the
     // composite. Not with DLSS Ray Reconstruction (query.guides), which denoises the frame itself.
-    NrdTile* tile = !query.guides && m_nrd && !m_nrd_failed ? NrdTileFor(c.trace.rect, width, height) : nullptr;
+    // Path tracing denoises the specular part apart (ReBLUR diffuse and specular).
+    const bool specular = m_path_bounces > 0;
+    const NrdDenoiser::Kind kind = specular ? NrdDenoiser::Kind::DiffuseSpecular : NrdDenoiser::Kind::Diffuse;
+    NrdTile* tile = !query.guides && m_nrd && !m_nrd_failed ? NrdTileFor(c.trace.rect, width, height, kind) : nullptr;
 #if CONDEMNED_HAS_NRD
     if (tile != nullptr)
     {
         static const std::string nrd_resolve_source =
             std::string(kNrdHlsl) + "\n#define RESTIR_NRD 1\n" + GiWith(kRestirCommon, kRestirResolveMain);
         static const std::string composite_source = std::string(kNrdHlsl) + "\n" + GiWith(kRestirCommon, kNrdCompositeMain);
-        const std::pair<TracePass*, const std::string*> nrd_passes[2] = {{&m_restir_resolve_nrd, &nrd_resolve_source},
-                                                                         {&m_nrd_composite, &composite_source}};
+        static const std::string nrd_resolve_spec_source =
+            std::string(kNrdHlsl) + "\n#define RESTIR_NRD 1\n#define RESTIR_NRD_SPEC 1\n" + GiWith(kRestirCommon, kRestirResolveMain);
+        static const std::string composite_spec_source =
+            std::string(kNrdHlsl) + "\n#define RESTIR_NRD_SPEC 1\n" + GiWith(kRestirCommon, kNrdCompositeMain);
+        TracePass& resolve_pass = specular ? m_restir_resolve_nrd_spec : m_restir_resolve_nrd;
+        TracePass& composite_pass = specular ? m_nrd_composite_spec : m_nrd_composite;
+        const std::pair<TracePass*, const std::string*> nrd_passes[2] = {
+            {&resolve_pass, specular ? &nrd_resolve_spec_source : &nrd_resolve_source},
+            {&composite_pass, specular ? &composite_spec_source : &composite_source}};
         for (auto [pass, source] : nrd_passes)
             if (pass->pipeline == nullptr && !m_nrd_failed)
             {
@@ -2242,7 +2412,7 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
                     m_nrd_failed = true;
                 }
             }
-        NrdDiffuse::Frame frame;
+        NrdDenoiser::Frame frame;
         double rows[16], prev_rows[16];
         const float(&eye)[3] = query.camera.eye;
         if (m_nrd_failed ||
@@ -2270,29 +2440,35 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
             tile->frame = m_frames;
             for (int i = 0; i < 4; i++)
                 c.view_z[i] = float(rows[8 + i]);
-            c.nrd_hit[0] = NrdDiffuse::kHitDistanceA;
-            c.nrd_hit[1] = NrdDiffuse::kHitDistanceB;
-            c.nrd_hit[2] = NrdDiffuse::kHitDistanceC;
-            c.nrd_hit[3] = NrdDiffuse::kOutside;
-            const NrdDiffuse::Inputs& in = tile->nrd->GetInputs();
+            c.nrd_hit[0] = NrdDenoiser::kHitDistanceA;
+            c.nrd_hit[1] = NrdDenoiser::kHitDistanceB;
+            c.nrd_hit[2] = NrdDenoiser::kHitDistanceC;
+            c.nrd_hit[3] = NrdDenoiser::kOutside;
+            const NrdDenoiser::Inputs& in = tile->nrd->GetInputs();
             bind.output = in.motion;
             bind.more_outputs[0] = in.radiance;
             bind.more_outputs[1] = in.normal_roughness;
             bind.more_outputs[2] = in.view_z;
+            bind.more_outputs[3] = specular ? in.specular : nullptr;
             {
                 Rhi::ScopedMarker marker(m_device, "ReSTIR GI: spatial reuse and NRD inputs");
-                m_device.Dispatch(*m_restir_resolve_nrd.pipeline, bind, groups_x, groups_y, 1);
+                m_device.Dispatch(*resolve_pass.pipeline, bind, groups_x, groups_y, 1);
             }
-            Rhi::Texture* denoised = tile->nrd->Denoise(frame);
-            if (denoised != nullptr)
+            const NrdDenoiser::Outputs* denoised = tile->nrd->Denoise(frame);
+            if (denoised != nullptr && denoised->diffuse != nullptr && (!specular || denoised->specular != nullptr))
             {
-                c.reservoirs[0] = m_device.TextureIndex(*denoised, Rhi::Swizzle{});
+                c.reservoirs[0] = m_device.TextureIndex(*denoised->diffuse, Rhi::Swizzle{});
+                if (specular)
+                {
+                    c.reservoirs[1] = m_device.TextureIndex(*denoised->specular, Rhi::Swizzle{});
+                    c.reservoirs[2] = m_device.TextureIndex(*written[2], Rhi::Swizzle{});
+                }
                 c.reservoirs[3] = m_device.TextureIndex(*m_restir_info, Rhi::Swizzle{});
                 bind.output = m_restir_resolve.output.get();
                 for (auto& more : bind.more_outputs)
                     more = nullptr;
                 Rhi::ScopedMarker marker(m_device, "NRD ReBLUR: composite");
-                m_device.Dispatch(*m_nrd_composite.pipeline, bind, groups_x, groups_y, 1);
+                m_device.Dispatch(*composite_pass.pipeline, bind, groups_x, groups_y, 1);
             }
             else
             {
@@ -2329,11 +2505,13 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
             }
             if (m_restir_resolve_rr.pipeline != nullptr && make(m_rr_albedo, Rhi::Format::R8G8B8A8_UNORM, "Ray Reconstruction diffuse albedo") &&
                 make(m_rr_normal, Rhi::Format::R16G16B16A16_FLOAT, "Ray Reconstruction normal and roughness") &&
-                make(m_rr_specular, Rhi::Format::R8G8B8A8_UNORM, "Ray Reconstruction specular albedo"))
+                make(m_rr_specular, Rhi::Format::R8G8B8A8_UNORM, "Ray Reconstruction specular albedo") &&
+                make(m_rr_hit_distance, Rhi::Format::R16_FLOAT, "Ray Reconstruction specular hit distance"))
             {
                 bind.more_outputs[0] = m_rr_albedo.get();
                 bind.more_outputs[1] = m_rr_normal.get();
                 bind.more_outputs[2] = m_rr_specular.get();
+                bind.more_outputs[3] = m_rr_hit_distance.get();
                 resolve = &m_restir_resolve_rr;
                 name = "ReSTIR GI: spatial reuse, resolve and Ray Reconstruction guides";
             }
@@ -2348,6 +2526,138 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
     return m_restir_resolve.output.get();
 }
 
+Rhi::Texture* RtScene::TraceSoftShadows(const TraceQuery& query, const float (&params)[4])
+{
+#if CONDEMNED_HAS_NRD
+    if (!m_built || query.depth == nullptr)
+        return nullptr;
+    struct SoftShadowConstants
+    {
+        TraceConstants trace;
+        float view_z[4]; // eye-relative world to linear view depth
+        float soft[4];   // the light's radius, the view depth marking no surface
+    };
+    static const std::string penumbra_source = std::string(kNrdHlsl) + "\n#define SOFT_SHADOWS 1\n" + Source(kShadowShader);
+    static const std::string apply_source = std::string(kNrdHlsl) + "\n#define SHADOW_APPLY 1\n" + Source(kShadowShader);
+    const std::pair<TracePass*, const std::string*> passes[2] = {{&m_soft_shadow_pass, &penumbra_source},
+                                                                 {&m_shadow_apply_pass, &apply_source}};
+    for (auto [pass, source] : passes)
+        if (pass->pipeline == nullptr)
+        {
+            std::string error;
+            pass->pipeline = m_device.CreateComputePipeline(*source, "Ray-traced soft shadows", error);
+            if (pass->pipeline == nullptr)
+            {
+                LOG_RT(ERROR, "Soft shadows: a compute shader did not build; hard shadows instead:\n%s", error.c_str());
+                m_sigma_failed = true;
+                return nullptr;
+            }
+        }
+    const uint32_t width = query.depth->Width(), height = query.depth->Height();
+    if (m_sigma == nullptr || m_sigma->Width() != width || m_sigma->Height() != height)
+    {
+        m_sigma.reset();
+        std::string error;
+        m_sigma = NrdDenoiser::Create(m_device, NrdDenoiser::Kind::Shadow, width, height, error);
+        if (m_sigma == nullptr)
+        {
+            LOG_RT(ERROR, "Soft shadows: NRD SIGMA is unavailable (%s); hard shadows instead", error.c_str());
+            m_sigma_failed = true;
+            return nullptr;
+        }
+    }
+    TracePass& apply = m_shadow_apply_pass;
+    if (apply.output == nullptr || apply.output->Width() != width || apply.output->Height() != height)
+    {
+        Rhi::TextureDesc td;
+        td.width = width;
+        td.height = height;
+        td.format = Rhi::Format::R8G8B8A8_UNORM;
+        td.unordered_access = true;
+        td.name = "Ray-traced soft shadows";
+        apply.output = m_device.CreateTexture(td);
+        if (apply.output == nullptr)
+        {
+            m_sigma_failed = true;
+            return nullptr;
+        }
+    }
+    SoftShadowConstants c{};
+    std::memcpy(c.trace.clip_to_world, query.clip_to_world, sizeof(c.trace.clip_to_world));
+    for (int i = 0; i < 3; i++)
+        c.trace.eye_shift[i] = float(double(query.camera.eye[i]) - m_built_eye[i]);
+    std::memcpy(c.trace.params, params, sizeof(c.trace.params));
+    c.trace.rect[0] = uint32_t(std::max(query.rect.left, 0));
+    c.trace.rect[1] = uint32_t(std::max(query.rect.top, 0));
+    c.trace.rect[2] = std::min(uint32_t(std::max(query.rect.right, 0)), width);
+    c.trace.rect[3] = std::min(uint32_t(std::max(query.rect.bottom, 0)), height);
+    if (c.trace.rect[2] <= c.trace.rect[0] || c.trace.rect[3] <= c.trace.rect[1])
+        return nullptr;
+    c.trace.info[0] = m_device.TextureIndex(*query.depth, Rhi::Swizzle{});
+    c.trace.info[1] = width;
+    c.trace.info[2] = height;
+    c.trace.info[3] = uint32_t(m_frames);
+    NrdDenoiser::Frame frame;
+    double rows[16];
+    if (!NrdMatrices(query.camera, query.camera.eye, c.trace.rect, width, height, frame.view_to_clip, frame.world_to_view, rows))
+        return nullptr;
+    std::memcpy(frame.view_to_clip_prev, frame.view_to_clip, sizeof(frame.view_to_clip));
+    std::memcpy(frame.world_to_view_prev, frame.world_to_view, sizeof(frame.world_to_view));
+    frame.rect_width = c.trace.rect[2] - c.trace.rect[0];
+    frame.rect_height = c.trace.rect[3] - c.trace.rect[1];
+    for (int i = 0; i < 4; i++)
+        c.view_z[i] = float(rows[8 + i]);
+    c.soft[0] = m_soft_radius;
+    c.soft[1] = NrdDenoiser::kOutside;
+    Rhi::ComputeBindings bind;
+    bind.constants = &c;
+    bind.constants_size = sizeof(c);
+    const bool table = m_hit_draws != 0 && m_hit_vertices != nullptr && m_hit_table != nullptr;
+    if (table)
+    {
+        c.trace.table[0] = m_hit_draws;
+        c.trace.table[1] = m_hit_draws_at;
+        c.trace.table[2] = m_hit_lights;
+        c.trace.table[3] = m_hit_lights_at;
+        const float yy = query.camera.view_to_clip[5];
+        c.trace.footprint[0] = yy > 0.0f ? 2.0f / (float(height) * yy) : 0.0f;
+        bind.buffers[0] = m_hit_vertices;
+        bind.buffers[1] = m_hit_table.get();
+    }
+    bind.scene = m_tlas.get();
+    const NrdDenoiser::Inputs& in = m_sigma->GetInputs();
+    bind.output = in.penumbra;
+    bind.more_outputs[0] = in.normal_roughness;
+    bind.more_outputs[1] = in.view_z;
+    const uint32_t groups_x = (frame.rect_width + 7) / 8, groups_y = (frame.rect_height + 7) / 8;
+    {
+        Rhi::ScopedMarker marker(m_device, "Ray-traced soft shadows: penumbra");
+        m_device.Dispatch(*m_soft_shadow_pass.pipeline, bind, groups_x, groups_y, 1);
+    }
+    const NrdDenoiser::Outputs* out = m_sigma->Denoise(frame);
+    if (out == nullptr || out->shadow == nullptr)
+    {
+        m_sigma_failed = true;
+        return nullptr;
+    }
+    c.trace.info[0] = m_device.TextureIndex(*out->shadow, Rhi::Swizzle{});
+    bind.output = apply.output.get();
+    bind.more_outputs[0] = bind.more_outputs[1] = nullptr;
+    {
+        Rhi::ScopedMarker marker(m_device, "Ray-traced soft shadows: apply");
+        m_device.Dispatch(*apply.pipeline, bind, groups_x, groups_y, 1);
+    }
+    if ((m_soft_queries++ % 3000) == 0)
+        LOG_RT(INFO, "Soft shadows: query %llu, rectangle %u,%u-%u,%u of %ux%u, light radius %.1f",
+               static_cast<unsigned long long>(m_soft_queries), c.trace.rect[0], c.trace.rect[1], c.trace.rect[2], c.trace.rect[3],
+               width, height, double(m_soft_radius));
+    return apply.output.get();
+#else
+    (void)query, (void)params;
+    return nullptr; // VERIFIED_NOOP: soft shadows need NRD; the caller traces hard shadows
+#endif
+}
+
 bool RtScene::GetRayReconstructionGuides(uint32_t width, uint32_t height, RayReconstructionGuides& out)
 {
     if (m_rr_albedo == nullptr || m_rr_normal == nullptr || m_rr_specular == nullptr || m_rr_albedo->Width() != width ||
@@ -2355,21 +2665,23 @@ bool RtScene::GetRayReconstructionGuides(uint32_t width, uint32_t height, RayRec
         return false;
     out.diffuse_albedo = m_rr_albedo.get();
     out.specular_albedo = m_rr_specular.get();
+    // Written with path tracing only (its samples follow the specular lobe).
+    out.specular_hit_distance = m_path_bounces > 0 ? m_rr_hit_distance.get() : nullptr;
     out.normal_roughness = m_rr_normal.get();
     return true;
 }
 
-RtScene::NrdTile* RtScene::NrdTileFor(const uint32_t (&rect)[4], uint32_t width, uint32_t height)
+RtScene::NrdTile* RtScene::NrdTileFor(const uint32_t (&rect)[4], uint32_t width, uint32_t height, NrdDenoiser::Kind kind)
 {
     for (NrdTile& t : m_nrd_tiles)
-        if (std::equal(rect, rect + 4, t.rect) && t.width == width && t.height == height)
+        if (std::equal(rect, rect + 4, t.rect) && t.width == width && t.height == height && t.nrd->GetKind() == kind)
             return &t;
     // Tiles not queried for a while (another resolution, another tiling) go.
     std::erase_if(m_nrd_tiles, [&](const NrdTile& t) { return t.frame != UINT64_MAX && t.frame + kNrdTileFrames < m_frames; });
     if (m_nrd_tiles.size() >= kNrdTiles)
         return nullptr;
     std::string error;
-    auto nrd = NrdDiffuse::Create(m_device, rect[2] - rect[0], rect[3] - rect[1], error);
+    auto nrd = NrdDenoiser::Create(m_device, kind, rect[2] - rect[0], rect[3] - rect[1], error);
     if (nrd == nullptr)
     {
         LOG_RT(ERROR, "NRD: the denoiser is unavailable: %s", error.c_str());

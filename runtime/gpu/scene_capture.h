@@ -71,6 +71,9 @@ struct TraceQuery
     // TraceIndirect: the frame is upscaled by DLSS Ray Reconstruction, which denoises the
     // light itself and needs its guides (SceneObserver::RayReconstructionGuides) for the rectangle.
     bool guides = false;
+    // TraceShadows: soft shadows wanted (the mask's red is then the fraction of the light
+    // blocked; hard shadows, 0 or 1, if they cannot be made).
+    bool soft = false;
 };
 
 // DLSS Ray Reconstruction's guides for the frame (Rhi::UpscaleParams), at the depth's size.
@@ -79,6 +82,7 @@ struct RayReconstructionGuides
     Rhi::Texture* diffuse_albedo = nullptr;
     Rhi::Texture* specular_albedo = nullptr;
     Rhi::Texture* normal_roughness = nullptr;
+    Rhi::Texture* specular_hit_distance = nullptr; // optional (path tracing): R16F, world units
 };
 
 // Ray-traced reflections: what the scene's pixel shaders that sample a cube map need to trace
@@ -95,8 +99,9 @@ class SceneObserver
 public:
     virtual ~SceneObserver() = default;
     // GPU thread, while the frame is drawn: a texture the size of query.depth whose red channel
-    // is 1 where the light is blocked, in query.rect; nullptr if it cannot tell (the renderer
-    // then draws the game's shadow volumes).
+    // is 1 where the light is blocked, in query.rect (with query.soft, the fraction of the
+    // light blocked); nullptr if it cannot tell (the renderer then draws the game's shadow
+    // volumes).
     virtual Rhi::Texture* TraceShadows(const TraceQuery& query) { (void)query; return nullptr; }
     // Ray-traced ambient light, for the game's base pass (query.light is not used): a texture
     // like TraceShadows' to apply to the colour target as colour * alpha + rgb. nullptr if it

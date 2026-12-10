@@ -73,6 +73,9 @@ public:
     // Ray-traced shadows in place of the game's stencil shadow volumes (needs an observer;
     // Config::rt_shadows, docs/phase5-rt.md "Milestone 3").
     void SetRtShadows(bool on) { m_rt_shadows = on; }
+    // Soft ray-traced shadows (graphics.ini RtSoftShadows): the frame before a light's draws
+    // and after them are blended by how much of the light each pixel sees.
+    void SetRtSoftShadows(bool on) { m_rt_soft_shadows = on; }
     void SetRtReflections(bool on) { m_rt_reflections = on; }
     // Ray-traced ambient occlusion on the game's base pass (Config::rt_ao).
     void SetRtAo(bool on) { m_rt_ao = on; }
@@ -433,6 +436,13 @@ private:
                       const uint32_t* vs_constants, const Rhi::Rect& scissor, float width, float height);
     bool TraceShadowStencil(const Video::SceneLight& light, const Rhi::Rect& scissor, uint8_t value, float width,
                             float height);
+    // Soft shadows: traces the group's light (mask: the fraction blocked) and keeps the colour
+    // target as it is before the light's draws (m_light_before); ShadowLightDraw notes them;
+    // once they are over FlushShadowLight copies the result (m_light_after) and writes
+    // lerp(before, after, 1 - mask) back, whatever the draws' blending.
+    bool TraceShadowSoft(const Video::SceneLight& light, const Rhi::Rect& scissor, uint8_t ref, float width, float height);
+    bool ShadowLightDraw(const Rhi::PipelineDesc& desc, uint8_t stencil_ref, const Rhi::Rect& scissor);
+    void FlushShadowLight();
     // Fills query (camera, clip to world, a depth copy of rect); false if it cannot.
     bool MakeTraceQuery(const Rhi::Rect& rect, float width, float height, TraceQuery& query);
     // Ray-traced ambient occlusion. Each tile of the scene starts with the game's base pass
@@ -467,5 +477,20 @@ private:
     float m_shadow_clip_to_world[16] = {};
     std::unique_ptr<Rhi::Pipeline> m_shadow_stencil;
     bool m_shadow_stencil_failed = false;
+    bool m_rt_soft_shadows = false;
+    struct ShadowLight
+    {
+        bool active = false;
+        uint8_t ref = 0;
+        Rhi::Rect rect;  // traced (the mask's pixels)
+        Rhi::Rect drawn; // the light's draws' scissors, together (they may reach past rect)
+        Rhi::Texture* mask = nullptr;
+        float width = 0, height = 0;
+        uint32_t draws = 0;
+    } m_shadow_light;
+    std::unique_ptr<Rhi::Texture> m_light_before, m_light_after;
+    std::unique_ptr<Rhi::Pipeline> m_shadow_composite;
+    bool m_shadow_composite_failed = false;
+    uint64_t m_soft_groups = 0;
     uint64_t m_shadow_traced = 0, m_shadow_kept = 0, m_shadow_object_groups = 0; // groups, for the log
 };

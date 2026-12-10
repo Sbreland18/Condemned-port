@@ -1122,6 +1122,11 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
              static_cast<unsigned long long>(m_vs >> 48), static_cast<unsigned long long>(m_ps >> 48));
     Rhi::ScopedMarker marker(*m_device, name);
     const Rhi::Rect scissor = scaled ? ScaleRect({left, top, right, bottom}) : Rhi::Rect{left, top, right, bottom};
+    // Soft shadows: the light's draws are noted (and drawn as usual); any other draw that
+    // writes colour first weighs them by the light's visibility (FlushShadowLight).
+    const bool shadow_light_draw = m_shadow_light.active && ShadowLightDraw(desc, stencil_ref, scissor);
+    if (m_shadow_light.active && !shadow_light_draw && desc.write_mask != 0)
+        FlushShadowLight();
     // Ray-traced ambient occlusion and global illumination, applied once the tile's base pass
     // is drawn.
     if ((m_rt_ao || m_rt_gi) && m_observer != nullptr)
@@ -1418,6 +1423,7 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     const uint32_t copy_control = R(RB_COPY_CONTROL), dest_info = R(RB_COPY_DEST_INFO), dest_pitch = R(RB_COPY_DEST_PITCH);
     if (!EnsureTargets())
         return;
+    FlushShadowLight(); // a soft-shadowed light's draws, before the target is read
 
     if (vs.translation.vertex_fetches.empty())
     {
@@ -2238,6 +2244,7 @@ bool CommandProcessor::UpscaleScene(Rhi::Texture& scene, Rhi::Texture& input)
         p.diffuse_albedo = guides.diffuse_albedo;
         p.specular_albedo = guides.specular_albedo;
         p.normal_roughness = guides.normal_roughness;
+        p.specular_hit_distance = guides.specular_hit_distance;
     }
     m_last_upscale = now;
     if (!m_upscaler->Dispatch(p))
@@ -2470,6 +2477,9 @@ bool CommandProcessor::RtShadowDraw(const Rhi::PipelineDesc& desc, uint32_t dept
     if (colourless && !backface && !desc.depth_test && desc.front.func == Rhi::CompareFunc::Always &&
         desc.front.pass == Rhi::StencilOp::Replace)
     {
+        // A new group: the last soft-shadowed light's draws are over (a group that keeps the
+        // game's volumes may reuse its reference value).
+        FlushShadowLight();
         m_shadow_group = {};
         m_shadow_group.active = true;
         m_shadow_group.ref = stencil_ref;
@@ -2546,7 +2556,8 @@ bool CommandProcessor::RtShadowDraw(const Rhi::PipelineDesc& desc, uint32_t dept
         if (light != nullptr)
             m_shadow_object_groups++;
     }
-    m_shadow_group.traced = light != nullptr && TraceShadowStencil(*light, scissor, uint8_t(m_shadow_group.ref + 1), width, height);
+    m_shadow_group.traced = light != nullptr && (m_rt_soft_shadows ? TraceShadowSoft(*light, scissor, m_shadow_group.ref, width, height)
+                                                                    : TraceShadowStencil(*light, scissor, uint8_t(m_shadow_group.ref + 1), width, height));
     (m_shadow_group.traced ? m_shadow_traced : m_shadow_kept)++;
     if (((m_shadow_traced + m_shadow_kept) % 3000) == 1)
         LOG_GPU(INFO, "Ray-traced shadows: %llu light groups traced (%llu of them objects' volumes), %llu kept the game's "
@@ -2626,6 +2637,154 @@ float4 main(float4 pos : SV_Position) : SV_Target
     m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
     m_device->Draw(3);
     return true;
+}
+
+bool CommandProcessor::TraceShadowSoft(const Video::SceneLight& light, const Rhi::Rect& scissor, uint8_t ref, float width,
+                                       float height)
+{
+    FlushShadowLight(); // the previous group's, if its draws were the last thing drawn
+    if (m_shadow_composite_failed || m_depth == nullptr || m_rt == nullptr)
+        return false;
+    if (m_shadow_composite == nullptr)
+    {
+        // Full-screen triangle: the frame before the light's draws and after them, blended by
+        // the light's visibility (1 - the mask's red), written over the colour target.
+        static const char kVertex[] = R"HLSL(
+float4 main(uint id : SV_VertexID) : SV_Position
+{
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+)HLSL";
+        static const char kPixel[] = R"HLSL(
+cbuffer SharedConstants : register(b2, space4)
+{
+    uint g_Before;
+    uint g_After;
+    uint g_Mask;
+    uint g_Pad;
+    int4 g_Traced; // the mask's rectangle: outside it the light is not blocked (as with the stencil)
+};
+Texture2D<float4> g_Textures[] : register(t0, space0);
+float4 main(float4 pos : SV_Position) : SV_Target
+{
+    const int3 p = int3(pos.xy, 0);
+    const bool traced = all(p.xy >= g_Traced.xy) && all(p.xy < g_Traced.zw);
+    const float lit = traced ? saturate(1.0 - g_Textures[g_Mask].Load(p).r) : 1.0;
+    return lerp(g_Textures[g_Before].Load(p), g_Textures[g_After].Load(p), lit);
+}
+)HLSL";
+        static std::vector<uint8_t> s_vs, s_ps;
+        std::string error;
+        if (!m_device->CompileShader(kVertex, false, s_vs, error) || !m_device->CompileShader(kPixel, true, s_ps, error))
+        {
+            LOG_GPU(ERROR, "Soft shadows: composite shader compilation failed:\n%s", error.c_str());
+            m_shadow_composite_failed = true;
+            return false;
+        }
+        Rhi::PipelineDesc desc;
+        desc.vertex_shader = &s_vs;
+        desc.pixel_shader = &s_ps;
+        desc.color_format = m_rt->GetFormat();
+        desc.depth_format = Rhi::Format::D32_FLOAT_S8;
+        m_shadow_composite = m_device->CreatePipeline(desc);
+        if (m_shadow_composite == nullptr)
+        {
+            m_shadow_composite_failed = true;
+            return false;
+        }
+    }
+    if (m_light_before == nullptr || m_light_before->Width() != m_rt->Width() || m_light_before->Height() != m_rt->Height())
+    {
+        Rhi::TextureDesc td;
+        td.width = m_rt->Width();
+        td.height = m_rt->Height();
+        td.format = m_rt->GetFormat();
+        td.name = "Soft shadows: the frame before a light";
+        m_light_before = m_device->CreateTexture(td);
+        td.name = "Soft shadows: the frame after a light";
+        m_light_after = m_device->CreateTexture(td);
+        if (m_light_before == nullptr || m_light_after == nullptr)
+        {
+            m_shadow_composite_failed = true;
+            return false;
+        }
+    }
+    TraceQuery query;
+    query.light = light;
+    query.soft = true;
+    if (!MakeTraceQuery(scissor, width, height, query))
+        return false;
+    Rhi::Texture* mask = m_observer->TraceShadows(query);
+    if (mask == nullptr)
+        return false;
+    // The ray-traced ambient light is applied at the first blended draw after the base pass,
+    // which would be this light's first draw: apply it now, so that it is in the frame before
+    // the light (and not weighed by the light's visibility).
+    if ((m_rt_ao || m_rt_gi) && m_observer != nullptr)
+        RtAoDraw(false, true, scissor, width, height);
+    {
+        Rhi::ScopedMarker marker(*m_device, "Ray-traced soft shadows: frame before the light");
+        m_device->CopyTexture(*m_light_before, 0, 0, *m_rt, 0, 0, m_rt->Width(), m_rt->Height());
+    }
+    m_shadow_light = {};
+    m_shadow_light.active = true;
+    m_shadow_light.ref = ref;
+    m_shadow_light.rect = scissor;
+    m_shadow_light.mask = mask;
+    m_shadow_light.width = width;
+    m_shadow_light.height = height;
+    m_soft_groups++;
+    return true;
+}
+
+bool CommandProcessor::ShadowLightDraw(const Rhi::PipelineDesc& desc, uint8_t stencil_ref, const Rhi::Rect& scissor)
+{
+    if (!m_shadow_light.active || desc.write_mask == 0 || !desc.stencil_test || desc.front.func != Rhi::CompareFunc::Equal ||
+        stencil_ref != m_shadow_light.ref)
+        return false;
+    Rhi::Rect& d = m_shadow_light.drawn;
+    if (m_shadow_light.draws++ == 0)
+        d = scissor;
+    else
+        d = {std::min(d.left, scissor.left), std::min(d.top, scissor.top), std::max(d.right, scissor.right),
+             std::max(d.bottom, scissor.bottom)};
+    return true;
+}
+
+void CommandProcessor::FlushShadowLight()
+{
+    if (!m_shadow_light.active)
+        return;
+    m_shadow_light.active = false;
+    if (m_shadow_light.draws == 0 || m_shadow_light.mask == nullptr || m_rt == nullptr)
+        return;
+    Rhi::ScopedMarker marker(*m_device, "Ray-traced soft shadows: light composite");
+    const Rhi::Rect& t = m_shadow_light.rect;
+    const Rhi::Rect& r = m_shadow_light.drawn;
+    const uint32_t left = uint32_t(std::max(r.left, 0)), top = uint32_t(std::max(r.top, 0));
+    const uint32_t right = std::min(uint32_t(std::max(r.right, 0)), m_rt->Width());
+    const uint32_t bottom = std::min(uint32_t(std::max(r.bottom, 0)), m_rt->Height());
+    if (right <= left || bottom <= top)
+        return;
+    m_device->CopyTexture(*m_light_after, left, top, *m_rt, left, top, right - left, bottom - top);
+    const uint32_t shared[8] = {m_device->TextureIndex(*m_light_before, Rhi::Swizzle{}),
+                                m_device->TextureIndex(*m_light_after, Rhi::Swizzle{}),
+                                m_device->TextureIndex(*m_shadow_light.mask, Rhi::Swizzle{}),
+                                0,
+                                uint32_t(t.left),
+                                uint32_t(t.top),
+                                uint32_t(t.right),
+                                uint32_t(t.bottom)};
+    m_device->SetRenderTarget(*m_rt, m_depth.get());
+    m_device->SetViewport(0.0f, 0.0f, m_shadow_light.width, m_shadow_light.height);
+    m_device->SetScissor(r.left, r.top, r.right, r.bottom);
+    m_device->SetPipeline(*m_shadow_composite);
+    m_device->SetConstants(Rhi::ConstantBlock::Shared, shared, sizeof(shared));
+    m_device->Draw(3);
+    if ((m_soft_groups % 3000) == 1)
+        LOG_GPU(INFO, "Soft shadows: %llu light groups composited (this one %u draws)", static_cast<unsigned long long>(m_soft_groups),
+                m_shadow_light.draws);
 }
 
 bool CommandProcessor::RtReflectionsBound(float width, float height)

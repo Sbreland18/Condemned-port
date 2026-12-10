@@ -52,6 +52,7 @@ namespace Rhi
         R16_FLOAT,
         R16_UNORM,
         R16_UINT,
+        R32_UINT,
         R16G16B16A16_UNORM,
         R16G16B16A16_SNORM,
         // Material overrides' textures (runtime/gpu/material_overrides.h)
@@ -275,6 +276,7 @@ namespace Rhi
         Texture* diffuse_albedo = nullptr;
         Texture* specular_albedo = nullptr;
         Texture* normal_roughness = nullptr;
+        Texture* specular_hit_distance = nullptr; // optional: R16F, world units (path tracing)
     };
     class Upscaler
     {
@@ -343,7 +345,7 @@ namespace Rhi
         AccelerationStructure* scene = nullptr;
         Buffer* buffers[2] = {};
         Texture* output = nullptr;            // u0
-        Texture* more_outputs[3] = {};        // u1-u3 (RWTexture2D, written; not read back as UAVs)
+        Texture* more_outputs[5] = {};        // u1-u5 (RWTexture2D, written; not read back as UAVs)
     };
 
     // A compute shader compiled elsewhere (DXIL, shader model 6.x) whose resources are in fixed

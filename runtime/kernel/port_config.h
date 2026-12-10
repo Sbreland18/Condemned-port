@@ -78,6 +78,10 @@ namespace Port
         // light, per tile of the frame, in place of the apply pass's 5x5 average alone. Used
         // only with RtGi and RtRestir, and only in builds with NRD (tools/fetch_sdks.py).
         bool rt_nrd = true;
+        // Soft ray-traced shadows (RtShadows): each light a disc of rt_light_radius world
+        // units, one ray a pixel, denoised by NRD SIGMA. Off: hard shadows.
+        bool rt_soft_shadows = true;
+        float rt_light_radius = 2.0f; // 0.5 to 64
         // DLSS Ray Reconstruction (docs/phase5-rt.md "Denoising"): with Upscaler = dlss on a
         // GeForce RTX GPU, DLSS denoises the ray-traced GI as it upscales, in place of NRD
         // (which stays the denoiser elsewhere). Used only with RtGi and RtRestir.

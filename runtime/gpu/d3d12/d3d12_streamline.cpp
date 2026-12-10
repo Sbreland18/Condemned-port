@@ -556,6 +556,7 @@ namespace
             sl::Resource albedo(sl::ResourceType::eTex2d, r.diffuse_albedo, read);
             sl::Resource specular(sl::ResourceType::eTex2d, r.specular_albedo, read);
             sl::Resource normal(sl::ResourceType::eTex2d, r.normal_roughness, read);
+            sl::Resource hit_distance(sl::ResourceType::eTex2d, r.specular_hit_distance, read);
             // Evaluated right after tagging, on the same command list: no copies needed.
             constexpr auto valid = sl::ResourceLifecycle::eValidUntilEvaluate;
             const sl::ResourceTag tags[] = {
@@ -566,8 +567,12 @@ namespace
                 sl::ResourceTag(&albedo, sl::kBufferTypeAlbedo, valid),
                 sl::ResourceTag(&specular, sl::kBufferTypeSpecularAlbedo, valid),
                 sl::ResourceTag(&normal, sl::kBufferTypeNormalRoughness, valid),
+                // Optional, last: path tracing's specular hit distance.
+                sl::ResourceTag(&hit_distance, sl::kBufferTypeSpecularHitDistance, valid),
             };
-            const uint32_t tag_count = ray_reconstruction ? uint32_t(std::size(tags)) : 4u;
+            const uint32_t tag_count = !ray_reconstruction                ? 4u
+                                       : r.specular_hit_distance != nullptr ? uint32_t(std::size(tags))
+                                                                            : uint32_t(std::size(tags)) - 1;
             auto* command_buffer = reinterpret_cast<sl::CommandBuffer*>(list);
             if (const sl::Result rc = m_s.set_tags(*token, m_viewport, tags, tag_count, command_buffer); rc != sl::Result::eOk)
                 return Fail("slSetTagForFrame failed", rc);

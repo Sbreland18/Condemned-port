@@ -93,7 +93,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 39> g_rows = {{
+    std::array<Row, 40> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -123,6 +123,7 @@ namespace
         {kAccessPage, "ACC_ColorFilter", "ColorFilter", true, {}},
         {kAccessPage, "ACC_SubtitleSize", "SubtitleSize", true, {}},
         {kRtPage, "RT_Shadows", "RtShadows", false, {}}, // applied at the next start (condemned_main.cpp)
+        {kRtPage, "RT_SoftShadows", "RtSoftShadows", false, {}},
         {kRtPage, "RT_Ao", "RtAo", false, {}},
         {kRtPage, "RT_Reflections", "RtReflections", false, {}},
         {kRtPage, "RT_Gi", "RtGi", false, {}},
@@ -294,6 +295,8 @@ namespace
             return c.rt_restir;
         if (strcmp(row.setting, "RtNrd") == 0)
             return c.rt_nrd;
+        if (strcmp(row.setting, "RtSoftShadows") == 0)
+            return c.rt_soft_shadows;
         if (strcmp(row.setting, "RtRayReconstruction") == 0)
             return c.rt_ray_reconstruction;
         if (strcmp(row.setting, "MaterialOverrides") == 0)

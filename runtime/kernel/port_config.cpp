@@ -98,6 +98,11 @@ RtRestir = on
 # For RtGi with RtRestir: NVIDIA's NRD denoiser (ReBLUR) smooths the bounce light over time and
 # space, on any DirectX 12 GPU with ray tracing.
 RtNrd = on
+# For RtShadows: soft shadows. Each light is taken as a disc whose radius is RtLightRadius world
+# units (0.5-64), sampled with one ray a pixel and denoised by NVIDIA NRD's SIGMA. Off:
+# hard shadows, as the game's own.
+RtSoftShadows = on
+RtLightRadius = 2
 # For RtGi with RtRestir and Upscaler = dlss (GeForce RTX): DLSS Ray Reconstruction denoises the
 # bounce light as it upscales, in place of NRD.
 RtRayReconstruction = on
@@ -292,6 +297,16 @@ SubtitleSize = normal
                     ok = ParseBool(value, c.material_overrides);
                 else if (Is(name, "DirectStorage"))
                     ok = ParseBool(value, c.direct_storage);
+                else if (Is(name, "RtSoftShadows"))
+                    ok = ParseBool(value, c.rt_soft_shadows);
+                else if (Is(name, "RtLightRadius"))
+                {
+                    char* end = nullptr;
+                    const float v = strtof(value.c_str(), &end);
+                    ok = end != value.c_str() && *end == 0 && v >= 0.5f && v <= 64.0f;
+                    if (ok)
+                        c.rt_light_radius = v;
+                }
                 else if (Is(name, "RtPathTracing"))
                     ok = ParseBool(value, c.rt_path_tracing);
                 else if (Is(name, "RtBounces"))

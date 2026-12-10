@@ -783,7 +783,7 @@ before.
 - **RHI.** NRD's shaders have their own fixed register layout, which the bindless compute
   path cannot run. The RHI gained `CreateFixedComputePipeline` and `DispatchFixed`, with a
   per-pipeline root signature: a CBV, an SRV/UAV table and clamp samplers. Their descriptors
-  come from a per-frame block at the end of the shader-visible heap (512 a frame), so the
+  come from a per-frame block at the end of the shader-visible heap (8192 a frame), so the
   bindless table stops below it. It also gained the formats NRD's pools use (R8/R16 variants,
   RGBA16 UNORM/SNORM).
 - **Per tile.** The GI query runs once per predicated tile (three on the 1728x720 ultrawide
@@ -848,8 +848,8 @@ Level 1 alley, the lamp at the taped doorway (RTX 3080 Ti, driver's DLSS 310.9.1
 
 ### Limits
 
-- **Diffuse only.** ReBLUR denoises the bounce light. Reflections and shadows are not denoised
-  (one ray a pixel each, already clean at these counts).
+- **Diffuse only** at first. Path tracing's specular light and soft shadows were added later:
+  see "Denoising reflections and shadows".
 - **Guides.** The specular albedo is a constant dielectric 4%, and roughness is 1, until PBR
   material overrides supply real values.
 - **Ray Reconstruction denoises the whole frame**, including the rasterised lighting, so the
@@ -1075,8 +1075,145 @@ Level 1 alley, 160 s after the menu, with the scratch mods folders of "Material 
 - Bounces after the first hit are diffuse only, and see only what the frame drew.
 - Specular needs material overrides: without them every surface is fully rough and the
   specular lobe is never sampled.
-- The specular light goes through the diffuse denoiser (NRD ReBLUR diffuse), which smooths
-  sharp reflections; a specular denoiser is the next item.
+- (Fixed since: see "Denoising reflections and shadows".) The specular light first went
+  through the diffuse denoiser, which smoothed sharp reflections.
+
+## Denoising reflections and shadows (`RtSoftShadows`, `RtLightRadius`)
+
+Three additions to the denoising:
+
+- **Path tracing's specular light** goes through NRD ReBLUR's specular denoiser, apart from
+  the diffuse light.
+- **Soft shadows.** Ray-traced shadows can now be soft: each light is a disc, sampled with one
+  ray a pixel and denoised by NRD SIGMA.
+- **DLSS Ray Reconstruction** gets path tracing's specular hit distance as a guide.
+
+What "reflections" means here:
+
+- The hybrid mode's ray-traced reflections (`RtReflections`) are mirror rays traced inside the
+  game's own pixel shaders, one a pixel, with no noise to remove. The game's shaders mix them
+  into the material's colour, so there is no separate signal to denoise.
+- The glossy reflections that are noisy are path tracing's specular lobe, so that is what the
+  specular denoiser takes.
+
+### Path tracing: ReBLUR diffuse and specular
+
+- With `RtPathTracing` and `RtNrd`, each tile's NRD instance is `REBLUR_DIFFUSE_SPECULAR`
+  instead of `REBLUR_DIFFUSE` (`NrdDenoiser::Kind::DiffuseSpecular`, `runtime/rt/rt_denoiser.h`).
+- The resolve pass splits the light the BRDF sends to the eye into its two parts
+  (`BrdfCosParts`):
+  - the diffuse part, divided by the texture, goes to ReBLUR's diffuse input as before;
+  - the specular part, divided by the specular albedo (a dielectric's 4%, a metal's colour),
+    goes to its specular input (u4).
+- The normal input carries the material's roughness, which the specular denoiser uses.
+- The composite multiplies the denoised diffuse by the texture and the denoised specular by
+  the specular albedo. It finds the pixel's material again from this frame's surface
+  (reservoir C).
+- PIX markers: "NRD ReBLUR: diffuse and specular" (one marker per NRD pass), then "NRD ReBLUR:
+  composite".
+- The compute bindings gained two more outputs, u4 and u5 (`Rhi::ComputeBindings::more_outputs`).
+
+### Soft shadows: SIGMA
+
+`graphics.ini RtSoftShadows = on` (default; PC Settings > Ray tracing > Soft shadows (SIGMA))
+and `RtLightRadius = 2` (world units, 0.5–64, ini only). They apply with `RtShadows`, at the
+next start.
+
+**Tracing** (`RtScene::TraceSoftShadows`):
+- For each light group the renderer traces (see "Milestone 3: ray-traced shadows"), the pass
+  "Ray-traced soft shadows: penumbra" traces one ray a pixel, as the hard shadows do. Each ray
+  goes toward a random point of a disc of that radius around the light, facing the pixel.
+- It writes SIGMA's inputs for the light's rectangle, from the top-left of SIGMA's textures:
+  - the penumbra (`SIGMA_FrontEnd_PackPenumbra` from the occluder's distance);
+  - the normal, from the depth;
+  - the view depth.
+
+**Denoising:**
+- One SIGMA instance at the frame's size denoises each rectangle in turn ("NRD SIGMA: shadow").
+- Its stabilisation (history) is off: one history per light and tile would mean an instance
+  each, and the game's lights change from frame to frame. Each light's shadow is denoised from
+  that frame's rays alone.
+- "Ray-traced soft shadows: apply" writes the fraction blocked into the mask.
+
+**Applying** (`CommandProcessor::TraceShadowSoft`, `FlushShadowLight`):
+- The stencil cannot hold a fraction, so the light's draws are weighed instead:
+  1. Before the light's draws, the frame is copied ("Ray-traced soft shadows: frame before
+     the light").
+  2. The draws are drawn as usual. The volumes are still skipped, so the stencil lets the
+     light everywhere.
+  3. When the next draw that writes colour comes (or a resolve, or the frame's end), the frame
+     after them is copied.
+  4. A full-screen pass writes `lerp(before, after, 1 - blocked)` over the draws' scissor
+     ("Ray-traced soft shadows: light composite").
+- This holds whatever the draws' blending.
+- Outside the traced rectangle nothing is blocked, as with the stencil.
+- The ray-traced ambient light, which is applied at the first blended draw after the base pass
+  (often a light's first draw), is applied before the copy. Otherwise shadowed pixels would
+  lose it.
+- If SIGMA cannot be made (a build without NRD, say), hard shadows are traced. The mask is then
+  0 or 1, so the same composite gives the hard result.
+
+### DLSS Ray Reconstruction's specular guide
+
+- With path tracing, the resolve pass that writes RR's guides also writes the distance to
+  where each pixel's resolved sample came from (R16F, u4).
+- It is tagged as `kBufferTypeSpecularHitDistance` (`Rhi::UpscaleParams::specular_hit_distance`;
+  optional, so it is left out without path tracing).
+- The specular albedo and roughness guides already came from the material overrides.
+
+### Verification
+
+Level 1 alley, the lamp over the taped doorway (RTX 3080 Ti).
+
+**Run-to-run variance.** The lamp flickers. Two frames a second apart of the same hard-shadow
+run differ in the floor's brightness as much as hard against soft did, so the shadow shapes
+are compared, not the brightness.
+
+**Soft shadows:**
+- With a radius of 0.5, the shadows match the hard ones: the tape's shadow lines on the door,
+  the lit floor.
+- With 2, the tape's shadows have soft edges.
+- With 6, the tape's shadows wash out entirely: the penumbra is wider than the tape. That is
+  why the default is 2.
+
+**Bugs found on the way:**
+- At first the light's draws went to a cleared scratch target and were added afterwards. That
+  dimmed the floor where the ambient light is applied at a light's first draw. The
+  before/after composite replaced it.
+- A group that keeps the game's volumes could reuse the reference value of a traced group, and
+  then be weighed by that group's mask. Each new group now ends the last one first.
+- SIGMA's pools need R32_UINT, which the RHI now has.
+- The 512 views a frame for NRD's dispatches were too few with a SIGMA pass per light. It is
+  now 8192 a frame, in a 65536-view heap.
+
+**Noise.** The mean change between frames a second apart on the lit floor was 0.06 with hard
+shadows and 0.9 (of 255) with soft. It shows as a faint shimmer at penumbra edges, for
+example the door frame's edge, since SIGMA has no history here.
+
+**Cost.** With VSync off, at the same spot: 67.8 / 69.9 fps hard, 66.7 fps soft. That is about
+0.3 ms, mostly the two copies a light.
+
+**Path tracing with every texture glossy metal** (scratch material pack, `--gpu-validation`):
+- The log shows "ReBLUR diffuse and specular at 584x720" for each of the three tiles.
+- The picture has no artefacts at the tile seams.
+- No debug-layer messages apart from the known ID 820 warnings.
+
+**Path tracing with DLSS Ray Reconstruction** (`--gpu-validation`):
+- Every frame from the first GI query on is upscaled.
+- There are no Streamline or debug-layer errors with the hit-distance guide tagged.
+- With an emissive test material, RR shows blocky green fireflies around the emissive debris.
+  They are the same with the guide left out (checked with a temporary switch, since removed),
+  so they come from path tracing's emissive samples, not from the guide.
+
+### Limits
+
+- **No history for soft shadows.** One ray a pixel, denoised spatially, so penumbrae shimmer
+  slightly. A per-light history would need a SIGMA instance per light and tile.
+- **One light size.** Every light gets the same radius; the game's lights carry no size.
+- **Glossy hybrid reflections.** `RtReflections` stays a mirror (traced in the game's shaders).
+  Glossy reflections come with path tracing.
+- **Fireflies with RR.** With path tracing and emissive materials, Ray Reconstruction can leave
+  fireflies (above). NRD does not show them.
 
 ## DirectStorage for /mods/ texture packs (`DirectStorage`)
 

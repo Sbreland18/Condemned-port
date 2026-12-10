@@ -50,10 +50,10 @@ namespace
     constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
     constexpr uint64_t kUploadRingSize = 64ull << 20;   // per frame in flight
     constexpr uint32_t kDepthStencilViewCount = 64;
-    constexpr uint32_t kShaderViewCount = 16384;        // bindless texture views
+    constexpr uint32_t kShaderViewCount = 65536;        // bindless texture views
     constexpr uint32_t kOverlayViewCount = 16;          // the heap's last views: Dear ImGui's textures
     // Before them, per frame in flight: views made for each fixed-binding dispatch (DispatchFixed).
-    constexpr uint32_t kFixedViewCount = 512;
+    constexpr uint32_t kFixedViewCount = 8192; // NRD: ReBLUR per tile, SIGMA per soft-shadowed light
     constexpr uint32_t kFixedViewBase = kShaderViewCount - kOverlayViewCount - kFixedViewCount * kFramesInFlight;
     constexpr uint32_t kBindlessViewLimit = kFixedViewBase; // views TextureIndex and outputs hand out
     constexpr uint32_t kSamplerCount = 256;
@@ -164,6 +164,7 @@ namespace
         case Rhi::Format::R16_FLOAT: return DXGI_FORMAT_R16_FLOAT;
         case Rhi::Format::R16_UNORM: return DXGI_FORMAT_R16_UNORM;
         case Rhi::Format::R16_UINT: return DXGI_FORMAT_R16_UINT;
+        case Rhi::Format::R32_UINT: return DXGI_FORMAT_R32_UINT;
         case Rhi::Format::R16G16B16A16_UNORM: return DXGI_FORMAT_R16G16B16A16_UNORM;
         case Rhi::Format::R16G16B16A16_SNORM: return DXGI_FORMAT_R16G16B16A16_SNORM;
         case Rhi::Format::Unknown: break;
@@ -405,9 +406,11 @@ float4 main(V i) : SV_Target
         kComputeOutput,    // u0 (table, one UAV)
         kComputeTextures,  // t0 space10 (table, bindless)
         kComputeSamplers,  // s0 space11 (table, bindless)
-        kComputeOutput1,   // u1-u3 (tables, one UAV each)
+        kComputeOutput1,   // u1-u5 (tables, one UAV each)
         kComputeOutput2,
         kComputeOutput3,
+        kComputeOutput4,
+        kComputeOutput5,
         kComputeRootParameterCount
     };
 
@@ -719,6 +722,12 @@ float4 main(V i) : SV_Target
                 r.diffuse_albedo = guides[0]->resource.Get();
                 r.specular_albedo = guides[1]->resource.Get();
                 r.normal_roughness = guides[2]->resource.Get();
+                if (p.specular_hit_distance != nullptr)
+                {
+                    auto& hit = static_cast<D3D12Texture&>(*p.specular_hit_distance);
+                    Use(hit, read);
+                    r.specular_hit_distance = hit.resource.Get();
+                }
             }
             const bool ok = backend.Dispatch(m_list.Get(), r, p);
             BindRootState();
@@ -1388,10 +1397,10 @@ float4 main(V i) : SV_Target
                 m_list4.Reset();
                 return;
             }
-            D3D12_DESCRIPTOR_RANGE ranges[6]{};
+            D3D12_DESCRIPTOR_RANGE ranges[8]{};
             ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
             ranges[0].NumDescriptors = 1;
-            for (UINT i = 0; i < 3; i++)
+            for (UINT i = 0; i < 5; i++)
             {
                 ranges[3 + i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 ranges[3 + i].NumDescriptors = 1;
@@ -1415,6 +1424,9 @@ float4 main(V i) : SV_Target
                 params[kComputeOutput + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
                 params[kComputeOutput + i].DescriptorTable.NumDescriptorRanges = 1;
                 params[kComputeOutput + i].DescriptorTable.pDescriptorRanges = &ranges[i];
+            }
+            for (UINT i = 0; i < 5; i++)
+            {
                 params[kComputeOutput1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
                 params[kComputeOutput1 + i].DescriptorTable.NumDescriptorRanges = 1;
                 params[kComputeOutput1 + i].DescriptorTable.pDescriptorRanges = &ranges[3 + i];
@@ -1761,9 +1773,10 @@ float4 main(V i) : SV_Target
             const D3D12_GPU_DESCRIPTOR_HANDLE heap = m_srv_heap->GetGPUDescriptorHandleForHeapStart();
             // An absent output binds the heap's first slot (never written by a shader that is
             // not given one).
-            const UINT slots[4] = {kComputeOutput, kComputeOutput1, kComputeOutput2, kComputeOutput3};
-            Rhi::Texture* outputs[4] = {bindings.output, bindings.more_outputs[0], bindings.more_outputs[1], bindings.more_outputs[2]};
-            for (UINT i = 0; i < 4; i++)
+            const UINT slots[6] = {kComputeOutput, kComputeOutput1, kComputeOutput2, kComputeOutput3, kComputeOutput4, kComputeOutput5};
+            Rhi::Texture* outputs[6] = {bindings.output, bindings.more_outputs[0], bindings.more_outputs[1], bindings.more_outputs[2],
+                                        bindings.more_outputs[3], bindings.more_outputs[4]};
+            for (UINT i = 0; i < 6; i++)
             {
                 auto* out = static_cast<D3D12Texture*>(outputs[i]);
                 if (out == nullptr)

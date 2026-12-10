@@ -25,6 +25,7 @@ namespace Rhi::D3D12
         // Ray Reconstruction's guides (UpscalerBackend::ray_reconstruction only).
         ID3D12Resource* diffuse_albedo = nullptr;
         ID3D12Resource* specular_albedo = nullptr;
+        ID3D12Resource* specular_hit_distance = nullptr; // optional
         ID3D12Resource* normal_roughness = nullptr;
     };
 

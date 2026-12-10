@@ -2,13 +2,14 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
 #if CONDEMNED_HAS_NRD
 #include "NRD.h"
 
-struct NrdDiffuse::Impl
+struct NrdDenoiser::Impl
 {
     explicit Impl(Rhi::Device& d) : device(d) {}
     ~Impl()
@@ -19,12 +20,15 @@ struct NrdDiffuse::Impl
 
     Rhi::Device& device;
     nrd::Instance* instance = nullptr;
+    Kind kind = Kind::Diffuse;
     uint32_t width = 0, height = 0;
     std::vector<std::unique_ptr<Rhi::ComputePipeline>> pipelines;
     std::vector<uint32_t> pipeline_textures; // per pipeline: its TEXTURE descriptors (then its storage)
     std::vector<std::unique_ptr<Rhi::Texture>> permanent, transient;
-    std::unique_ptr<Rhi::Texture> motion, normal_roughness, view_z, radiance, output;
+    std::unique_ptr<Rhi::Texture> motion, normal_roughness, view_z, radiance, specular, penumbra;
+    std::unique_ptr<Rhi::Texture> out_diffuse, out_specular, out_shadow;
     Inputs inputs;
+    Outputs outputs;
     std::vector<uint8_t> constants; // the last dispatch's (constantBufferDataMatchesPreviousDispatch)
     uint32_t frame_index = 0;
     bool started = false, failed = false;
@@ -32,7 +36,18 @@ struct NrdDiffuse::Impl
 
 namespace
 {
-    constexpr nrd::Identifier kDiffuse = 0;
+    constexpr nrd::Identifier kId = 0;
+
+    const char* KindName(NrdDenoiser::Kind kind)
+    {
+        switch (kind)
+        {
+        case NrdDenoiser::Kind::Diffuse: return "ReBLUR diffuse";
+        case NrdDenoiser::Kind::DiffuseSpecular: return "ReBLUR diffuse and specular";
+        case NrdDenoiser::Kind::Shadow: return "SIGMA shadow";
+        }
+        return "?";
+    }
 
     Rhi::Format ToRhi(nrd::Format f)
     {
@@ -47,6 +62,7 @@ namespace
         case nrd::Format::R16_SFLOAT: return Rhi::Format::R16_FLOAT;
         case nrd::Format::R16_UNORM: return Rhi::Format::R16_UNORM;
         case nrd::Format::R16_UINT: return Rhi::Format::R16_UINT;
+        case nrd::Format::R32_UINT: return Rhi::Format::R32_UINT;
         case nrd::Format::RG16_SFLOAT: return Rhi::Format::R16G16_FLOAT;
         case nrd::Format::RGBA16_SFLOAT: return Rhi::Format::R16G16B16A16_FLOAT;
         case nrd::Format::RGBA16_UNORM: return Rhi::Format::R16G16B16A16_UNORM;
@@ -72,7 +88,7 @@ namespace
     }
 }
 
-std::unique_ptr<NrdDiffuse> NrdDiffuse::Create(Rhi::Device& device, uint32_t width, uint32_t height, std::string& error)
+std::unique_ptr<NrdDenoiser> NrdDenoiser::Create(Rhi::Device& device, Kind kind, uint32_t width, uint32_t height, std::string& error)
 {
     const nrd::LibraryDesc* lib = nrd::GetLibraryDesc();
     if (lib == nullptr || lib->versionMajor != NRD_VERSION_MAJOR || lib->versionMinor != NRD_VERSION_MINOR)
@@ -92,9 +108,12 @@ std::unique_ptr<NrdDiffuse> NrdDiffuse::Create(Rhi::Device& device, uint32_t wid
         return nullptr;
     }
     auto impl = std::make_unique<Impl>(device);
+    impl->kind = kind;
     impl->width = width;
     impl->height = height;
-    const nrd::DenoiserDesc denoiser{kDiffuse, nrd::Denoiser::REBLUR_DIFFUSE};
+    const nrd::DenoiserDesc denoiser{kId, kind == Kind::Shadow            ? nrd::Denoiser::SIGMA_SHADOW
+                                          : kind == Kind::DiffuseSpecular ? nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR
+                                                                          : nrd::Denoiser::REBLUR_DIFFUSE};
     nrd::InstanceCreationDesc cd{};
     cd.denoisers = &denoiser;
     cd.denoisersNum = 1;
@@ -175,21 +194,40 @@ std::unique_ptr<NrdDiffuse> NrdDiffuse::Create(Rhi::Device& device, uint32_t wid
     impl->motion = MakeTexture(device, width, height, Rhi::Format::R16G16_FLOAT, "NRD motion");
     impl->normal_roughness = MakeTexture(device, width, height, Rhi::Format::R10G10B10A2_UNORM, "NRD normal and roughness");
     impl->view_z = MakeTexture(device, width, height, Rhi::Format::R32_FLOAT, "NRD view depth");
-    impl->radiance = MakeTexture(device, width, height, Rhi::Format::R16G16B16A16_FLOAT, "NRD diffuse radiance");
-    impl->output = MakeTexture(device, width, height, Rhi::Format::R16G16B16A16_FLOAT, "NRD denoised diffuse");
-    if (impl->motion == nullptr || impl->normal_roughness == nullptr || impl->view_z == nullptr || impl->radiance == nullptr ||
-        impl->output == nullptr)
+    bool made = impl->motion != nullptr && impl->normal_roughness != nullptr && impl->view_z != nullptr;
+    if (kind == Kind::Shadow)
+    {
+        impl->penumbra = MakeTexture(device, width, height, Rhi::Format::R16_FLOAT, "NRD penumbra");
+        impl->out_shadow = MakeTexture(device, width, height, Rhi::Format::R16_FLOAT, "NRD denoised shadow");
+        made = made && impl->penumbra != nullptr && impl->out_shadow != nullptr;
+    }
+    else
+    {
+        impl->radiance = MakeTexture(device, width, height, Rhi::Format::R16G16B16A16_FLOAT, "NRD diffuse radiance");
+        impl->out_diffuse = MakeTexture(device, width, height, Rhi::Format::R16G16B16A16_FLOAT, "NRD denoised diffuse");
+        made = made && impl->radiance != nullptr && impl->out_diffuse != nullptr;
+        if (kind == Kind::DiffuseSpecular)
+        {
+            impl->specular = MakeTexture(device, width, height, Rhi::Format::R16G16B16A16_FLOAT, "NRD specular radiance");
+            impl->out_specular = MakeTexture(device, width, height, Rhi::Format::R16G16B16A16_FLOAT, "NRD denoised specular");
+            made = made && impl->specular != nullptr && impl->out_specular != nullptr;
+        }
+    }
+    if (!made)
     {
         error = "NRD texture creation failed";
         return nullptr;
     }
-    impl->inputs = {impl->motion.get(), impl->normal_roughness.get(), impl->view_z.get(), impl->radiance.get()};
-    LOG_RT(INFO, "NRD %u.%u.%u: ReBLUR diffuse at %ux%u, %u pipelines, %u permanent and %u transient textures", lib->versionMajor,
-           lib->versionMinor, lib->versionBuild, width, height, id.pipelinesNum, id.permanentPoolSize, id.transientPoolSize);
-    return std::unique_ptr<NrdDiffuse>(new NrdDiffuse(std::move(impl)));
+    impl->inputs = {impl->motion.get(), impl->normal_roughness.get(), impl->view_z.get(), impl->radiance.get(), impl->specular.get(),
+                    impl->penumbra.get()};
+    impl->outputs = {impl->out_diffuse.get(), impl->out_specular.get(), impl->out_shadow.get()};
+    LOG_RT(INFO, "NRD %u.%u.%u: %s at %ux%u, %u pipelines, %u permanent and %u transient textures", lib->versionMajor,
+           lib->versionMinor, lib->versionBuild, KindName(kind), width, height, id.pipelinesNum, id.permanentPoolSize,
+           id.transientPoolSize);
+    return std::unique_ptr<NrdDenoiser>(new NrdDenoiser(std::move(impl)));
 }
 
-Rhi::Texture* NrdDiffuse::Denoise(const Frame& frame)
+const NrdDenoiser::Outputs* NrdDenoiser::Denoise(const Frame& frame)
 {
     Impl& m = *m_impl;
     if (m.failed)
@@ -202,8 +240,13 @@ Rhi::Texture* NrdDiffuse::Denoise(const Frame& frame)
     cs.motionVectorScale[0] = 1.0f;
     cs.motionVectorScale[1] = 1.0f;
     cs.motionVectorScale[2] = 0.0f;
-    cs.resourceSize[0] = cs.resourceSizePrev[0] = cs.rectSize[0] = cs.rectSizePrev[0] = uint16_t(m.width);
-    cs.resourceSize[1] = cs.resourceSizePrev[1] = cs.rectSize[1] = cs.rectSizePrev[1] = uint16_t(m.height);
+    const bool shadow = m.kind == Kind::Shadow;
+    const uint32_t rw = shadow && frame.rect_width != 0 ? std::min(frame.rect_width, m.width) : m.width;
+    const uint32_t rh = shadow && frame.rect_height != 0 ? std::min(frame.rect_height, m.height) : m.height;
+    cs.resourceSize[0] = cs.resourceSizePrev[0] = uint16_t(m.width);
+    cs.resourceSize[1] = cs.resourceSizePrev[1] = uint16_t(m.height);
+    cs.rectSize[0] = cs.rectSizePrev[0] = uint16_t(rw);
+    cs.rectSize[1] = cs.rectSizePrev[1] = uint16_t(rh);
     cs.denoisingRange = kRange;
     cs.frameIndex = m.frame_index++;
     cs.accumulationMode = !m.started ? nrd::AccumulationMode::CLEAR_AND_RESTART
@@ -214,17 +257,23 @@ Rhi::Texture* NrdDiffuse::Denoise(const Frame& frame)
     rs.hitDistanceParameters.A = kHitDistanceA;
     rs.hitDistanceParameters.B = kHitDistanceB;
     rs.hitDistanceParameters.C = kHitDistanceC;
+    // No stabilisation (history): one instance serves every light's rectangle in turn.
+    nrd::SigmaSettings ss{};
+    ss.maxStabilizedFrameNum = 0;
+    const void* settings = shadow ? static_cast<const void*>(&ss) : static_cast<const void*>(&rs);
     const nrd::DispatchDesc* dispatches = nullptr;
     uint32_t count = 0;
     if (nrd::SetCommonSettings(*m.instance, cs) != nrd::Result::SUCCESS ||
-        nrd::SetDenoiserSettings(*m.instance, kDiffuse, &rs) != nrd::Result::SUCCESS ||
-        nrd::GetComputeDispatches(*m.instance, &kDiffuse, 1, dispatches, count) != nrd::Result::SUCCESS)
+        nrd::SetDenoiserSettings(*m.instance, kId, settings) != nrd::Result::SUCCESS ||
+        nrd::GetComputeDispatches(*m.instance, &kId, 1, dispatches, count) != nrd::Result::SUCCESS)
     {
         LOG_RT(ERROR, "NRD: settings refused; the denoiser is off");
         m.failed = true;
         return nullptr;
     }
-    Rhi::ScopedMarker marker(m.device, "NRD ReBLUR: diffuse");
+    Rhi::ScopedMarker marker(m.device, m.kind == Kind::Shadow            ? "NRD SIGMA: shadow"
+                                       : m.kind == Kind::DiffuseSpecular ? "NRD ReBLUR: diffuse and specular"
+                                                                         : "NRD ReBLUR: diffuse");
     std::vector<Rhi::Texture*> textures, storage;
     for (uint32_t i = 0; i < count; i++)
     {
@@ -247,7 +296,11 @@ Rhi::Texture* NrdDiffuse::Denoise(const Frame& frame)
             case nrd::ResourceType::IN_NORMAL_ROUGHNESS: t = m.normal_roughness.get(); break;
             case nrd::ResourceType::IN_VIEWZ: t = m.view_z.get(); break;
             case nrd::ResourceType::IN_DIFF_RADIANCE_HITDIST: t = m.radiance.get(); break;
-            case nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST: t = m.output.get(); break;
+            case nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST: t = m.specular.get(); break;
+            case nrd::ResourceType::IN_PENUMBRA: t = m.penumbra.get(); break;
+            case nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST: t = m.out_diffuse.get(); break;
+            case nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST: t = m.out_specular.get(); break;
+            case nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY: t = m.out_shadow.get(); break;
             case nrd::ResourceType::TRANSIENT_POOL:
                 t = rd.indexInPool < m.transient.size() ? m.transient[rd.indexInPool].get() : nullptr;
                 break;
@@ -284,24 +337,24 @@ Rhi::Texture* NrdDiffuse::Denoise(const Frame& frame)
         Rhi::ScopedMarker pass(m.device, d.name != nullptr ? d.name : "NRD pass");
         m.device.DispatchFixed(*m.pipelines[d.pipelineIndex], b, d.gridWidth, d.gridHeight, 1);
     }
-    return m.output.get();
+    return &m.outputs;
 }
 
 #else // no NRD in this build
 
-struct NrdDiffuse::Impl
+struct NrdDenoiser::Impl
 {
     Inputs inputs;
 };
 
-std::unique_ptr<NrdDiffuse> NrdDiffuse::Create(Rhi::Device& device, uint32_t width, uint32_t height, std::string& error)
+std::unique_ptr<NrdDenoiser> NrdDenoiser::Create(Rhi::Device& device, Kind kind, uint32_t width, uint32_t height, std::string& error)
 {
-    (void)device, (void)width, (void)height;
+    (void)device, (void)kind, (void)width, (void)height;
     error = "this build has no NRD (py tools/fetch_sdks.py, then configure again)";
     return nullptr;
 }
 
-Rhi::Texture* NrdDiffuse::Denoise(const Frame& frame)
+const NrdDenoiser::Outputs* NrdDenoiser::Denoise(const Frame& frame)
 {
     (void)frame;
     return nullptr; // VERIFIED_NOOP: never reached (Create fails without NRD)
@@ -309,10 +362,19 @@ Rhi::Texture* NrdDiffuse::Denoise(const Frame& frame)
 
 #endif
 
-NrdDiffuse::NrdDiffuse(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
-NrdDiffuse::~NrdDiffuse() = default;
+NrdDenoiser::NrdDenoiser(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
+NrdDenoiser::~NrdDenoiser() = default;
 
-uint32_t NrdDiffuse::Width() const
+NrdDenoiser::Kind NrdDenoiser::GetKind() const
+{
+#if CONDEMNED_HAS_NRD
+    return m_impl->kind;
+#else
+    return Kind::Diffuse;
+#endif
+}
+
+uint32_t NrdDenoiser::Width() const
 {
 #if CONDEMNED_HAS_NRD
     return m_impl->width;
@@ -321,7 +383,7 @@ uint32_t NrdDiffuse::Width() const
 #endif
 }
 
-uint32_t NrdDiffuse::Height() const
+uint32_t NrdDenoiser::Height() const
 {
 #if CONDEMNED_HAS_NRD
     return m_impl->height;
@@ -330,7 +392,7 @@ uint32_t NrdDiffuse::Height() const
 #endif
 }
 
-const NrdDiffuse::Inputs& NrdDiffuse::GetInputs() const
+const NrdDenoiser::Inputs& NrdDenoiser::GetInputs() const
 {
     return m_impl->inputs;
 }
