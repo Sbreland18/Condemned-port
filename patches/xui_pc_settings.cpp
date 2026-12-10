@@ -93,7 +93,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 41> g_rows = {{
+    std::array<Row, 42> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -101,6 +101,7 @@ namespace
         {kPcPage, "PC_BackgroundFps", "BackgroundFrameRate", true, {}},
         {kPcPage, "PC_HDR", "HDR", false, {}},
         {kPcPage, "PC_Aspect", "AspectRatio", true, {}},
+        {kPcPage, "PC_Vulkan", "Backend", false, {}}, // read at the next start (runtime/gpu/presenter.cpp)
         {kPcPage, "PC_PerfOverlay", "PerformanceOverlay", false, {}},
         {kEffectsPage, "FX_Upscaler", "Upscaler", true, {}},
         {kEffectsPage, "FX_UpscalerMode", "UpscalerMode", true, {}},
@@ -308,6 +309,8 @@ namespace
             return c.direct_storage;
         if (strcmp(row.setting, "RtPathTracing") == 0)
             return c.rt_path_tracing;
+        if (strcmp(row.setting, "Backend") == 0)
+            return c.backend == Port::Config::GraphicsBackend::Vulkan;
         return c.hdr;
     }
 
@@ -409,6 +412,8 @@ namespace
         bool ok = true;
         if (row.page == kInputPage)
             ok = Port::SetOwnedSetting(row.setting, row.list ? row.choices[size_t(value)].value : value ? "on" : "off");
+        else if (strcmp(row.setting, "Backend") == 0) // a checkbox: Vulkan, or the default D3D12
+            ok = Port::SetConfigValue(row.setting, value ? "vulkan" : "d3d12");
         else if (!row.list)
         {
             ok = Port::SetConfigValue(row.setting, value ? "on" : "off");

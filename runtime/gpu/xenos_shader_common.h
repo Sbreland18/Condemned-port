@@ -10,6 +10,10 @@
 //   t0 space0-2, s0 space3            bindless 2D / 3D / cube textures and samplers
 //   t0-t2 space5, b5 space4            ray-traced reflections (Rhi::RasterRayBindings), in pixel
 //                                     shaders compiled for shader model 6.5 only
+// Compiled for Vulkan (SPIR-V, runtime/gpu/vulkan/, docs/phase6-vulkan.md), XenosRecomp's
+// output takes its __spirv__ branch: the three constant blocks are read through their buffer
+// addresses (g_PushConstants, below), the rest is as above (DXC: register(xN, spaceM) -> set M,
+// binding N).
 
 constexpr char kXenosShaderCommon[] = R"HLSL(
 #define SPEC_CONSTANT_R11G11B10_NORMAL (1 << 0)
@@ -33,6 +37,27 @@ constexpr char kXenosShaderCommon[] = R"HLSL(
     uint g_VteFlags : packoffset(c17.z); \
     float4 g_NdcScale : packoffset(c18); \
     float4 g_NdcOffset : packoffset(c19);
+
+#ifdef __spirv__
+// The constant blocks' buffer addresses, pushed for each draw (XenosRecomp's SPIR-V branch reads
+// C[] and the s0-s15 indices through them); the c16-c19 values at DEFINE_SHARED_CONSTANTS's
+// offsets.
+struct PushConstants
+{
+    uint64_t VertexShaderConstants;
+    uint64_t PixelShaderConstants;
+    uint64_t SharedConstants;
+};
+[[vk::push_constant]] ConstantBuffer<PushConstants> g_PushConstants;
+#define g_Booleans vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 256)
+#define g_SwappedTexcoords vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 260)
+#define g_HalfPixelOffset vk::RawBufferLoad<float2>(g_PushConstants.SharedConstants + 264)
+#define g_AlphaThreshold vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + 272)
+#define g_SpecConstantsValue vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 276)
+#define g_VteFlags vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 280)
+#define g_NdcScale vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 288, 16)
+#define g_NdcOffset vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 304, 16)
+#endif
 
 #define g_SpecConstants() g_SpecConstantsValue
 

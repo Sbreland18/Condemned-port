@@ -6,6 +6,15 @@
 // D3D12 backend's spaces (xenos_shader_common.h: bindless textures t0 space0-2, samplers s0
 // space3, constant blocks b0-b3 space4) become sets 0-4. Constant buffers keep D3D12's packing
 // (-fvk-use-dx-layout), so the constant data the renderer writes is the same for both backends.
+// SV_Position.w in pixel shaders is w, as in D3D (-fvk-use-dx-position-w).
+//
+// Stage interface: D3D links the vertex shader's outputs to the pixel shader's inputs, and the
+// input layout to the vertex shader's inputs, by semantic; Vulkan by location, which DXC numbers
+// in declaration order. So vertex and pixel shaders are compiled with their semantics
+// (-fspv-reflect), and LinkBySemantic gives every non-system input and output the location of
+// its semantic (TEXCOORDn: n; COLORn: 24 + n), then removes the semantics (and the extensions
+// that carry them), which drivers need not know. CreatePipeline then places vertex element
+// TEXCOORDn at location n.
 
 #include "vulkan_common.h"
 #include "log.h"
@@ -14,7 +23,10 @@
 #include <dxcapi.h>
 #include <wrl/client.h>
 
+#include <cctype>
+#include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 using Microsoft::WRL::ComPtr;
 
@@ -50,6 +62,107 @@ namespace
         }
         return true;
     }
+
+    std::string LiteralString(const std::vector<uint32_t>& words, size_t first, size_t count)
+    {
+        std::string s;
+        for (size_t i = first; i < first + count; ++i)
+            for (int b = 0; b < 4; ++b)
+            {
+                const char c = char((words[i] >> (8 * b)) & 0xFF);
+                if (c == '\0')
+                    return s;
+                s += c;
+            }
+        return s;
+    }
+
+    // SPIR-V opcodes and decorations used below (SPIR-V 1.6 specification).
+    constexpr uint32_t kOpExtension = 10, kOpVariable = 59, kOpDecorate = 71, kOpDecorateId = 332,
+                       kOpDecorateString = 5632, kOpMemberDecorateString = 5633;
+    constexpr uint32_t kDecorationLocation = 30, kDecorationCounterBuffer = 5634, kDecorationUserSemantic = 5635,
+                       kDecorationUserType = 5636;
+    constexpr uint32_t kStorageInput = 1, kStorageOutput = 3;
+
+    bool LinkBySemantic(std::vector<uint8_t>& spirv, std::string& error)
+    {
+        if (spirv.size() % 4 != 0 || spirv.size() < 20)
+        {
+            error = "SPIR-V output of an odd size";
+            return false;
+        }
+        std::vector<uint32_t> words(spirv.size() / 4);
+        std::memcpy(words.data(), spirv.data(), spirv.size());
+        if (words[0] != 0x07230203u)
+        {
+            error = "not SPIR-V (magic number)";
+            return false;
+        }
+        std::unordered_map<uint32_t, std::string> semantics;
+        std::unordered_map<uint32_t, uint32_t> storage;
+        std::unordered_map<uint32_t, size_t> location_word; // id -> its Location literal in out
+        std::vector<uint32_t> out(words.begin(), words.begin() + 5);
+        for (size_t i = 5; i < words.size();)
+        {
+            const uint32_t count = words[i] >> 16, op = words[i] & 0xFFFF;
+            if (count == 0 || i + count > words.size())
+            {
+                error = "malformed SPIR-V instruction";
+                return false;
+            }
+            bool drop = false;
+            if (op == kOpExtension)
+            {
+                const std::string name = LiteralString(words, i + 1, count - 1);
+                drop = name == "SPV_GOOGLE_hlsl_functionality1" || name == "SPV_GOOGLE_user_type";
+            }
+            else if (op == kOpDecorateString && count >= 3)
+            {
+                if (words[i + 2] == kDecorationUserSemantic)
+                    semantics[words[i + 1]] = LiteralString(words, i + 3, count - 3);
+                drop = words[i + 2] == kDecorationUserSemantic || words[i + 2] == kDecorationUserType;
+            }
+            else if (op == kOpMemberDecorateString && count >= 4)
+                drop = words[i + 3] == kDecorationUserSemantic || words[i + 3] == kDecorationUserType;
+            else if (op == kOpDecorateId && count >= 3)
+                drop = words[i + 2] == kDecorationCounterBuffer;
+            else if (op == kOpDecorate && count >= 4 && words[i + 2] == kDecorationLocation)
+                location_word[words[i + 1]] = out.size() + 3;
+            else if (op == kOpVariable && count >= 4)
+                storage[words[i + 2]] = words[i + 3];
+            if (!drop)
+                out.insert(out.end(), words.begin() + std::ptrdiff_t(i), words.begin() + std::ptrdiff_t(i + count));
+            i += count;
+        }
+        for (const auto& [id, word] : location_word)
+        {
+            const auto st = storage.find(id);
+            const auto se = semantics.find(id);
+            if (st == storage.end() || (st->second != kStorageInput && st->second != kStorageOutput) || se == semantics.end())
+                continue;
+            std::string name = se->second;
+            for (char& c : name)
+                c = char(std::toupper(static_cast<unsigned char>(c)));
+            if (name.rfind("SV_", 0) == 0)
+                continue;
+            size_t digits = name.size();
+            while (digits > 0 && std::isdigit(static_cast<unsigned char>(name[digits - 1])))
+                --digits;
+            const uint32_t index = digits < name.size() ? uint32_t(std::stoul(name.substr(digits))) : 0;
+            name.resize(digits);
+            if (name == "TEXCOORD" && index < 24)
+                out[word] = index;
+            else if (name == "COLOR" && index < 4)
+                out[word] = 24 + index;
+            else
+            {
+                error = "semantic " + se->second + " has no Vulkan location (vulkan_shader_compiler.cpp)";
+                return false;
+            }
+        }
+        spirv.assign(reinterpret_cast<const uint8_t*>(out.data()), reinterpret_cast<const uint8_t*>(out.data() + out.size()));
+        return true;
+    }
 }
 
 bool Rhi::Vulkan::CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& spirv, std::string& error)
@@ -60,21 +173,37 @@ bool Rhi::Vulkan::CompileSpirv(const std::string& hlsl, const wchar_t* profile, 
         error = "no shader compiler";
         return false;
     }
+    // XenosRecomp gives some vertex inputs fixed [[vk::location(n)]] attributes (UnleashedRecomp's
+    // table, only for the usages it lists; DXC refuses a shader where only some inputs have
+    // one). Locations are assigned from the semantics instead (LinkBySemantic, after the
+    // compile), so the attributes are dropped here.
+    std::string text = hlsl;
+    for (size_t at = text.find("[[vk::location("); at != std::string::npos; at = text.find("[[vk::location(", at))
+    {
+        const size_t end = text.find(")]]", at);
+        if (end == std::string::npos)
+            break;
+        text.erase(at, end + 3 - at);
+    }
     DxcBuffer source{};
-    source.Ptr = hlsl.data();
-    source.Size = hlsl.size();
+    source.Ptr = text.data();
+    source.Size = text.size();
     source.Encoding = DXC_CP_UTF8;
     const std::wstring target = std::wstring(L"-T ") + profile;
-    const wchar_t* args[] = {
+    const bool graphics = profile[0] == L'v' || profile[0] == L'p';
+    std::vector<const wchar_t*> args = {
         target.c_str(),
         L"-HV 2021",
         L"-spirv",
         L"-fspv-target-env=vulkan1.3",
         L"-fvk-use-dx-layout",
+        L"-fvk-use-dx-position-w",
         L"-Wno-ignored-attributes",
     }; // (-Qstrip_reflect and -Qstrip_debug are D3D-only: SPIR-V output carries no reflection blob)
+    if (graphics)
+        args.push_back(L"-fspv-reflect"); // the semantics, for LinkBySemantic
     ComPtr<IDxcResult> result;
-    if (FAILED(t_compiler->Compile(&source, args, UINT(std::size(args)), nullptr, IID_PPV_ARGS(&result))))
+    if (FAILED(t_compiler->Compile(&source, args.data(), UINT(args.size()), nullptr, IID_PPV_ARGS(&result))))
     {
         error = "IDxcCompiler3::Compile failed";
         return false;
@@ -98,5 +227,5 @@ bool Rhi::Vulkan::CompileSpirv(const std::string& hlsl, const wchar_t* profile, 
     }
     const auto* p = static_cast<const uint8_t*>(object->GetBufferPointer());
     spirv.assign(p, p + object->GetBufferSize());
-    return true;
+    return !graphics || LinkBySemantic(spirv, error);
 }

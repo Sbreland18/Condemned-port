@@ -136,7 +136,8 @@ cbuffer PreviousVertexConstants : register(b3, space4)
             out = e.prefix;
             out += "void xenosMainCurrent(" + e.params + ")\n{" + e.body + "\n";
             out += kPreviousBlock;
-            out += "\n#ifndef __spirv__\n#undef C\n#define C(INDEX) select((INDEX) < 256, g_PreviousConstants[min(INDEX, 255)], 0.0)\n#endif\n";
+            // Both branches of XenosRecomp's output (D3D12 and SPIR-V) read the constants through C(INDEX).
+            out += "\n#undef C\n#define C(INDEX) select((INDEX) < 256, g_PreviousConstants[min(INDEX, 255)], 0.0)\n";
             out += "void xenosMainPrevious(" + e.params + ")\n{" + e.body + "\n";
             out += "#ifndef __spirv__\n[shader(\"vertex\")]\n#endif\n";
             out += "void main(" + e.params + ",\n\tout float4 oMotionCurrent : TEXCOORD16,\n\tout float4 oMotionPrevious : TEXCOORD17)\n{\n";

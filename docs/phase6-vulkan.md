@@ -14,7 +14,7 @@ D3D12 stays the default and must keep working. `ctest` stays green.
 |---|---|
 | 0. RHI audit, `Backend` switch, backend skeleton, this plan | Done |
 | 1. Device, swap chain, a cleared window | Done (see "Verification of milestone 1") |
-| 2. Raster: textures, buffers, pipelines, the title's shaders as SPIR-V | — |
+| 2. Raster: textures, buffers, pipelines, the title's shaders as SPIR-V | Done (see "Verification of milestone 2") |
 | 3. Present pass, HDR10, ImGui overlay, PIX-style markers | — |
 | 4. Compute, ray queries, acceleration structures, stream output (Phase 5 on Vulkan) | — |
 | 5. Pipeline cache, upscalers and low latency where their SDKs have Vulkan | — |
@@ -29,12 +29,18 @@ With `vulkan`, `presenter.cpp` asks for a Vulkan device first. If that fails, it
 creates the D3D12 device. A build without the Vulkan headers (`tools/fetch_sdks.py` not run)
 has only the entry point, which logs that, and the game runs on D3D12.
 
-Since milestone 1 the Vulkan device starts, but it does not draw yet: the window stays black
-(the title's frames are skipped, logged once), so `Backend = vulkan` is for development only.
+Since milestone 2 the Vulkan backend draws the menus and the levels as D3D12 does. What it
+does not have yet (logged where it applies): HDR10 output (the swap chain is SDR), the ray-traced
+effects and the upscalers (they stay off, as on a GPU without them), `--capture-output`, the
+overlay, and a shader disk cache.
 
-**No PC Settings row yet.** Choosing Vulkan in the menu would give a black window. The row
-comes with milestone 2, when Vulkan draws the game, as "Graphics API (restart)" on the Graphics
-page.
+**PC Settings row:** "Vulkan API (restart)", a checkbox on the PC Settings page
+(`patches/xui_pc_settings.cpp`, `tools/xui_mod.py`). Ticked writes `Backend = vulkan`, unticked
+`Backend = d3d12`; it applies at the next start. It is on the PC Settings page rather than
+Graphics because a choice list takes two lines and every page was full. For it, pages with more
+than 13 lines now have their lines slightly closer together (`make_pc_scene`). Before, the 14th
+line of the Graphics and Ray tracing pages (Photo Mode, and the "Applied at the next start"
+note) overlapped the select / back hints.
 
 ## RHI audit: D3D12 assumptions outside `runtime/gpu/d3d12/`
 
@@ -73,11 +79,10 @@ callers):
 - **Constants in the title's shaders.** XenosRecomp's output has a SPIR-V branch
   (`#ifdef __spirv__`) that reads the vertex, pixel and shared constants through a push-constant
   block of buffer addresses (`g_PushConstants`, `vk::RawBufferLoad`), and `g_SwappedTexcoords`
-  from it, as UnleashedRecomp's Vulkan backend does. `xenos_shader_common.h` defines those only
-  for D3D12 so far: milestone 2 adds the SPIR-V side (buffer device address, core in 1.2), with
-  the constants in the frame's upload memory. Until then all 27 title shaders of a menu run fail
-  to compile for SPIR-V on these two names (logged), which costs nothing because no pipeline is
-  made from them yet.
+  from it, as UnleashedRecomp's Vulkan backend does. Since milestone 2 `xenos_shader_common.h`
+  has the SPIR-V side too (the push-constant block, and the c16-c19 shared values read from
+  their D3D offsets), and the Vulkan backend pushes the blocks' buffer addresses with each draw
+  (buffer device address, core in 1.2).
 - **Swizzles per texture view** (`Swizzle`): `VkComponentMapping` on the image view.
 - **`D32_FLOAT_S8` depth-stencil, BC1/2/3/5/7:** all core Vulkan formats.
 - **Stream output** (`CreateStreamOutputBuffer` / `SetStreamOutput`, the ray-tracing scene
@@ -209,6 +214,60 @@ the headers).
 - **Logged, for milestone 2:** `CreatePipeline` (returns nullptr, so the renderer skips its
   draws), `TextureIndex` / `SamplerIndex` (return 0, the black texture), a draw without a
   pipeline. Each is logged once. `CaptureNextPresent` is logged as milestone 3.
+
+## Milestone 2: what the backend does
+
+- **Device features** (all required, logged by name when missing): descriptor indexing with
+  update-after-bind and partially bound arrays, buffer device address, scalar block layout,
+  64-bit integers in shaders, independent blending, demote-to-helper (HLSL `discard`);
+  `VK_KHR_maintenance5` when present (point size).
+- **Bindings:** one pipeline layout for every raster pipeline. Sets 0-2 are the bindless 2D, 3D
+  and cube views (one index space for the three, as D3D12's one heap; up to 65,536); set 3 the
+  samplers (256); set 4 the four constant blocks as dynamic uniform buffers, one set per upload
+  chunk. Push constants: the vertex, pixel and shared blocks' buffer addresses. Index 0 holds
+  opaque black 2D, 3D and cube textures and a point-clamp sampler.
+- **Shaders:** XenosRecomp's DXC to SPIR-V 1.6 for Vulkan 1.3 (`-fvk-use-dx-layout`,
+  `-fvk-use-dx-position-w`), shader model 6.0 (no ray queries in raster shaders until
+  milestone 4). Stage inputs and outputs are linked by semantic, as D3D12 links them:
+  `vulkan_shader_compiler.cpp` gives TEXCOORDn location n and COLORn location 24 + n, after
+  dropping XenosRecomp's `[[vk::location]]` attributes (UnleashedRecomp's table, which covers
+  only some inputs and made one shader fail).
+- **Pipelines** from `PipelineDesc`: vertex input (TEXCOORDn at location n, strides set with the
+  buffers), blending, depth-stencil, cull and winding, dynamic rendering formats. The viewport
+  is flipped (negative height), so the image and the winding are D3D's.
+- **Draws:** a rendering scope stays open while the targets stay the same and no texture needs
+  a barrier. Sampled textures move to a read-only layout before the draw, except the current
+  targets (as D3D12's pending views). The constant blocks are bound with dynamic offsets.
+- **As the D3D12 backend:** a copy within one texture is skipped and copies are clipped to both
+  textures; clears of textures that are not render targets (or depth-stencil) do nothing; a
+  draw with an empty scissor rectangle or no target is skipped.
+- **Logged, for later milestones:** stream-output pipelines (the ray-tracing scene capture,
+  milestone 4), HDR10 and `--capture-output` (milestone 3). The startup shader prebuild counts
+  every shader as "already cached" on Vulkan: it has no disk cache yet (milestone 5), so
+  nothing is compiled ahead and shaders compile when first drawn.
+
+## Verification of milestone 2
+
+All runs used a scratch config and save folder (`mousetest2.ps1`), never the player's own.
+
+- **Build:** clean, with no new warnings (`build\b404.log`).
+- **Level 1 on Vulkan** (`Backend = vulkan --gpu-validation`, New Game into the alley, 215 s):
+  87 shaders compiled, **0 failed**; **0 validation messages** (`build\vkg2.log`).
+- **GPU-assisted validation** (`--gpu-based-validation`, which checks the bindless indices and
+  image layouts at draw time): 0 messages apart from the layer's own notices that it adjusts
+  settings (`build\vkgav.log`).
+- **Same picture as D3D12.** The first comparison looked darker on Vulkan everywhere, HUD
+  included. The cause: the scratch config has `HDR = on`, so D3D12 presented HDR10 at 240-nit
+  paper white while Vulkan presents SDR. With `HDR = off` on D3D12 (`build\dxg5.log`, debug layer
+  clean), screenshots of the same moment 120 s into the level: mean brightness of the whole
+  frame 29.73 (Vulkan) and 29.85 (D3D12), health bar 40.4 and 40.4, the left wall 18.07 and
+  18.09. At 175 s they differ only where the police light flashes, which is not in step.
+- **Menus on Vulkan:** title, main menu, Options, PC Settings, Graphics and Ray tracing pages
+  drawn as on D3D12 (screenshots).
+- **The row:** with `Backend = vulkan` the box shows ticked; Enter on it logged
+  "PC Settings: PC_Vulkan -> off" and the scratch `graphics.ini` then said `Backend = d3d12`.
+- **ctest:** 9 of 9.
+- **Not checked yet:** resizing and minimizing on Vulkan, `ReadTexture`, AMD and Intel GPUs.
 
 ## Verification of milestone 1
 

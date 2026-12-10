@@ -601,12 +601,13 @@ PC_ROWS = [
     ('PC_BackgroundFps', 'list', 'Background frame rate'),
     ('PC_HDR', 'check', 'HDR output (restart)'),
     ('PC_Aspect', 'list', 'Aspect ratio (restart)'),
+    ('PC_Vulkan', 'check', 'Vulkan API (restart)'),
     ('PC_PerfOverlay', 'check', 'Performance overlay'),
     ('PC_Effects', 'button', 'Graphics', FX_SCENE),
     ('PC_RayTracing', 'button_right', 'Ray tracing', RT_SCENE),
     ('PC_Controls', 'button', 'Controls & Audio', IN_SCENE),
 ]
-# No room for a footnote below the rows: the two settings that apply at the next start say so.
+# No room for a footnote below the rows: the settings that apply at the next start say so.
 PC_NOTE = None
 # The Graphics page (PC Settings > Graphics, frontEnd_PCFx.xur): the upscaler, then the game's
 # own effects, each on or off (patches/post_fx.cpp).
@@ -747,8 +748,11 @@ def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note
     bpx, bpy, bpz = vec(button_proto, 'Pivot')
     # One line per checkbox; a choice list takes two: its label, then the chooser where the
     # Options page has Difficulty's (the notepad is too narrow for both on one line).
-    # Lines are 34 units apart, as on the Options page.
-    y, step = 165.0, 34.0
+    # Lines are 34 units apart, as on the Options page, which leaves room for 13 above the
+    # select / back hints; a page with more lines (a note is one) has them closer together, so
+    # that the last stays above the hints.
+    lines = sum({'list': 2, 'button_right': 0}.get(r[1], 1) for r in row_defs) + (1 if note_text else 0)
+    y, step = 165.0, min(34.0, 34.0 * 12 / max(lines - 1, 1))
     rows = []
     ids = [r[0] for r in row_defs]
     kinds = [r[1] for r in row_defs]
