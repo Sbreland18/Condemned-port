@@ -343,6 +343,12 @@ void AchievementList::Build(uint64_t now_ns)
     const float m = 28.0f * scale;
     float y = p0.y + m;
     dl->AddText(mono, 14.0f * scale, ImVec2(p0.x + m, y), Rgb(kAsh, 1), "CASE FILE // SCU EVIDENCE LOCKER");
+    {
+        // Where else it opens from, so the shortcut is learnt.
+        const char* hint = "OPEN ANY TIME: F4  /  BACK + L3";
+        const ImVec2 hs = mono->CalcTextSizeA(14.0f * scale, FLT_MAX, 0, hint);
+        dl->AddText(mono, 14.0f * scale, ImVec2(p1.x - m - hs.x, y), Rgb(kCyan, 0.85f), hint);
+    }
     y += 24.0f * scale;
     const char* tab = "ACHIEVEMENTS";
     const float tab_size = 30.0f * scale;
@@ -435,7 +441,7 @@ void AchievementList::Build(uint64_t now_ns)
         dl->AddRectFilled(ImVec2(p1.x - m * 0.5f - 2 * scale, bar0), ImVec2(p1.x - m * 0.5f + 2 * scale, bar1), Rgb(kCyan, 0.9f));
     }
     dl->AddText(mono, 13.0f * scale, ImVec2(p0.x + m, p1.y - footer + 8 * scale), Rgb(kAsh, 0.9f),
-                "UP/DOWN  D-PAD  WHEEL: SELECT    PGUP/PGDN  LB/RB: PAGE    F4  ESC  B: CLOSE");
+                "UP/DOWN  D-PAD  WHEEL: SELECT    PGUP/PGDN  LB/RB: PAGE    F4  ESC  B  RIGHT CLICK: CLOSE");
     dl->PopClipRect();
     dl->AddRect(p0, p1, Rgb(kCyan, 0.45f), 2.0f * scale, 0, 1.0f * scale);
 }

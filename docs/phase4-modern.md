@@ -1654,3 +1654,34 @@ Scratch config and save folders; RTX 3080 Ti, window 1728x720:
 calls the same unlock as the XGI message. The message's layout is from the title's sender
 (above), but no chapter was finished in these runs. Also not checked: the chime by ear (it was
 mixed, but no recording was made), and a 4K or ultrawide window.
+
+### Pause menu: Achievements button, and PC Settings from the pause menu
+
+- **Achievements on the pause menu.** `tools/xui_mod.py` now also edits `inGameMenu.xur`. It adds
+  an "Achievements" row after Options: a plain XuiNavButton cloned from Options, without its
+  PressPath and class. The page had no room for an eighth row at the original spacing of about
+  60 units, so the eight rows now sit 55.7 units apart from 186 to 576. Each row's Pivot moves
+  with its Position, so the rows keep their tilt. Up/Down links are rewired.
+  `patches/xui_pc_settings.cpp` finds the button when the scene is created. When the button
+  reports a press (notification 14, action 1, data+4 = the button), it opens the overlay list
+  and marks the message handled. Closing the list (F4, Escape, B, right click or the mouse's
+  back button) leaves the pause menu as it was, with the focus still on Achievements. The list
+  header now reads "OPEN ANY TIME: F4 / BACK + L3", so players learn the shortcut.
+- **PC Settings from the pause menu.** The pause menu's Options opens the same
+  `frontEnd_Options.xur` as the main menu, so it has the same PC Settings row and all five pages.
+  Nothing needed adding. Settings that only apply at the next start say so on their row or
+  page, as on the main menu: HDR output, Aspect ratio and Vulkan API are labelled "(restart)",
+  and the Ray Tracing page says "Applied at the next start." Everything else applies at once and
+  was already built to change mid-game.
+
+Checked in the first level (scratch save and config):
+- `Pause menu: Achievements pressed` / `Achievement list: open`. Escape closed the list
+  (screenshot: pause menu, Achievements focused). Right click closed it too. A second Escape
+  resumed the game.
+- From pause > Options > PC Settings, each page opened with all its rows: PC 9/9, Graphics
+  11/11, Ray Tracing 13/13, Controls & Audio 8/8, Accessibility 5/5. Performance overlay was
+  switched on mid-game and showed at once.
+- The keyboard's accept key is Space (bound to A); Return is Start, which resumes the game, as
+  on the console.
+- **Not checked:** a physical gamepad. The button goes through the same XUI press as A. B,
+  Back + L3 and the d-pad use the code checked with keys.

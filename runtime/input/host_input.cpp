@@ -239,6 +239,11 @@ void HostInput::HandleEvent(const SDL_Event& e)
             m_mouse_dx += e.motion.xrel, m_mouse_dy += e.motion.yrel;
         return;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (Port::AchievementList::IsOpen() && (e.button.button == SDL_BUTTON_RIGHT || e.button.button == SDL_BUTTON_X1))
+        {
+            Port::AchievementList::RequestToggle(); // right click or the mouse's back button closes it
+            return;
+        }
         if (!m_captured && e.button.button == SDL_BUTTON_LEFT)
             SetMouseCaptured(true); // the capturing click is not passed on
         return;

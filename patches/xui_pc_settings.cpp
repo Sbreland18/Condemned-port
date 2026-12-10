@@ -27,6 +27,12 @@
 //     selection) and the setting goes through Port::SetConfigValue, which applies it and
 //     saves graphics.ini. Left / right on a list (2022) are handled here too (see below).
 //
+// The pause menu (inGameMenu.xur) also gets an "Achievements" button from tools/xui_mod.py: a
+// plain XuiNavButton with no scene to open. Its press arrives here as notification 14 with
+// action 1 and data+4 = the button, as a checkbox's does; it opens the overlay's achievement
+// list (runtime/kernel/achievement_list.h). The pause menu stays underneath and has the
+// focus again when the list closes.
+//
 // Message numbers and layouts are the ones the title's own option scene uses (OptionsScene,
 // sub_828EE430 / sub_829A4F70 / sub_829A3438, and the helpers they call: sub_829A2B88 2000,
 // sub_829A2BC0 2001, sub_829A2C10 2007, sub_829A2C48 2008, sub_829A2D20 2011, sub_829A2D70
@@ -39,6 +45,7 @@
 
 #include "guest_memory.h"
 #include "log.h"
+#include "achievement_list.h"
 #include "port_config.h"
 
 #include <ppc_recomp_shared.h>
@@ -498,8 +505,22 @@ namespace
     }
 }
 
+namespace
+{
+    uint32_t g_pause_menu = 0;         // inGameMenu.xur's scene, the last one created
+    uint32_t g_achievements_button = 0; // its Achievements button
+} // namespace
+
 void XuiPcSettingsSceneCreated(const std::string& file, uint32_t scene, PPCContext& ctx, uint8_t* base)
 {
+    if (_stricmp(file.c_str(), "inGameMenu.xur") == 0)
+    {
+        g_pause_menu = scene;
+        g_achievements_button = Scratch{ctx, base}.ChildById(scene, "Achievements");
+        if (g_achievements_button == 0)
+            LOG_PATCH(WARN, "Pause menu: no Achievements button (menu package not rebuilt?)");
+        return;
+    }
     int page = 0;
     while (page < kPageCount && _stricmp(file.c_str(), kPageFiles[page]) != 0)
         page++;
@@ -546,6 +567,19 @@ PPC_FUNC(sub_82C86090)
     const uint32_t handle = ctx.r3.u32, msg = ctx.r4.u32;
     if (msg != 0)
         XuiMenuMessage(handle, PPC_LOAD_U32(msg + 4));
+    if (msg != 0 && g_achievements_button != 0 && handle == g_pause_menu && PPC_LOAD_U32(msg + 4) == kNotify)
+    {
+        const uint32_t data = PPC_LOAD_U32(msg + 16);
+        if (data != 0 && PPC_LOAD_U32(data) == kNotifyPress && PPC_LOAD_U32(data + 4) == g_achievements_button)
+        {
+            LOG_PATCH(INFO, "Pause menu: Achievements pressed");
+            if (!Port::AchievementList::IsOpen())
+                Port::AchievementList::RequestToggle();
+            PPC_STORE_U32(msg + 8, 1); // handled: the title's pause scene has nothing to do
+            ctx.r3.u64 = 0;
+            return;
+        }
+    }
     if (msg == 0 || std::all_of(g_scenes.begin(), g_scenes.end(), [](uint32_t s) { return s == 0; }))
     {
         __imp__sub_82C86090(ctx, base);

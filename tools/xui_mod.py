@@ -724,6 +724,59 @@ def edit_options(scene):
     return scene
 
 
+PAUSE_SCENE = 'inGameMenu.xur'
+# The pause menu's buttons top to bottom, with the new Achievements button after Options.
+PAUSE_ORDER = ['XuiNavButton3', 'XuiNavButton7', 'SaveGameButton', 'LoadGameButton', 'XuiNavButton4',
+               'Achievements', 'XuiNavButton2', 'XuiNavButton8']
+
+
+def edit_pause(scene):
+    """inGameMenu.xur (the pause menu): an "Achievements" button after Options, which opens the
+    overlay's achievement list (patches/xui_pc_settings.cpp). The page has no room for an eighth
+    row at the original spacing (about 60 units), so the eight rows are spread over 186..576
+    (55.7 apart), which keeps them on the notepad. Each button turns about a point (Position +
+    Pivot); moving both by the same amount keeps that turn."""
+    ed = Editor(scene)
+    sc = ed.find(scene.root, 'XuiScene1')
+    if ed.find(sc, 'Achievements') is not None:
+        raise ValueError('inGameMenu.xur already has the Achievements button')
+    vect = scene.section('VECT')
+
+    def vec(el, name):
+        return struct.unpack('>3f', vect[ed.get(el, name) * 12:][:12])
+
+    options, forensic = ed.find(sc, 'XuiNavButton4'), ed.find(sc, 'XuiNavButton2')
+    old = {}
+    for bid in PAUSE_ORDER:
+        if bid != 'Achievements':
+            el = ed.find(sc, bid)
+            old[bid] = (el, vec(el, 'Position'), vec(el, 'Pivot'))
+    button = ed.clone(options, 'Achievements')
+    ed.set(button, 'Text', 'Achievements')
+    # A plain XuiNavButton: no scene to open and no class of the title's (its NavButton class
+    # opens PressPath); the press is handled in patches/xui_pc_settings.cpp.
+    ed.remove(button, 'PressPath')
+    ed.remove(button, 'ClassOverride')
+    ox = old['XuiNavButton4'][1][0]
+    fx = old['XuiNavButton2'][1][0]
+    old['Achievements'] = (button, ((ox + fx) / 2, 0.0, 0.0), old['XuiNavButton4'][2])
+    first, last = 186.108, 576.0
+    step = (last - first) / (len(PAUSE_ORDER) - 1)
+    for k, bid in enumerate(PAUSE_ORDER):
+        el, (x, y, z), (px, py, pz) = old[bid]
+        if bid == 'Achievements':
+            y, py = old['XuiNavButton4'][1][1], old['XuiNavButton4'][2][1]  # turn as Options does
+        ny = first + step * k
+        ed.set(el, 'Position', (x, ny, z))
+        ed.set(el, 'Pivot', (px, py - (ny - y), pz))
+    ed.set(options, 'NavDown', 'Achievements')
+    ed.set(forensic, 'NavUp', 'Achievements')
+    ed.set(button, 'NavUp', 'XuiNavButton4')
+    ed.set(button, 'NavDown', 'XuiNavButton2')
+    sc['children'].insert(sc['children'].index(forensic), button)
+    return scene
+
+
 def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note_text=PC_NOTE):
     """frontEnd_PC.xur (or, with FX_ROWS, the Effects page), built from the Options scene so
     that it has its look: the same backdrop, title, row label, control and button styles, and
@@ -827,7 +880,8 @@ def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note
 
 
 def build_package(archive):
-    """The edited assets.xzp: Options gains the PC Settings button, and frontEnd_PC.xur,
+    """The edited assets.xzp: Options gains the PC Settings button, the pause menu an
+    Achievements button, and frontEnd_PC.xur,
     frontEnd_PCFx.xur (its Graphics page) and frontEnd_PCIn.xur (Controls & Audio) are added."""
     schema = load_schema()
     header, files = xzp_read(read_archive_file(archive, PACKAGE))
@@ -841,6 +895,11 @@ def build_package(archive):
     inp = make_pc_scene(blob, schema, 'Controls & Audio', IN_ROWS, None).serialize()
     acc = make_pc_scene(blob, schema, 'Accessibility', ACC_ROWS, None).serialize()
     files[i] = (name, edit_options(Scene(blob, schema)).serialize(), trailer)
+    names = [n.lower() for n, _, _ in files]
+    p = names.index(PAUSE_SCENE.lower())
+    pause = edit_pause(Scene(files[p][1], schema)).serialize()
+    Scene(pause, schema)
+    files[p] = (files[p][0], pause, files[p][2])
     files.insert(i + 1, (PC_SCENE, pc, trailer))
     files.insert(i + 2, (FX_SCENE, fx, trailer))
     files.insert(i + 3, (IN_SCENE, inp, trailer))
