@@ -12,8 +12,8 @@ D3D12 stays the default and must keep working. `ctest` stays green.
 
 | Milestone | State |
 |---|---|
-| 0. RHI audit, `Backend` switch, backend skeleton, this plan | Done (this commit) |
-| 1. Device, swap chain, a cleared window | Waiting for the third-party pieces below |
+| 0. RHI audit, `Backend` switch, backend skeleton, this plan | Done |
+| 1. Device, swap chain, a cleared window | Done (see "Verification of milestone 1") |
 | 2. Raster: textures, buffers, pipelines, the title's shaders as SPIR-V | — |
 | 3. Present pass, HDR10, ImGui overlay, PIX-style markers | — |
 | 4. Compute, ray queries, acceleration structures, stream output (Phase 5 on Vulkan) | — |
@@ -26,15 +26,15 @@ D3D12 stays the default and must keep working. `ctest` stays green.
 (`Port::Config::backend`).
 
 With `vulkan`, `presenter.cpp` asks for a Vulkan device first. If that fails, it logs why and
-creates the D3D12 device. Until milestone 1, a run with `Backend = vulkan` logs:
+creates the D3D12 device. A build without the Vulkan headers (`tools/fetch_sdks.py` not run)
+has only the entry point, which logs that, and the game runs on D3D12.
 
-    [GPU] ERROR Vulkan: a Vulkan driver is present, but the Vulkan backend is not built yet (Phase 6, milestone 0; docs/phase6-vulkan.md)
-    [GPU] WARN  Presenter: the Vulkan backend did not start (graphics.ini Backend = vulkan); using D3D12
+Since milestone 1 the Vulkan device starts, but it does not draw yet: the window stays black
+(the title's frames are skipped, logged once), so `Backend = vulkan` is for development only.
 
-It then runs on D3D12 as before. That was checked on this PC (NVIDIA GeForce RTX 3080 Ti).
-
-**No PC Settings row yet.** Until the backend draws, choosing Vulkan in the menu would only fall
-back to D3D12. The row comes with milestone 1, as "Graphics API (restart)" on the Graphics page.
+**No PC Settings row yet.** Choosing Vulkan in the menu would give a black window. The row
+comes with milestone 2, when Vulkan draws the game, as "Graphics API (restart)" on the Graphics
+page.
 
 ## RHI audit: D3D12 assumptions outside `runtime/gpu/d3d12/`
 
@@ -67,8 +67,17 @@ I checked every file outside the backend that names D3D12, DXGI, DXIL or COM typ
 **Assumptions in the interface that the Vulkan backend must honour** (nothing to change in the
 callers):
 - **Bindless textures and samplers.** Indices come from `TextureIndex` / `SamplerIndex`, and the
-  HLSL reads `g_Textures[] : register(t0, space10)`. On Vulkan: descriptor indexing (core in
-  1.2), mapped with DXC's `-fvk-bind-register` / `-fvk-*-shift`.
+  HLSL reads unbounded arrays (`xenos_shader_common.h`: 2D, 3D and cube textures in t0
+  space0-2, samplers in s0 space3). On Vulkan: descriptor indexing (core in 1.2); DXC maps
+  register(xN, spaceM) to set M, binding N.
+- **Constants in the title's shaders.** XenosRecomp's output has a SPIR-V branch
+  (`#ifdef __spirv__`) that reads the vertex, pixel and shared constants through a push-constant
+  block of buffer addresses (`g_PushConstants`, `vk::RawBufferLoad`), and `g_SwappedTexcoords`
+  from it, as UnleashedRecomp's Vulkan backend does. `xenos_shader_common.h` defines those only
+  for D3D12 so far: milestone 2 adds the SPIR-V side (buffer device address, core in 1.2), with
+  the constants in the frame's upload memory. Until then all 27 title shaders of a menu run fail
+  to compile for SPIR-V on these two names (logged), which costs nothing because no pipeline is
+  made from them yet.
 - **Swizzles per texture view** (`Swizzle`): `VkComponentMapping` on the image view.
 - **`D32_FLOAT_S8` depth-stencil, BC1/2/3/5/7:** all core Vulkan formats.
 - **Stream output** (`CreateStreamOutputBuffer` / `SetStreamOutput`, the ray-tracing scene
@@ -98,9 +107,9 @@ callers):
   (`tools/XenosRecomp/thirdparty/dxc-bin/bin/x64`). `dxc -spirv` was checked to work. The
   Windows SDK's DXC fails with "SPIR-V CodeGen not available".
 
-**To fetch** (`tools/fetch_sdks.py`, each pinned by commit and SHA-256, into git-ignored folders
-under `runtime/thirdparty/`; none needs a sign-in or a licence click-through). This waits for
-Spencer's approval.
+**Fetched** (`tools/fetch_sdks.py`, each pinned by commit and SHA-256, into git-ignored folders
+under `runtime/thirdparty/`; none needs a sign-in or a licence click-through). Spencer approved
+them; the pins and licences are in `tools/fetch_sdks.py` and `docs/third-party-licenses.md`.
 
 | Piece | Version | Source | Licence | For |
 |---|---|---|---|---|
@@ -111,8 +120,8 @@ Spencer's approval.
 **Validation layers** (`--gpu-validation` on Vulkan). There is no pinned Windows binary on
 GitHub: the releases carry Android builds, and the Windows zip is a daily "nightly".
 
-Proposed: build Vulkan-ValidationLayers `vulkan-sdk-1.4.363.1` (Apache-2.0) from source, with
-the dependencies its `scripts/known_good.json` pins:
+Chosen (Spencer approved this over the installer): Vulkan-ValidationLayers `vulkan-sdk-1.4.363.1`
+(Apache-2.0), built from source with the dependencies its `scripts/known_good.json` pins:
 
 | Dependency | Pinned at | Licence |
 |---|---|---|
@@ -125,8 +134,18 @@ The test-only dependencies (googletest, glslang, Vulkan-Loader, Vulkan-Profiles,
 needed. The layer is used only with `--gpu-validation`, found through `VK_ADD_LAYER_PATH` set
 for the game's own process. Nothing is installed or registered on Windows.
 
-The alternative is the LunarG Vulkan SDK installer. It has a licence click-through and installs
-system-wide (environment variables, layer registration), so Spencer would run it himself.
+Build it once, from a developer prompt (`vcvars64.bat`), after `tools/fetch_sdks.py`:
+
+    py tools/build_vulkan_layers.py
+
+It builds the five with CMake, Ninja and MSVC into the git-ignored `build/vulkan-layers/` (about
+10 minutes; the layer is `build/vulkan-layers/install/bin/VkLayer_khronos_validation.dll`).
+With `--gpu-validation` and `Backend = vulkan` the game finds that folder from its own and sets
+`VK_ADD_LAYER_PATH` for its process. Messages are logged as `Vulkan validation:` (warnings and
+errors). Without the layer the game logs that and runs unvalidated.
+
+The alternative was the LunarG Vulkan SDK installer, which has a licence click-through and
+installs system-wide (environment variables, layer registration).
 
 ## Milestones in more detail
 
@@ -158,6 +177,55 @@ system-wide (environment variables, layer registration), so Spencer would run it
 6. **Linux / Steam Deck.** SDL3's Vulkan surface (`NativeWindow` gains its fields), the
    Linux build (`clang++`), the kernel layer's Windows-only parts, and the Steam Deck's 16:10
    preset.
+
+## Milestone 1: what the backend does
+
+Files: `runtime/gpu/vulkan/` (`vulkan_device.cpp`, `vulkan_shader_compiler.cpp`,
+`vulkan_libs.cpp` for volk and VMA, `vulkan_common.h`; `vulkan_missing.cpp` for builds without
+the headers).
+
+- **Instance:** Vulkan 1.3 or newer through volk (the game still starts without Vulkan);
+  `VK_EXT_debug_utils` when the driver has it (object names and labels); the validation layer
+  and its messenger with `--gpu-validation`, plus GPU-assisted validation with
+  `--gpu-based-validation`.
+- **Adapter:** Vulkan 1.3, a graphics and compute queue that can present to a Win32 window,
+  `VK_KHR_swapchain`; discrete before integrated, then the most device-local memory.
+- **Device:** dynamic rendering and synchronization2 (core 1.3); Vulkan Memory Allocator.
+- **Swap chain:** B8G8R8A8 (or R8G8B8A8) UNORM, sRGB colour space, 3 images; FIFO with VSync,
+  IMMEDIATE (else MAILBOX) without. Remade on resize, on a VSync change, and when out of date;
+  a minimized window has none until restored. HDR10 is milestone 3 (logged).
+- **Frames:** 3 in flight, each with a command pool, fence, acquire semaphore and upload memory
+  (16 MB chunks, more as needed); one "presented" semaphore per swap-chain image. Resources
+  freed while in use wait until the GPU is past the last frame that could use them.
+- **Resources:** textures (2D, 3D, cube; render target, depth-stencil and storage usage as
+  asked; the format checked against the GPU) and buffers, through VMA; their uploads go through
+  the frame's upload memory, ordered with the frame's commands. Layouts and barriers are
+  tracked per texture.
+- **Operations:** clears (whole images, or rectangles inside a rendering scope), copies (colour,
+  and depth plus stencil), `ReadTexture`, debug labels (`PushMarker` / `PopMarker`, "Frame" and
+  "Present" as on D3D12), `CompileShader` (SPIR-V, see the register mapping above).
+- **Present:** the presented texture is scaled into the window with its aspect kept (a linear
+  blit, letterboxed in black), as the D3D12 present pass does for SDR.
+- **Logged, for milestone 2:** `CreatePipeline` (returns nullptr, so the renderer skips its
+  draws), `TextureIndex` / `SamplerIndex` (return 0, the black texture), a draw without a
+  pipeline. Each is logged once. `CaptureNextPresent` is logged as milestone 3.
+
+## Verification of milestone 1
+
+- **Build:** clean, with no new warnings (`build\b397.log`). The validation layer built with
+  `tools/build_vulkan_layers.py` (`build\vklayers.log`).
+- **`Backend = vulkan --gpu-validation`** (scratch config, 75 s, through the title screen):
+  "Vulkan: validation layer on", "Vulkan: NVIDIA GeForce RTX 3080 Ti (Vulkan 1.4.351 ...)",
+  "Vulkan swap chain: 1728x720, 3 images, format 44, FIFO (VSync)"; the frame loop ran (5,286
+  frames presented); **0 validation messages**; exit code 4 (the test script's normal end).
+- **Present path:** a one-off build that cleared the window dark red instead of black showed a
+  red window (screenshot), so acquire, clear, submit and present reach the screen. The colour
+  was put back before the commit.
+- **D3D12 unchanged:** a default run with `--gpu-validation` reached the menu with no D3D12
+  debug-layer messages.
+- **ctest:** 9 of 9.
+- **Not checked yet:** resizing and minimizing the window on Vulkan, and `ReadTexture` (no
+  caller runs on Vulkan until milestone 2).
 
 ## Verification of milestone 0
 

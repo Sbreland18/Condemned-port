@@ -10,7 +10,8 @@ and checked against the SHA-256 recorded here, so a changed or corrupted downloa
     py tools/fetch_sdks.py --check    # only report the state, download nothing
     py tools/fetch_sdks.py --cache D  # take archives already downloaded into D (checked too)
 
-Source trees (TREES: NVIDIA NRD and the two libraries its build uses) are pinned to the
+Source trees (TREES: NVIDIA NRD and the two libraries its build uses; the Vulkan headers,
+volk and VMA; the Vulkan validation layers and what they build with) are pinned to the
 SHA-256 of their GitHub source archive and unpacked whole; a stamp file in the folder records
 the archive's hash.
 
@@ -176,6 +177,74 @@ TREES = [
         'archive_sha256': '33058c0f4452fd69dadad43e309acd276c9570a4c01dcb55a89c2ce54837cbab',
         'prefix': 'MathLib-11/',
         'dest': 'runtime/thirdparty/nrd-deps/mathlib',
+    },
+    {
+        # Vulkan-Headers v1.4.363 (tag vulkan-sdk-1.4.363.0): the Vulkan backend's API headers
+        # (Phase 6). Apache-2.0 OR MIT (LICENSE.md).
+        'name': 'Khronos Vulkan-Headers v1.4.363',
+        'archive': 'https://github.com/KhronosGroup/Vulkan-Headers/archive/6802bb4733b63ed5efd3adb308a6c885ef180ea1.zip',
+        'archive_sha256': '3760505ffbd3589de77e1b9f5ba11eaac13d3c86869588e19f3df3e0fac7e69c',
+        'prefix': 'Vulkan-Headers-6802bb4733b63ed5efd3adb308a6c885ef180ea1/',
+        'dest': 'runtime/thirdparty/vulkan/headers',
+    },
+    {
+        # volk 1.4.350: loads Vulkan's functions at run time (the game starts without Vulkan). MIT
+        # (LICENSE.md).
+        'name': 'volk 1.4.350',
+        'archive': 'https://github.com/zeux/volk/archive/3ca312a4f38baa63d8006b6905abbeeb89c8087d.zip',
+        'archive_sha256': '65a0b4070104a5f150801efcb7d1723ab55bfbf7a77d83963108cc43d288ec5d',
+        'prefix': 'volk-3ca312a4f38baa63d8006b6905abbeeb89c8087d/',
+        'dest': 'runtime/thirdparty/vulkan/volk',
+    },
+    {
+        # Vulkan Memory Allocator v3.5.0: the Vulkan backend's GPU memory. MIT (LICENSE.txt).
+        'name': 'AMD Vulkan Memory Allocator v3.5.0',
+        'archive': 'https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/archive/0f1a757da579831283413295cc7f3b47eb521c77.zip',
+        'archive_sha256': '075be226837fbd9bbe6fb3f2d6d8ef8175d10c47f1eaf0b0694031834b4d8044',
+        'prefix': 'VulkanMemoryAllocator-0f1a757da579831283413295cc7f3b47eb521c77/',
+        'dest': 'runtime/thirdparty/vulkan/vma',
+    },
+    {
+        # Vulkan-ValidationLayers vulkan-sdk-1.4.363.1: built from source by
+        # tools/build_vulkan_layers.py for --gpu-validation on Vulkan. Apache-2.0 (LICENSE.txt). It
+        # and the four below are at the commits its scripts/known_good.json pins.
+        'name': 'Khronos Vulkan-ValidationLayers 1.4.363.1',
+        'archive': 'https://github.com/KhronosGroup/Vulkan-ValidationLayers/archive/317cff060893783f96d4174f50491e6374eb3714.zip',
+        'archive_sha256': '212cb938969586cd51f07984c32b42a9725f0765e00d8eaeb74dbc34a28ce04d',
+        'prefix': 'Vulkan-ValidationLayers-317cff060893783f96d4174f50491e6374eb3714/',
+        'dest': 'runtime/thirdparty/vulkan-layers/validation',
+    },
+    {
+        # Vulkan-Utility-Libraries d498a40, for the validation layers. Apache-2.0 (LICENSE.md).
+        'name': 'Khronos Vulkan-Utility-Libraries d498a40',
+        'archive': 'https://github.com/KhronosGroup/Vulkan-Utility-Libraries/archive/d498a40c2e1fa6ce49667e8aaa4472c0db623cda.zip',
+        'archive_sha256': '2a8bcb5dac0fef382885c390545b21eef5dab5c01ccd66fdc33a5d41b44a437a',
+        'prefix': 'Vulkan-Utility-Libraries-d498a40c2e1fa6ce49667e8aaa4472c0db623cda/',
+        'dest': 'runtime/thirdparty/vulkan-layers/utility',
+    },
+    {
+        # SPIRV-Headers 4965431, for the validation layers. MIT-style Khronos licence (LICENSE).
+        'name': 'Khronos SPIRV-Headers 4965431',
+        'archive': 'https://github.com/KhronosGroup/SPIRV-Headers/archive/496543121ce6419f23d6fa5d7194ba66c36212d2.zip',
+        'archive_sha256': 'b33782a6ccd124e6e02634f6382456b0aba2242c6ec5b68d07be20ee77a5b6bc',
+        'prefix': 'SPIRV-Headers-496543121ce6419f23d6fa5d7194ba66c36212d2/',
+        'dest': 'runtime/thirdparty/vulkan-layers/spirv-headers',
+    },
+    {
+        # SPIRV-Tools ef96ed7, for the validation layers. Apache-2.0 (LICENSE).
+        'name': 'Khronos SPIRV-Tools ef96ed7',
+        'archive': 'https://github.com/KhronosGroup/SPIRV-Tools/archive/ef96ed763b43b59b33b31b362f09a02b729fa1c9.zip',
+        'archive_sha256': '2a7666cfaec2818516019fccb8101a6e57c589417bef83a3c61d19ed63de1c1f',
+        'prefix': 'SPIRV-Tools-ef96ed763b43b59b33b31b362f09a02b729fa1c9/',
+        'dest': 'runtime/thirdparty/vulkan-layers/spirv-tools',
+    },
+    {
+        # mimalloc v3.5.3, for the validation layers. MIT (LICENSE).
+        'name': 'Microsoft mimalloc v3.5.3',
+        'archive': 'https://github.com/microsoft/mimalloc/archive/d4881d338125e1cb7c47ba4cfb398d6f7c0c8d45.zip',
+        'archive_sha256': '7437cfd11d69162ff5427dc6d06cb811f4c590ab35171b525a3a40f524c5c523',
+        'prefix': 'mimalloc-d4881d338125e1cb7c47ba4cfb398d6f7c0c8d45/',
+        'dest': 'runtime/thirdparty/vulkan-layers/mimalloc',
     },
 ]
 STAMP = '.fetched-sha256'

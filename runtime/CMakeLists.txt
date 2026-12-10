@@ -196,7 +196,21 @@ if(CONDEMNED_RHI_D3D12)
 
     # Vulkan RHI backend (Phase 6, docs/phase6-vulkan.md): the only target that will include
     # Vulkan headers. The loader (vulkan-1.dll) comes with the GPU driver and is loaded at run time.
-    add_library(CondemnedGpuVulkan STATIC gpu/vulkan/vulkan_device.cpp)
+    # Vulkan-Headers, volk and Vulkan Memory Allocator are fetched by tools/fetch_sdks.py into
+    # thirdparty/vulkan; without them the backend is only the entry point, which says so.
+    set(VULKAN_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/vulkan")
+    if(EXISTS "${VULKAN_SDK_DIR}/headers/include/vulkan/vulkan_core.h" AND EXISTS "${VULKAN_SDK_DIR}/volk/volk.h"
+       AND EXISTS "${VULKAN_SDK_DIR}/vma/include/vk_mem_alloc.h")
+        add_library(CondemnedGpuVulkan STATIC gpu/vulkan/vulkan_device.cpp gpu/vulkan/vulkan_libs.cpp
+                                              gpu/vulkan/vulkan_shader_compiler.cpp)
+        target_include_directories(CondemnedGpuVulkan SYSTEM PRIVATE "${VULKAN_SDK_DIR}/headers/include" "${VULKAN_SDK_DIR}/volk"
+                                                               "${VULKAN_SDK_DIR}/vma/include"
+                                                               "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc")
+        message(STATUS "Vulkan backend: Vulkan-Headers, volk and VMA found")
+    else()
+        add_library(CondemnedGpuVulkan STATIC gpu/vulkan/vulkan_missing.cpp)
+        message(STATUS "Vulkan backend: Vulkan-Headers, volk or VMA not found, left out (run tools/fetch_sdks.py)")
+    endif()
     target_include_directories(CondemnedGpuVulkan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     target_link_libraries(CondemnedGpuVulkan PRIVATE CondemnedKernel)
 

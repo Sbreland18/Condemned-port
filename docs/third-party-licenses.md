@@ -180,6 +180,44 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - **Used by.** `runtime/rt/rt_denoiser.cpp` and `runtime/rt/rt_scene.cpp`; see
   `docs/phase5-rt.md`, Denoising.
 
+## Vulkan: Vulkan-Headers, volk, Vulkan Memory Allocator (Phase 6)
+
+- **Source.** Each comes from its GitHub repository's source archive at a pinned commit, checked
+  against a pinned SHA-256 by `tools/fetch_sdks.py`, into the git-ignored
+  `runtime/thirdparty/vulkan/`. No sign-in or licence click-through is involved. Spencer
+  approved the download.
+
+| Piece | Version (commit) | Licence |
+|---|---|---|
+| Khronos Vulkan-Headers | v1.4.363 (`6802bb47`) | Apache-2.0 OR MIT (`LICENSE.md`) |
+| volk | 1.4.350 (`3ca312a4`) | MIT (`LICENSE.md`) |
+| AMD Vulkan Memory Allocator | v3.5.0 (`0f1a757d`) | MIT (`LICENSE.txt`) |
+
+- **Ships.** volk and VMA are compiled into the executable, so their MIT notices ship with
+  binary builds. The headers are used at build time only. The Vulkan loader (`vulkan-1.dll`)
+  is the GPU driver's own, loaded at run time. It is not shipped.
+- **Used by.** `runtime/gpu/vulkan/` (docs/phase6-vulkan.md).
+
+## Vulkan validation layer (Phase 6, development only)
+
+- **Source.** Each comes from its GitHub source archive at the commit the layer's
+  `scripts/known_good.json` pins, checked against a pinned SHA-256 by `tools/fetch_sdks.py`,
+  into the git-ignored `runtime/thirdparty/vulkan-layers/`. No sign-in or click-through.
+  Spencer approved building it from source (rather than the LunarG installer).
+
+| Piece | Version (commit) | Licence |
+|---|---|---|
+| Khronos Vulkan-ValidationLayers | vulkan-sdk-1.4.363.1 (`317cff06`) | Apache-2.0 (`LICENSE.txt`) |
+| Khronos Vulkan-Utility-Libraries | `d498a40c` | Apache-2.0 (`LICENSE.md`) |
+| Khronos SPIRV-Headers | `49654312` | MIT-style Khronos licence (`LICENSE`) |
+| Khronos SPIRV-Tools | `ef96ed76` | Apache-2.0 (`LICENSE`) |
+| Microsoft mimalloc | v3.5.3 (`d4881d33`) | MIT (`LICENSE`) |
+
+- **Build.** `tools/build_vulkan_layers.py` builds them with CMake, Ninja and MSVC into the
+  git-ignored `build/vulkan-layers/`. Nothing is installed or registered on the system.
+- **Used by.** `--gpu-validation` with `Backend = vulkan` only. The game points the loader at
+  that folder for its own process (`VK_ADD_LAYER_PATH`). It is never shipped.
+
 ## Other submodules
 
 SDL3 (`runtime/thirdparty/SDL`, zlib license), XenonRecomp and XenosRecomp (`tools/`, MIT,

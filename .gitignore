@@ -55,3 +55,5 @@ __pycache__/
 /runtime/thirdparty/nrd/
 /runtime/thirdparty/nrd-deps/
 /runtime/thirdparty/directstorage/
+/runtime/thirdparty/vulkan/
+/runtime/thirdparty/vulkan-layers/

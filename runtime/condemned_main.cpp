@@ -2,7 +2,8 @@
 // thread pumps window events while the guest runs on its own threads; frames are presented
 // on the GPU command-processor thread when it reaches each VdSwap. Options and exit codes as
 // in runtime/kernel/runner.cpp (no watchdog unless --timeout is given), plus:
-//   --gpu-validation   enable the RHI backend's debug/validation layer (D3D12 debug layer)
+//   --gpu-validation   enable the RHI backend's debug/validation layer (D3D12 debug layer, or the
+//                      Vulkan validation layer built by tools/build_vulkan_layers.py)
 //   --gpu-based-validation  the same with GPU-based validation (much slower)
 //   --trace-draws N[@F] log every draw's GPU state for N frames, from frame F (default 0)
 //   --shader-dump DIR  write each translated shader's HLSL to DIR
