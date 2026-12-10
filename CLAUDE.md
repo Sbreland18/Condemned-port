@@ -2,7 +2,7 @@
 
 ## 1. Project Overview & Target Architecture
 
-* **Project Goal:** Create a native x86-64 PC port of the Xbox 360 title (**Condemned**) using static recompilation—zero runtime CPU emulation—with full modern PC features including Ray Tracing / Path Tracing, HDR10, unlocked frame rates, and modern upscaling.
+* **Project Goal:** Create a native x86-64 PC port of the Xbox 360 title (**Condemned**) using static recompilation—zero runtime CPU emulation—with full modern PC features including Ray Tracing / Path Tracing, Neural Rendering, HDR10, unlocked frame rates, modern upscaling, and a dedicated *Condemned*-themed local builder/launcher.
 
 * **Source Artifacts:** Xbox 360 Games on Demand (GOD) container (`534507D2\00007000\7BDB0BB6DDFF052DCB00` + `Data0000`–`Data0021`), unpacked to `default.xex` and loose game assets.
 
@@ -14,11 +14,13 @@
 
   * **Shader Translation:** `XenosRecomp` (Xenos microcode -> HLSL/DXIL/SPIR-V).
 
-  * **Graphics Backend:** **Direct3D 12 (Primary, Windows)** implemented behind a thin **Render Hardware Interface (RHI)** abstraction layer for day-one DXR, HLSL/DXIL, NVIDIA Streamline, HDR10, and PIX support. **Vulkan** (for native Linux/Steam Deck/macOS) is deferred to Phase 6 behind the same RHI.
+  * **Graphics Backend:** **Direct3D 12 (Primary, Windows — Agility SDK 1.621+ / Shader Model 6.10 / DXR 1.2)** implemented behind a thin **Render Hardware Interface (RHI)** abstraction layer for day-one DXR, HLSL/DXIL, NVIDIA Streamline, DirectX Linear Algebra, HDR10, and PIX support. **Vulkan** (for native Linux/Steam Deck/macOS) is deferred to Phase 6 behind the same RHI.
 
   * **Platform Layer:** SDL3 (windowing, raw input, controller hot-plugging, DualSense haptics/gyro) + XAudio2 / miniaudio / Steam Audio.
 
-* **Reference Implementations:** Follow architectural patterns established by open-source `XenonRecomp` ports (e.g., *UnleashedRecomp*) for kernel shims, PPC context handling, RHI abstraction, and guest memory mapping.
+  * **Launcher / Installer Stack (Phase 7):** Standalone desktop application in **Rust + Slint** (or C++20 + Slint/ImGui) with optional static **Astro** / HTML+CSS companion download page.
+
+* **Reference Implementations:** Follow architectural patterns established by open-source `XenonRecomp` ports (e.g., *UnleashedRecomp*) for kernel shims, PPC context handling, RHI abstraction, and guest memory mapping, and the **Longshot Launcher** model for the user-facing local builder/installer.
 
 ## 2. Prime Directives (Non-Negotiable)
 
@@ -28,9 +30,11 @@
 
 * **No silent stubs.** Unimplemented `xboxkrnl`, D3D9, XAudio, or XInput functions must log their exact ordinal/name, arguments, and caller link register (`ctx.lr`) before returning a safe default or trapping. Never silently no-op a function unless explicitly documented with a `// VERIFIED_NOOP:` comment.
 
-* **Preserve baseline rasterization.** All ray tracing / path tracing features (`/runtime/rt/`) must remain strictly decoupled from the baseline rasterizer (`/runtime/gpu/`) so the game can always fall back to standard rasterization for debugging and validation.
+* **Preserve baseline rasterization.** All ray tracing, path tracing, and neural rendering features (`/runtime/rt/`) must remain strictly decoupled from the baseline rasterizer (`/runtime/gpu/`) so the game can always fall back to standard rasterization for debugging and validation.
 
 * **Respect the RHI boundary.** Keep D3D12-specific API calls isolated inside `/runtime/gpu/d3d12/` so a future Vulkan backend (`/runtime/gpu/vulkan/`) can be added in Phase 6 without refactoring game-side rendering logic.
+
+* **Never distribute copyrighted game assets.** The launcher/installer (`/launcher/`) must strictly operate on the user's own legally obtained Xbox 360 game dump (GOD container, `.iso`, or extracted `default.xex`) and verify integrity locally via SHA-256.
 
 ## 3. Repository Structure
 
@@ -40,19 +44,21 @@ Maintain this strict directory layout to separate auto-generated code from hand-
 
 * `/recomp/` — Auto-generated PowerPC-to-C++ files (`ppc_recomp.*.cpp`, `ppc_func_mapping.cpp`, translated shaders). **Read-only for manual edits.**
 
-* `/runtime/kernel/` — Xbox 360 OS (`xboxkrnl`) shims, 4GB guest memory management, threading, virtual file system (including `/mods/` override hook), DirectStorage async I/O, and modern save management.
+* `/runtime/kernel/` — Xbox 360 OS (`xboxkrnl` / `xam`) shims, 4GB guest memory management, threading, virtual file system (including `/mods/` override hook), DirectStorage async I/O, achievement state & SPA/XDBF metadata parser, and modern save management.
 
-* `/runtime/gpu/` — Thin RHI abstraction, D3D9-to-RHI translation layer, `/d3d12/` primary backend (and future `/vulkan/` backend), eDRAM emulation, shader cache, PSO pre-compilation, HDR10, upscalers, and post-processing toggles.
+* `/runtime/gpu/` — Thin RHI abstraction, D3D9-to-RHI translation layer, `/d3d12/` primary backend (and future `/vulkan/` backend), eDRAM emulation, shader cache, PSO pre-compilation, HDR10, upscalers, achievement toast/UI overlay, and post-processing toggles.
 
-* `/runtime/rt/` — Ray tracing / path tracing pipeline (BLAS/TLAS management, G-Buffer, ReSTIR, NRD / DLSS Ray Reconstruction / FSR Ray Regeneration, FSR Radiance Caching, PBR material overrides).
+* `/runtime/rt/` — Ray tracing, path tracing, and neural rendering pipeline (BLAS/TLAS management, DXR 1.2 SER 2.0 / OMMs, G-Buffer, ReSTIR, SM 6.10 Neural Radiance Caching & Neural Texture Compression, DLSS 5 Streamline hooks & mask buffers, NRD / DLSS Ray Reconstruction / FSR Ray Regeneration, FSR Radiance Caching, PBR material overrides).
 
-* `/runtime/audio/` — XMA/XMA2 decoding, 3D spatial audio backend (Windows Sonic / Dolby Atmos / DTS:X / Steam Audio HRTF), and dynamic range mix presets.
+* `/runtime/audio/` — XMA/XMA2 decoding, 3D spatial audio backend (Windows Sonic / Dolby Atmos / DTS:X / Steam Audio HRTF), UI/achievement notification cues, and dynamic range mix presets.
 
 * `/runtime/input/` — SDL3 input abstraction, raw mouse aiming, simultaneous mouse + controller support, DualSense adaptive triggers/haptics, gyro aiming, keybinding, accessibility toggles, and dynamic controller glyphs.
 
 * `/patches/` — Game-specific memory hooks (unlocked FPS, delta-time fixes, ultrawide FOV, HUD scaling, Photo Mode free-cam).
 
 * `/mods/` — Runtime loose-file override directory for community PBR texture packs, custom models, and audio replacements without repacking game archives.
+
+* `/launcher/` — *Condemned*-themed standalone desktop launcher, local builder, profile/mod manager, and optional companion static web landing page (Phase 7).
 
 ## 4. Build & Verification Commands
 
@@ -108,19 +114,26 @@ ctest --test-dir build --output-on-failure
 
 ### 5.2 Core Runtime, Storage & OS Shim Layer
 
-* **Kernel & Threading:** Stub and progressively implement required `xboxkrnl` imports (threads, events, semaphores, TLS, critical sections, high-resolution timers).
+* **Kernel & Threading:** Stub and progressively implement required `xboxkrnl` and `xam` imports (threads, events, semaphores, TLS, critical sections, high-resolution timers).
 
 * **Virtual File System & Loose-File Modding Hook:** Map Xbox 360 device paths (`game:\`, `cache:\`, `d:\`) to local PC directories with case-insensitive lookup. Layer a `/mods/` override directory on top of the VFS so high-res PBR texture packs, custom models, or audio replacements can be loaded cleanly without repacking game archives.
 
 * **DirectStorage (Async I/O & GPU Decompression):** Replace synchronous Xbox 360 DVD/HDD streaming paths with **DirectStorage** async I/O and GPU decompression for near-instant level loads and zero traversal stutter when streaming high-res PBR replacement textures.
 
-* **Modern Save System:** Redirect Xbox 360 profile/save containers to a portable PC save directory (compatible with Steam Cloud), adding automatic rolling backup saves and optional instant quick-save/load hooks.
+* **Modern Save System & Achievements Backend:**
+
+  * Redirect Xbox 360 profile/save containers to a portable PC save directory (compatible with Steam Cloud), adding automatic rolling backup saves and optional instant quick-save/load hooks.
+
+  * **Achievement Shim & Metadata Parser:** Intercept Xbox 360 achievement calls (`XUserWriteAchievements`, `XUserCreateAchievementEnumerator`, etc.), parse the embedded **XDBF / SPA** resource section from `default.xex` to extract each achievement's original **icon**, **title**, **description**, and **Gamerscore**, persist unlocked state per profile (e.g., JSON), and dispatch an unlock event to the in-game notification overlay.
 
 * **Audio Pipeline & Spatial Audio:** Intercept XMA/XAudio calls, decode XMA2 streams (via FFmpeg or a dedicated decoder), and route 3D sound emitters through object-based spatial audio (**Windows Sonic / Dolby Atmos / DTS:X** or **Steam Audio HRTF**). Expose selectable dynamic range presets (*Home Theater*, *Headphones*, *Night Mode*) and a **Mute Audio on Focus Loss** toggle.
 
 * **Input, Haptics & UX:** Replace XInput with SDL3; add native raw mouse/keyboard support (zero mouse acceleration/smoothing), full keybinding, and automatic glyph switching (Xbox, DualSense, KB+M). Support:
+
   * **DualSense Adaptive Triggers & Haptic Feedback:** Map weapon recoil, melee impacts, and environmental tension over USB or Bluetooth via SDL3.
+
   * **Gyro Aiming:** Native gyro-to-mouse aiming for DualSense, Switch Pro, and Steam Deck controllers.
+
   * **Simultaneous Mouse + Controller Input:** Allow analog stick movement alongside mouse/gyro aiming without UI glyph flickering or input lockouts.
 
 ### 5.3 Modern Rasterization Renderer (Baseline — D3D12 First via RHI)
@@ -133,17 +146,19 @@ ctest --test-dir build --output-on-failure
 
 * **Display Features:** Implement Borderless Fullscreen, VRR (G-Sync/FreeSync), native **HDR10** swapchain output (10-bit/16-bit floating-point lighting buffers), and Hor+ **Ultrawide** (21:9 / 32:9) aspect ratio scaling with decoupled HUD anchoring.
 
-### 5.4 Ray Tracing & Path Tracing Architecture
+### 5.4 Ray Tracing, Path Tracing & Neural Rendering Architecture
 
-*Because Xbox 360 games rely on programmable shaders rather than fixed-function D3D9, ray tracing must be integrated directly into the custom D3D12 renderer (DXR) rather than via external fixed-function injectors.*
+*Because Xbox 360 games rely on programmable shaders rather than fixed-function D3D9, ray tracing and neural rendering must be integrated directly into the custom D3D12 renderer (DXR 1.2 + SM 6.10) rather than via external fixed-function injectors.*
 
-* **Geometry & Acceleration Structures (BVH):**
+* **Geometry & Acceleration Structures (BVH) + DXR 1.2:**
 
   * Intercept vertex/index buffers and world transform matrices during draw call translation.
 
   * Build and cache **BLAS** (Bottom-Level Acceleration Structures) for static world geometry and skinned/dynamic meshes.
 
   * Rebuild **TLAS** (Top-Level Acceleration Structures) per frame with instance masks (opaque, alpha-tested, transparent, emissive, first-person viewmodel).
+
+  * Leverage **DXR 1.2** features via Agility SDK 1.621+: **Shader Execution Reordering (SER 2.0)** for coherent path-tracing ray sorting and **Opacity Micromaps (OMMs)** for fast alpha-tested geometry traversal.
 
 * **Lighting & Path Tracing Pipeline:**
 
@@ -154,6 +169,28 @@ ctest --test-dir build --output-on-failure
     * *Hybrid RT:* Rasterized G-Buffer + RT Shadows, RT Reflections, and RT Ambient Occlusion/GI.
 
     * *Full Path Tracing:* Multi-bounce diffuse + specular GI using **ReSTIR DI / ReSTIR GI** (and optional **AMD FSR Radiance Caching**) for real-time light sampling in dark, high-contrast indoor environments.
+
+* **Cross-Vendor Neural Rendering (DirectX 12 Shader Model 6.10):**
+
+  * Use the **DirectX Linear Algebra (LinAlg Matrix API)** in HLSL to run lightweight neural networks on dedicated GPU AI hardware across **NVIDIA RTX, AMD Radeon RX 9000, and Intel Battlemage**:
+
+    * **Neural Radiance Caching (NRC):** Accelerate multi-bounce indirect global illumination in dark indoor environments.
+
+    * **Neural Texture Compression (NTC) & Neural Materials:** Support high-resolution PBR material overhauls at a fraction of traditional VRAM usage.
+
+* **NVIDIA DLSS 5 (3D-Guided Neural Rendering via Streamline):**
+
+  * Scaffold **DLSS 5** integration inside the Streamline pipeline (gated behind runtime hardware/SDK checks for **GeForce RTX 50 Series** and authorized SDK binaries/model weights).
+
+  * Output dedicated **exclusion/element mask buffers** (HUD/UI, first-person viewmodel, specific character/forensic overlays) alongside scene color, depth, and motion vectors, plus developer controls for effect intensity and color grading.
+
+* **Graceful Hardware Capability Fallback:** Query `CheckFeatureSupport` (SM 6.10 / LinAlg / DXR 1.2) and Streamline feature availability at startup:
+
+  1. *RTX 50 Series:* Full Path Tracing + DLSS 5 (if SDK weights present) + DLSS 4.5.
+
+  2. *Other RTX / RX 9000 / Intel Battlemage:* Path Tracing + SM 6.10 NRC/NTC + FSR 4.1 / XeSS 2.
+
+  3. *Older GPUs:* Standard D3D12 rasterization baseline.
 
 * **PBR Material Modernization:**
 
@@ -168,25 +205,92 @@ ctest --test-dir build --output-on-failure
 ### 5.5 Modern PC "Bells & Whistles"
 
 * **Latest-Gen Upscaling, Frame Generation & DRS:** Integrate a unified upscaler abstraction layer (e.g., NVIDIA Streamline SDK + AMD FidelityFX SDK + Intel XeSS SDK) supporting:
-  * **NVIDIA DLSS 4.5:** Transformer-based Super Resolution, DLAA, Ray Reconstruction, and Dynamic Multi Frame Generation (up to 6x).
+
+  * **NVIDIA DLSS 4.5 & DLSS 5:** Transformer-based Super Resolution, DLAA, Ray Reconstruction, Dynamic Multi Frame Generation (up to 6x), and optional DLSS 5 3D-Guided Neural Rendering.
+
   * **AMD FSR 4.1 (Redstone):** ML-based upscaling, Frame Generation, FSR Ray Regeneration, and FSR Radiance Caching.
+
   * **Intel XeSS 2:** XMX/DP4a upscaling, Frame Generation, and Low Latency mode.
+
   * **Dynamic Resolution Scaling (DRS):** Target-FPS slider that dynamically scales internal resolution to hold a locked frame rate in heavy path-traced scenes.
 
 * **Low Latency:** Hook **NVIDIA Reflex 2.0**, **AMD Anti-Lag 2**, and **Intel XeSS 2 Low Latency** directly into the render/present loop.
 
 * **Frame Rate Unlocking:** Locate and patch internal 30/60 FPS frame limiters; audit physics, animations, and AI timers to decouple them from fixed frame ticks.
 
+* ***Condemned*-Themed Achievement Pop-Up System:**
+
+  * **Xbox 360-Style Notification Behavior:** Whenever an achievement unlocks, queue and display a non-intrusive toast pop-up (classic bottom-center or configurable corner anchor) with smooth slide/expand-and-fade animation and a subtle atmospheric unlock chime.
+
+  * **Rich Content Display:** Render the achievement's associated **icon** (if present in the XDBF/SPA data, with a *Condemned* SCU badge fallback if none exists), **title**, **description** (if present), and Gamerscore value.
+
+  * ***Condemned* UI & Visual Cohesion:** Match the dark, grimy forensic/SCU aesthetic—weathered charcoal surface (`#0D0F10`–`#181B1D`), subtle scanline/film-grain framing, forensic cyan (`#6FA3B0`) / sodium-vapor amber (`#C88A32`) accents, and distressed condensed industrial + monospace typography—scaled cleanly across 1080p, 4K, HDR10, and ultrawide displays.
+
+  * **Achievement Viewer:** Include an Achievements tab in the in-game overlay menu so players can browse unlocked/locked achievements, timestamps, icons, and descriptions.
+
 * **Accessibility & Comfort:**
+
   * **Post-Processing Toggles:** Individual toggles for Motion Blur, Film Grain, Chromatic Aberration, Vignette, Depth of Field, and Camera Shake / Head Bob.
+
   * **Subtitle & Caption Overhaul:** Font scaling, background opacity, speaker labels, and directional audio captions.
+
   * **Input & Visual Accessibility:** Hold-vs-Toggle options for Aim, Sprint, Crouch, and Flashlight; colorblind filter modes (Protanopia, Deuteranopia, Tritanopia).
 
 * **PC Quality-of-Life, Telemetry & Photo Mode:**
+
   * **Alt-Tab & Window Polish:** Automatic **Background FPS Cap** (e.g., 15–30 FPS when unfocused/minimized) and **Pause on Focus Loss**.
+
   * **Built-in Benchmark & Telemetry Overlay:** Lightweight frame-time graph, 1% / 0.1% low FPS counter, and VRAM usage meter for tuning path tracing and verifying optimizations.
+
   * **Photo Mode:** Free-camera pause, FOV/DoF controls, and HUD toggle to showcase path-traced lighting.
-  * **Graphics Menu & Polish:** Build an in-game overlay/menu (Dear ImGui initially, later native UI) exposing RT/PT toggles, bounce counts, upscaler modes, DRS target, FOV slider, HDR peak brightness calibration, audio/accessibility settings, and Steam Deck 16:10 presets.
+
+  * **Graphics Menu & Polish:** Build an in-game overlay/menu (Dear ImGui initially, later native UI) exposing RT/PT/neural rendering toggles, bounce counts, upscaler modes, DRS target, FOV slider, HDR peak brightness calibration, audio/accessibility settings, achievement pop-up position/toggle, and Steam Deck 16:10 presets.
+
+### 5.6 *Condemned*-Themed Launcher, Local Builder & Installer (Phase 7)
+
+Modeled after the **Longshot Launcher** (`longshot.magicbean.dev/install/`), build a lightweight standalone desktop application (navigable via mouse, keyboard, and controller) that automates local building, updates, and mod management without distributing copyrighted game files:
+
+* **Install Modes & Profiles:**
+
+  * **Install (Recommended):** Installs to `%LOCALAPPDATA%` with Start Menu/Desktop shortcuts and zero UAC/admin prompts.
+
+  * **Run Portable:** Keeps all profiles, builds, mods, and shader caches self-contained alongside the launcher executable.
+
+  * **Profile System:** Isolate saves, achievement progress, graphics configs, and active mod lists per user profile.
+
+* **Smart Game Detection & Pre-Flight Checks:**
+
+  * Auto-scan common directories (`Downloads`, `Desktop`, `Documents`) or let the user browse to their Xbox 360 **GOD package (`534507D2`)**, `.iso`, or extracted `default.xex` folder.
+
+  * Verify dump integrity via **SHA-256**, check available disk space, and run a hardware diagnostic (GPU, VRAM, RAM, DirectX 12 Agility / DXR 1.2 / SM 6.10 capability detection).
+
+* **Opt-In Upscaler & Neural Modules:**
+
+  * Provide clean checkboxes for **NVIDIA DLSS 4.5 / Streamline**, **AMD FSR 4.1**, **Intel XeSS 2**, and a local-file drop slot for authorized **DLSS 5** binaries—downloading/placing runtimes beside the executable only when enabled and cleanly removing them when toggled off.
+
+* **One-Click Local Build & Shader Prep:**
+
+  * Automate the full pipeline (`God2ISO` -> `extract-xiso` -> `xextool` -> `XenonRecomp` -> `XenosRecomp` -> link) with clear step-by-step progress bars for both compilation and initial PSO shader pre-compilation.
+
+* **Updates, Mods, Steam & Diagnostics:**
+
+  * **Stable / Nightly** update channels with in-app changelogs.
+
+  * **Mods Tab:** Drag-and-drop manager for `/mods/` PBR texture packs, loose file overrides, and patches with load-order controls.
+
+  * **One-Click Add to Steam** shortcut creation and a **Save All Logs** button that bundles build/crash/runtime logs into a single `.zip` for bug reports.
+
+* ***Condemned*** **Forensic / SCU Theme & UI Direction:**
+
+  * **Palette:** Dark weathered charcoal and wet-asphalt blacks (`#0D0F10`–`#181B1D`), grimy slate-gray panels, cold fluorescent/forensic cyan (`#6FA3B0`) for active highlights, sodium-vapor amber (`#C88A32`) for warnings/progress bars, and dried-rust crimson (`#8C2626`) for destructive actions/errors.
+
+  * **Typography & Surfaces:** Distressed industrial condensed display headers (`CASE FILE // INSTALLATION`, `EVIDENCE VERIFICATION`) paired with crisp monospace/typewriter text for SHA-256 hashes, hardware diagnostics, and logs; subtle film grain, faint CRT/evidence-monitor scanlines, and dark vignette framing (all toggleable via a **Reduced Motion / High Contrast** accessibility switch), plus subtle muteable industrial UI clicks.
+
+  * **Thematic Onboarding:** Frame the 3-step setup as an SCU intake workflow (*1. Hardware Diagnostic -> 2. Locate Evidence \[Game Dump\] -> 3. Reconstruct & Launch*).
+
+* **Optional Companion Web Landing Page:**
+
+  * Generate a static **Astro** (or plain HTML/CSS) download page matching the *Condemned* theme with OS-aware download buttons (Windows `.exe` / Linux `.AppImage`), **Stable / Nightly** toggles, published `SHA256SUMS` verification blocks, antivirus/unsigned-binary guidance, and a clear "Bring your own copy—no game files included" notice.
 
 ## 6. C++20/23 & Guest Memory Conventions
 
@@ -214,17 +318,17 @@ When modifying game behavior (e.g., unlocking FPS, fixing delta-time, adding ult
 
 3. Document the original PowerPC instruction(s) and the reason for the patch in a comment directly above the hook.
 
-4. Guard optional modern enhancements (ultrawide, unlocked FPS, path tracing, post-processing toggles) behind runtime config flags (`Config::Get().unlock_fps`, etc.) so they can be toggled without recompiling.
+4. Guard optional modern enhancements (ultrawide, unlocked FPS, path tracing, neural rendering, post-processing toggles) behind runtime config flags (`Config::Get().unlock_fps`, etc.) so they can be toggled without recompiling.
 
 ## 8. Graphics, Shaders & Path Tracing Standards
 
-* **GPU Debug Markers:** Wrap every render pass, BLAS/TLAS build, denoiser dispatch, and upscaler pass in `PIXScopedEvent` (D3D12) or `vkCmdBeginDebugUtilsLabelEXT` (Vulkan) so captures in PIX / RenderDoc / NVIDIA Nsight Graphics remain readable.
+* **GPU Debug Markers:** Wrap every render pass, BLAS/TLAS build, neural inference dispatch, denoiser dispatch, and upscaler pass in `PIXScopedEvent` (D3D12) or `vkCmdBeginDebugUtilsLabelEXT` (Vulkan) so captures in PIX / RenderDoc / NVIDIA Nsight Graphics remain readable.
 
 * **Shader Pipeline:** Never hand-edit translated shader outputs in `/recomp/shaders/`. Apply shader-level fixes via `XenosRecomp` rules or host-side post-processing/override shaders in `/runtime/gpu/shaders/` and `/runtime/rt/shaders/`.
 
 * **PSO Pre-Compilation:** Any new pipeline state added to `/runtime/gpu/` or `/runtime/rt/` must be registered with the startup PSO cache builder to prevent runtime stutter.
 
-* **RT/PT Data Integrity:** When extracting geometry for BLAS/TLAS or exporting motion vectors for DLSS/FSR/NRD, verify camera jitter cancellation and previous-frame transform accuracy using a debug visualization pass (motion vector overlay, albedo/normal/roughness G-buffer views) before tuning lighting or denoising.
+* **RT/PT & Neural Data Integrity:** When extracting geometry for BLAS/TLAS, exporting motion vectors for DLSS/FSR/NRD, or generating DLSS 5 exclusion masks, verify camera jitter cancellation, mask boundaries, and previous-frame transform accuracy using debug visualization passes (motion vector overlay, mask overlay, albedo/normal/roughness G-buffer views) before tuning lighting or denoising.
 
 ## 9. Debugging & Logging Protocol
 
@@ -250,11 +354,13 @@ Work strictly **one phase at a time**, with automated build/test verification be
 
 4. **Phase 3 — Playable Native Port:** Wire up SDL3 input (mouse/KB, DualSense haptics/gyro, simultaneous input), XMA + 3D spatial audio, portable save games, `/mods/` VFS hook, and full-game stability.
 
-5. **Phase 4 — PC Modernization & QoL:** Patch unlocked FPS, ultrawide, HDR10, DirectStorage async I/O, PSO pre-compilation, motion vectors, DLSS 4.5 / FSR 4.1 / XeSS 2 + DRS + Reflex 2.0 / Anti-Lag 2, accessibility/post-processing toggles, Alt-Tab polish, and telemetry/benchmark overlay.
+5. **Phase 4 — PC Modernization & QoL:** Patch unlocked FPS, ultrawide, HDR10, DirectStorage async I/O, PSO pre-compilation, motion vectors, DLSS 4.5 / FSR 4.1 / XeSS 2 + DRS + Reflex 2.0 / Anti-Lag 2, Xbox 360-style *Condemned*-themed achievement pop-ups (with XDBF/SPA icon, title, and description extraction), accessibility/post-processing toggles, Alt-Tab polish, and telemetry/benchmark overlay.
 
-6. **Phase 5 — Ray Tracing & Path Tracing:** Build BLAS/TLAS extraction from the D3D12 renderer, add hybrid RT passes, then upgrade to ReSTIR path tracing + NRD / DLSS Ray Reconstruction / FSR Ray Regeneration, PBR material hooks, and Photo Mode.
+6. **Phase 5 — Ray Tracing, Path Tracing & Neural Rendering:** Build BLAS/TLAS extraction from the D3D12 renderer with DXR 1.2 (SER 2.0 / OMMs), add hybrid RT passes, upgrade to ReSTIR path tracing + SM 6.10 Neural Radiance Caching / Neural Texture Compression + NRD / DLSS Ray Reconstruction / FSR Ray Regeneration, scaffold DLSS 5 Streamline integration with exclusion masks, add PBR material hooks, and implement Photo Mode.
 
 7. **Phase 6 — Cross-Platform Vulkan Backend (Optional):** Implement `/runtime/gpu/vulkan/` behind the existing RHI for native Linux, Steam Deck, and macOS builds once the D3D12 and path-tracing pipelines are stable.
+
+8. **Phase 7 — *Condemned*-Themed Launcher, Local Builder & Installer:** Build the standalone Longshot-style launcher/installer (`/launcher/`) with zero-admin/portable install modes, profiles, SHA-256 dump verification, opt-in upscaler/neural modules, one-click local recompilation + PSO prep, mod manager, Steam integration, log bundler, authentic *Condemned* SCU/forensic UI, and optional static web landing page.
 
 ## 11. Definition of Done (Before Completing Any Task)
 
@@ -262,6 +368,6 @@ Work strictly **one phase at a time**, with automated build/test verification be
 
 2. All existing unit tests pass via `ctest`.
 
-3. Changes are scoped to a single milestone/phase (do not mix kernel refactors with renderer or path-tracing changes in the same commit).
+3. Changes are scoped to a single milestone/phase (do not mix kernel refactors with renderer, path-tracing, or launcher changes in the same commit).
 
 4. Provide a concrete verification result: exact command run, boot log output, unit test pass, or PIX/RenderDoc frame capture confirmation.
