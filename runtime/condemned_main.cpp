@@ -14,7 +14,8 @@
 //                      masks: the element masks (element_masks.h, with MaskBuffers = on)
 //   --rt-view V        ray tracing (Phase 5): capture the scene geometry, build its acceleration
 //                      structures and present a traced view of them instead of the frame
-//                      (runtime/rt/rt_scene.h): normals, depth, draws, lights, cache or behind
+//                      (runtime/rt/rt_scene.h): normals, depth, draws, lights, cache or behind;
+//                      nrc: the Neural Radiance Cache's light (with RtPathTracing and RtNrc)
 //   --no-streamline    do not load NVIDIA Streamline (DLSS) on an NVIDIA GPU
 //   --jitter           jitter the 3D scene as for a temporal upscaler, without one (to check the
 //                      jitter's cancellation with --scene-view reprojection)
@@ -182,7 +183,7 @@ int main(int argc, char** argv)
         else if (strcmp(argv[i], "--rt-view") == 0 && i + 1 < argc)
         {
             if (!RtScene::ParseDebugView(argv[i + 1], rt_view))
-                LOG_RT(WARN, "--rt-view %s: not off, normals, depth, draws, lights, cache or behind; ignored", argv[i + 1]);
+                LOG_RT(WARN, "--rt-view %s: not off, normals, depth, draws, lights, cache, behind or nrc; ignored", argv[i + 1]);
             consumed = 2;
         }
         else if (strcmp(argv[i], "--mute") == 0)
@@ -323,6 +324,9 @@ int main(int argc, char** argv)
                 LOG_RT(INFO, "Path tracing on (graphics.ini RtPathTracing): %u bounces, specular lobes, ReSTIR GI",
                        Port::Config::Get().rt_bounces);
             rt_scene.SetNrd(Port::Config::Get().rt_nrd);
+            rt_scene.SetNrc(rt_path_tracing && Port::Config::Get().rt_nrc);
+            if (Port::Config::Get().rt_nrc && !rt_path_tracing)
+                LOG_RT(INFO, "Neural Radiance Cache (graphics.ini RtNrc): off, as it serves path tracing (RtPathTracing is off)");
             if (rt_gi)
                 LOG_RT(INFO, "Global illumination sampling: %s (graphics.ini RtRestir)",
                        rt_restir ? "ReSTIR" : "twelve fixed rays a pixel");

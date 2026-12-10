@@ -23,6 +23,7 @@
 //            kept stays in the structures when it is off screen
 
 #include "rt_linalg.h"
+#include "rt_nrc.h"
 #include "rhi.h"
 #include "rt_denoiser.h"
 #include "scene_capture.h"
@@ -33,7 +34,7 @@
 class RtScene final : public SceneObserver
 {
 public:
-    enum class DebugView : uint8_t { Off, Normals, Depth, Draws, Lights, Cache, Behind };
+    enum class DebugView : uint8_t { Off, Normals, Depth, Draws, Lights, Cache, Behind, Nrc };
     static bool ParseDebugView(const char* text, DebugView& out);
 
     // device must outlive this; false (logged) if it has no ray tracing.
@@ -53,6 +54,8 @@ public:
     // Path tracing (graphics.ini RtPathTracing, RtBounces; docs/phase5-rt.md "Path tracing"):
     // ReSTIR GI with paths of `bounces` diffuse bounces and each pixel's specular lobe; 0 off.
     void SetPathTracing(uint32_t bounces) { m_path_bounces = bounces; }
+    // The Neural Radiance Cache with path tracing (graphics.ini RtNrc; rt_nrc.h).
+    void SetNrc(bool on) { m_nrc_wanted = on; }
     // Soft shadows (graphics.ini RtSoftShadows, RtLightRadius): lights taken as discs of this
     // radius in world units, one ray a pixel, denoised by NRD SIGMA. 0: hard shadows.
     void SetSoftShadows(float light_radius) { m_soft_radius = light_radius; }
@@ -132,6 +135,27 @@ private:
     // RenderCaps::ser_on), when it builds.
     std::unique_ptr<Rhi::ComputePipeline> m_restir_sample_ser;
     bool m_ser_tried = false;
+    // The Neural Radiance Cache (RtNrc; rt_nrc.h): made at the first path-traced query.
+    // NrcTile starts the frame's cache work (first tile) and traces the tile's training paths;
+    // NrcFinish (at the swap) asks the cache and resolves its light for the next frame.
+    static constexpr float kNrcBounds = 16384.0f; // world units each way from the centre
+    bool NrcTile(void* restir_constants, Rhi::ComputeBindings& bind, uint32_t width, uint32_t height);
+    void NrcFinish();
+    // --rt-view nrc: the cache light (tone-mapped, x4), dark violet where a pixel has none.
+    Rhi::Texture* DrawNrcView(const CapturedScene& scene);
+    std::unique_ptr<Rhi::ComputePipeline> m_nrc_view_pipeline;
+    bool m_nrc_wanted = false, m_nrc_failed = false, m_nrc_configured = false;
+    std::unique_ptr<Rhi::RadianceCache> m_nrc;
+    TracePass m_nrc_clear_query, m_nrc_clear_training, m_nrc_training, m_nrc_resolve, m_restir_sample_nrc;
+    std::unique_ptr<Rhi::ComputePipeline> m_restir_sample_ser_nrc;
+    bool m_ser_nrc_tried = false;
+    std::unique_ptr<Rhi::Texture> m_nrc_light, m_nrc_distance;
+    uint32_t m_nrc_constants[24] = {};
+    uint32_t m_nrc_width = 0, m_nrc_height = 0;
+    double m_nrc_center[3] = {};
+    uint64_t m_nrc_frame = UINT64_MAX;       // the frame whose cache work is open
+    uint64_t m_nrc_light_frame = UINT64_MAX; // the frame m_nrc_light holds
+    uint64_t m_nrc_frames = 0;
     std::unique_ptr<Rhi::Texture> m_reservoirs[2][3], m_restir_info;
     uint32_t m_restir_set = 0;          // the set this frame writes
     uint64_t m_restir_frame = UINT64_MAX; // m_frames at the last query

@@ -330,7 +330,8 @@ namespace
         kComputeOutput4,
         kComputeOutput5,
         kComputeOutputBuffer, // u6 (root UAV: raw buffer)
-        kComputeRootParameterCount
+        kComputeCacheBuffer0, // u7-u12 (root UAVs: a radiance cache's structured buffers)
+        kComputeRootParameterCount = kComputeCacheBuffer0 + 6
     };
 
     class D3D12Device final : public Rhi::Device
@@ -749,6 +750,99 @@ namespace
             const bool ok = backend.Dispatch(m_list.Get(), r, p);
             BindRootState();
             return ok;
+        }
+
+        void UavBarrierAll()
+        {
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            m_list->ResourceBarrier(1, &uav);
+        }
+
+        // The Neural Radiance Cache (Rhi::RadianceCache): the SDK's buffers, wrapped (in
+        // UNORDERED_ACCESS, where the SDK keeps them) for the compute bindings.
+        class RadianceCache final : public Rhi::RadianceCache
+        {
+        public:
+            RadianceCache(D3D12Device& owner, std::unique_ptr<Rhi::D3D12::RadianceCacheBackend> backend)
+                : m_owner(owner), m_backend(std::move(backend))
+            {
+            }
+            const std::string& Name() const override { return m_backend->Name(); }
+            bool Configure(const Rhi::RadianceCacheSettings& settings) override
+            {
+                // The SDK frees and makes its buffers at once: nothing in flight may use them.
+                // The commands recorded so far this frame go first (they may not).
+                m_owner.WaitIdle();
+                return m_backend->Configure(settings, m_owner.m_queue.Get());
+            }
+            void TrainingSize(uint32_t& width, uint32_t& height) const override { m_backend->TrainingSize(width, height); }
+            void Constants(void* out) const override { m_backend->Constants(out); }
+            bool BeginFrame(float max_radiance) override
+            {
+                if (m_owner.m_list4 == nullptr || !m_owner.EnsureOpen())
+                    return false;
+                PIXScopedEvent event(m_owner.m_list.Get(), "NRC: begin frame");
+                m_owner.UavBarrierAll();
+                const bool ok = m_backend->BeginFrame(m_owner.m_list4.Get(), m_owner.m_queue.Get(), max_radiance);
+                m_owner.UavBarrierAll();
+                m_owner.BindRootState();
+                return ok;
+            }
+            Rhi::Buffer* ShaderBuffer(uint32_t index) override
+            {
+                if (index >= 6)
+                    return nullptr;
+                if (m_generation != m_backend->Generation())
+                {
+                    m_generation = m_backend->Generation();
+                    for (uint32_t i = 0; i < 6; i++)
+                    {
+                        uint64_t size = 0;
+                        ID3D12Resource* r = m_backend->ShaderBuffer(i, size);
+                        m_buffers[i].reset();
+                        if (r == nullptr)
+                            continue;
+                        auto b = std::make_unique<D3D12Buffer>();
+                        b->resource = r;
+                        b->size = uint32_t(std::min<uint64_t>(size, UINT32_MAX));
+                        b->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        b->owner = m_owner.m_self;
+                        m_buffers[i] = std::move(b);
+                    }
+                }
+                return m_buffers[index].get();
+            }
+            bool QueryAndTrain() override
+            {
+                if (m_owner.m_list4 == nullptr || !m_owner.EnsureOpen())
+                    return false;
+                PIXScopedEvent event(m_owner.m_list.Get(), "NRC: query and train");
+                m_owner.UavBarrierAll();
+                const bool ok = m_backend->QueryAndTrain(m_owner.m_list4.Get());
+                m_owner.UavBarrierAll();
+                m_owner.BindRootState();
+                return ok;
+            }
+
+        private:
+            D3D12Device& m_owner;
+            std::unique_ptr<Rhi::D3D12::RadianceCacheBackend> m_backend;
+            std::unique_ptr<D3D12Buffer> m_buffers[6];
+            uint64_t m_generation = UINT64_MAX;
+        };
+
+        std::unique_ptr<Rhi::RadianceCache> CreateRadianceCache(std::string& error) override
+        {
+            if (m_device5 == nullptr || m_list4 == nullptr)
+            {
+                error = "no DXR device";
+                return nullptr;
+            }
+            auto backend = Rhi::D3D12::CreateNrcRadianceCache(m_device5.Get(), error);
+            if (backend == nullptr)
+                return nullptr;
+            return std::make_unique<RadianceCache>(*this, std::move(backend));
         }
 
         class RayDenoiser final : public Rhi::RayDenoiser
@@ -1804,6 +1898,11 @@ namespace
             }
             params[kComputeOutputBuffer].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
             params[kComputeOutputBuffer].Descriptor.ShaderRegister = 6;
+            for (UINT i = 0; i < 6; i++)
+            {
+                params[kComputeCacheBuffer0 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                params[kComputeCacheBuffer0 + i].Descriptor.ShaderRegister = 7 + i;
+            }
             D3D12_ROOT_SIGNATURE_DESC rs{};
             rs.NumParameters = kComputeRootParameterCount;
             rs.pParameters = params;
@@ -2382,6 +2481,18 @@ namespace
             }
             else
                 m_list->SetComputeRootUnorderedAccessView(kComputeOutputBuffer, m_null_uav_buffer->GetGPUVirtualAddress());
+            // A radiance cache's buffers: the dispatch waits for every earlier write (the
+            // cache's own calls and the passes before that wrote them).
+            bool cache = false;
+            for (UINT i = 0; i < 6; i++)
+            {
+                auto* cb = static_cast<D3D12Buffer*>(bindings.cache_buffers[i]);
+                cache = cache || cb != nullptr;
+                m_list->SetComputeRootUnorderedAccessView(kComputeCacheBuffer0 + i, cb != nullptr ? cb->resource->GetGPUVirtualAddress()
+                                                                                                 : m_null_uav_buffer->GetGPUVirtualAddress());
+            }
+            if (cache)
+                UavBarrierAll();
             m_list->SetComputeRootDescriptorTable(kComputeTextures, heap);
             m_list->SetComputeRootDescriptorTable(kComputeSamplers, m_sampler_heap->GetGPUDescriptorHandleForHeapStart());
             return true;

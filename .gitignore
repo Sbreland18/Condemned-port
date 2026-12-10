@@ -57,5 +57,8 @@ __pycache__/
 /runtime/thirdparty/directstorage/
 /runtime/thirdparty/agility/
 /runtime/thirdparty/dxc-1.10/
+/runtime/thirdparty/nrc/
+# The NRC SDK writes its log to the working folder.
+nrc_session_log.txt
 /runtime/thirdparty/vulkan/
 /runtime/thirdparty/vulkan-layers/

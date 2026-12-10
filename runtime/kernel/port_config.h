@@ -133,6 +133,10 @@ namespace Port
         // DXR tier 1.2; next start.
         bool opacity_micromaps = false;
         bool rt_ser = false;
+        // NVIDIA Neural Radiance Cache (docs/phase5-rt.md "Neural Radiance Cache"): with path
+        // tracing, the GI's paths end at a small network trained as the game runs instead of
+        // further bounces. NVIDIA GPUs (the SDK runs it on CUDA); next start.
+        bool rt_nrc = false;
         // The DLSS 5 slot (runtime/gpu/dlss5_slot.h): with files the player supplies in the
         // dlss5 folder next to the game, on a GeForce RTX 50, Streamline is asked to load them.
         // Nothing is shipped or downloaded. Next start.

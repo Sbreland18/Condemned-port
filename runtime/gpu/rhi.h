@@ -347,6 +347,45 @@ namespace Rhi
         virtual bool Denoise(const RayDenoiseParams& params) = 0;
     };
 
+    // NVIDIA Neural Radiance Cache (NRC SDK 0.16; Device::CreateRadianceCache; D3D12 only:
+    // d3d12_radiance_cache.cpp). A small network, trained as the game runs on short path
+    // segments the path tracer writes, that predicts the light leaving a point in a direction;
+    // the path tracer stops its paths at the cache instead of tracing further bounces
+    // (runtime/rt/rt_nrc.h). The tracer's shaders include the SDK's Nrc.hlsli and bind
+    // ShaderBuffer(0..5) as ComputeBindings::cache_buffers (u7-u12), the constants Constants()
+    // gives (kRadianceCacheConstantsBytes, the SDK's NrcConstants) in their own constants.
+    constexpr uint32_t kRadianceCacheConstantsBytes = 96;
+    struct RadianceCacheSettings
+    {
+        uint32_t width = 0, height = 0;            // the frame's pixels (one path each)
+        float bounds_min[3] = {}, bounds_max[3] = {}; // world: everything a ray can hit
+        float feature_size = 1.0f;                 // world: the smallest detail the cache resolves
+        uint32_t max_path_vertices = 4;            // training paths' length
+        bool include_direct = false;               // the cache holds direct light too
+        bool reset = false;                        // forget what it learnt
+    };
+    class RadianceCache
+    {
+    public:
+        virtual ~RadianceCache() = default;
+        // (Re)makes its buffers when the settings change (a hitch; level loads and resolution
+        // changes). False on failure (logged).
+        virtual bool Configure(const RadianceCacheSettings& settings) = 0;
+        // The training paths' grid (one path each), from the frame's size.
+        virtual void TrainingSize(uint32_t& width, uint32_t& height) const = 0;
+        // Records the frame's start: closes the last frame (whose commands have been submitted
+        // since) and clears the counters. max_radiance: the brightest scene's average radiance.
+        virtual bool BeginFrame(float max_radiance) = 0;
+        virtual void Constants(void* out) const = 0; // kRadianceCacheConstantsBytes
+        // 0 query path info, 1 training path info, 2 training path vertices, 3 query radiance
+        // parameters, 4 counters, 5 query radiance (float3: the answers, after QueryAndTrain).
+        virtual Buffer* ShaderBuffer(uint32_t index) = 0;
+        // Records the network's answers to the frame's queries and its training on the
+        // frame's training paths (a PIX marker around it). False on failure (logged).
+        virtual bool QueryAndTrain() = 0;
+        virtual const std::string& Name() const = 0;
+    };
+
     // Ray tracing (Phase 5, runtime/rt/): DXR 1.1, traced with inline ray queries from compute
     // shaders. On a device without it RayTracingSupported is false and the calls below create
     // nothing and record nothing; the raster path never needs any of it.
@@ -406,6 +445,9 @@ namespace Rhi
         Texture* output = nullptr;            // u0
         Texture* more_outputs[5] = {};        // u1-u5 (RWTexture2D, written; not read back as UAVs)
         Buffer* output_buffer = nullptr;      // u6 (RWByteAddressBuffer, written)
+        // u7-u12 (RWStructuredBuffer): a radiance cache's ShaderBuffer(0..5); the dispatch then
+        // waits for every earlier write.
+        Buffer* cache_buffers[6] = {};
     };
 
     // A compute shader compiled elsewhere (DXIL, shader model 6.x, for D3D12; SPIR-V for Vulkan,
@@ -606,6 +648,13 @@ namespace Rhi
         {
             (void)desc;
             error = "this backend has no ray denoiser";
+            return nullptr;
+        }
+        // The NVIDIA Neural Radiance Cache; nullptr (error set) without it in the build, without
+        // its DLLs, or where the GPU or driver refuses it.
+        virtual std::unique_ptr<RadianceCache> CreateRadianceCache(std::string& error)
+        {
+            error = "this backend has no Neural Radiance Cache";
             return nullptr;
         }
 

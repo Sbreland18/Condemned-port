@@ -81,3 +81,35 @@ namespace Rhi::D3D12
     // as above.
     std::unique_ptr<UpscalerBackend> CreateXessUpscaler(ID3D12Device* device, const UpscalerDesc& desc);
 }
+
+struct ID3D12Device5;
+struct ID3D12GraphicsCommandList4;
+struct ID3D12CommandQueue;
+
+namespace Rhi::D3D12
+{
+    // NVIDIA Neural Radiance Cache through NRC_D3D12.dll next to the executable
+    // (d3d12_radiance_cache.cpp; the RHI's RadianceCache). The SDK allocates its buffers and
+    // records into the backend's list with its own pipelines; d3d12_device.cpp wraps them and
+    // restores its root state after each call.
+    class RadianceCacheBackend
+    {
+    public:
+        virtual ~RadianceCacheBackend() = default;
+        virtual const std::string& Name() const = 0;
+        // Closes an open frame on queue first (its commands submitted, the GPU idle).
+        virtual bool Configure(const RadianceCacheSettings& settings, ID3D12CommandQueue* queue) = 0;
+        virtual void TrainingSize(uint32_t& width, uint32_t& height) const = 0;
+        // Closes the last frame on queue (EndFrame), then begins this one in list.
+        virtual bool BeginFrame(ID3D12GraphicsCommandList4* list, ID3D12CommandQueue* queue, float max_radiance) = 0;
+        virtual void Constants(void* out) const = 0;
+        // RadianceCache::ShaderBuffer's order; null before Configure. generation: changes when
+        // Configure makes new buffers.
+        virtual ID3D12Resource* ShaderBuffer(uint32_t index, uint64_t& size) const = 0;
+        virtual uint64_t Generation() const = 0;
+        virtual bool QueryAndTrain(ID3D12GraphicsCommandList4* list) = 0;
+    };
+    // nullptr (error set) without the SDK in the build, without its DLLs next to the executable,
+    // or where the GPU or driver refuses it.
+    std::unique_ptr<RadianceCacheBackend> CreateNrcRadianceCache(ID3D12Device5* device, std::string& error);
+}

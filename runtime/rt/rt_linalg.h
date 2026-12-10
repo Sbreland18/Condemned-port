@@ -1,9 +1,9 @@
 #pragma once
 // Shader Model 6.10 LinAlg (CLAUDE.md §5.4 "Cross-Vendor Neural Rendering"; docs/phase5-rt.md
-// "SM 6.10 LinAlg"): the check the neural features (Neural Radiance Caching, Neural Texture
+// "SM 6.10 LinAlg"): the check the LinAlg-based neural features (Neural Texture
 // Compression) stand on. Once, at the first ray-traced frame:
 //   1. a small network layer (16x16 half-precision matrix times a vector, plus a bias, then
-//      ReLU: the building block of both) is compiled for cs_6_10 with the pinned DXC 1.10,
+//      ReLU: the building block of such networks) is compiled for cs_6_10 with the pinned DXC 1.10,
 //      whatever the GPU, so the compiler path is proven and its size logged;
 //   2. where the GPU reports SM 6.10 and a LinAlg tier (Rhi::RenderCaps::Neural) it is run on
 //      known weights and its 16 outputs read back and compared with the same layer computed

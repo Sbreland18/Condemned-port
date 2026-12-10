@@ -73,8 +73,9 @@ bool Rhi::CompileD3D12ShaderProfile(const std::string& hlsl, const wchar_t* prof
     source.Size = hlsl.size();
     source.Encoding = DXC_CP_UTF8;
     const std::wstring target = std::wstring(L"-T ") + profile;
-    // Shader model 6.10 (the LinAlg matrix API's half-precision matrices) needs 16-bit types.
-    const bool sm610 = std::wstring(profile).ends_with(L"_6_10");
+    // Shader model 6.10 (the LinAlg matrix API's half-precision matrices) needs 16-bit types,
+    // as does a shader that asks for them (the NRC SDK's HLSL, runtime/rt/rt_nrc.cpp).
+    const bool sm610 = std::wstring(profile).ends_with(L"_6_10") || hlsl.find("#define CONDEMNED_16BIT_TYPES") != std::string::npos;
     const wchar_t* args[] = {
         target.c_str(),
         L"-HV 2021",

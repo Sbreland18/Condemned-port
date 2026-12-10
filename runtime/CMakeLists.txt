@@ -233,6 +233,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_streamline.cpp
         gpu/d3d12/d3d12_antilag.cpp
         gpu/d3d12/d3d12_direct_storage.cpp
+        gpu/d3d12/d3d12_radiance_cache.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     # Upscaler SDKs (tools/fetch_sdks.py fetches the pinned files into git-ignored folders;
@@ -304,6 +305,22 @@ if(CONDEMNED_RHI_D3D12)
     else()
         set(CONDEMNED_HAS_STREAMLINE OFF)
         message(STATUS "NVIDIA Streamline SDK: not found, DLSS is left out (run tools/fetch_sdks.py)")
+    endif()
+    # NVIDIA Neural Radiance Cache SDK v0.16.0.0: headers and import library; NRC_D3D12.dll
+    # is delay-loaded (the Condemned target below) and copied with the CUDA runtime DLLs it
+    # ships with. The path tracer's shaders take the SDK's HLSL (rt/rt_nrc.cpp).
+    set(NRC_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/nrc")
+    set(NRC_DLLS NRC_D3D12.dll cudart64_13.dll nvrtc64_130_0.dll nvrtc-builtins64_134.dll)
+    if(EXISTS "${NRC_SDK_DIR}/Include/NrcD3d12.h" AND EXISTS "${NRC_SDK_DIR}/Lib/x64/NRC_D3D12.lib"
+       AND EXISTS "${NRC_SDK_DIR}/Bin/x64/NRC_D3D12.dll" AND EXISTS "${NRC_SDK_DIR}/Include/Nrc.hlsli")
+        set(CONDEMNED_HAS_NRC ON)
+        target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_NRC=1)
+        target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${NRC_SDK_DIR}/Include")
+        target_link_libraries(CondemnedGpuD3D12 PRIVATE "${NRC_SDK_DIR}/Lib/x64/NRC_D3D12.lib")
+        message(STATUS "NVIDIA NRC SDK: found (${NRC_SDK_DIR})")
+    else()
+        set(CONDEMNED_HAS_NRC OFF)
+        message(STATUS "NVIDIA NRC SDK: not found, the Neural Radiance Cache is left out (run tools/fetch_sdks.py)")
     endif()
     target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
@@ -400,9 +417,25 @@ endif()
 
 # Ray tracing / path tracing (Phase 5): uses the renderer only through the RHI and the scene
 # capture interface (gpu/scene_capture.h); the renderer does not depend on it.
-add_library(CondemnedRt STATIC rt/rt_scene.cpp rt/rt_denoiser.cpp rt/rt_linalg.cpp)
+add_library(CondemnedRt STATIC rt/rt_scene.cpp rt/rt_denoiser.cpp rt/rt_linalg.cpp rt/rt_nrc.cpp)
 target_include_directories(CondemnedRt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/rt")
 target_link_libraries(CondemnedRt PUBLIC CondemnedGpu)
+# The NRC SDK's HLSL (Nrc.hlsli, with the two files it includes put in place) as a string for
+# the path tracer's shaders, generated at configure time from the fetched SDK (never committed).
+set(NRC_HLSL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/nrc/Include")
+if(EXISTS "${NRC_HLSL_DIR}/Nrc.hlsli" AND EXISTS "${NRC_HLSL_DIR}/NrcHelpers.hlsli" AND EXISTS "${NRC_HLSL_DIR}/NrcStructures.h")
+    file(READ "${NRC_HLSL_DIR}/NrcStructures.h" NRC_STRUCTURES)
+    file(READ "${NRC_HLSL_DIR}/NrcHelpers.hlsli" NRC_HELPERS)
+    file(READ "${NRC_HLSL_DIR}/Nrc.hlsli" NRC_MAIN)
+    string(REPLACE "#include \"NrcStructures.h\"" "${NRC_STRUCTURES}" NRC_HELPERS "${NRC_HELPERS}")
+    string(REPLACE "#include \"NrcHelpers.hlsli\"" "${NRC_HELPERS}" NRC_MAIN "${NRC_MAIN}")
+    string(REPLACE "#pragma once" "" NRC_MAIN "${NRC_MAIN}")
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/nrc_hlsl.h"
+         CONTENT "// Generated from the NRC SDK's HLSL (runtime/CMakeLists.txt). Do not commit.\n#pragma once\nconstexpr char kNrcHlsl[] = R\"NRCHLSL(\n@NRC_MAIN@\n)NRCHLSL\";\n"
+         @ONLY)
+    target_include_directories(CondemnedRt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_definitions(CondemnedRt PRIVATE CONDEMNED_HAS_NRC_HLSL=1)
+endif()
 
 add_executable(LinAlgTest rt/rt_linalg_test.cpp)
 target_link_libraries(LinAlgTest PRIVATE CondemnedRt)
@@ -512,6 +545,14 @@ if(CONDEMNED_GAME_CODE)
         # (Windows reads the exports when d3d12.dll loads).
         target_link_options(Condemned PRIVATE "/DELAYLOAD:d3d12.dll")
         target_link_libraries(Condemned PRIVATE delayimp)
+    endif()
+    if(CONDEMNED_HAS_NRC)
+        # NVIDIA's NRC DLL and the CUDA runtime and NVRTC DLLs it ships with, from the
+        # executable's folder; delay-loaded, so the game starts without them.
+        target_link_options(Condemned PRIVATE "/DELAYLOAD:NRC_D3D12.dll")
+        list(TRANSFORM NRC_DLLS PREPEND "${NRC_SDK_DIR}/Bin/x64/" OUTPUT_VARIABLE NRC_DLL_PATHS)
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${NRC_DLL_PATHS} "$<TARGET_FILE_DIR:Condemned>")
     endif()
     if(CONDEMNED_HAS_DIRECTSTORAGE)
         # Microsoft's DirectStorage DLLs (redistributable), loaded at run time.

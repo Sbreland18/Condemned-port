@@ -198,6 +198,38 @@ SDKS = [
             ('LICENSE-MS.txt', '734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963'),
         ],
     },
+    {
+        # NVIDIA Neural Radiance Cache (NRC) SDK v0.16.0.0 (tag v0.16.0.0): the D3D12 library,
+        # its import library, the CUDA runtime and NVRTC DLLs it ships with (so no CUDA install
+        # is needed), and the headers the path tracer includes (rt/rt_nrc.cpp; the C++ side
+        # in gpu/d3d12/d3d12_radiance_cache.cpp). NVIDIA RTX SDKs License (License.md),
+        # accepted by use. Headers from the repository; the binaries are Git LFS objects,
+        # served by GitHub's media host (their SHA-256 is the LFS object id).
+        'name': 'NVIDIA NRC v0.16.0.0 (headers)',
+        'base': 'https://raw.githubusercontent.com/NVIDIA-RTX/NRC/7de30e4eb2a1a27118eb9a6acf5f715d757240c0/',
+        'dest': 'runtime/thirdparty/nrc',
+        'files': [
+            ('Include/Nrc.hlsli', '2193c77a88ced30ab819f10049d1c071a7b461927d4f899fc9f792a8ac17b678'),
+            ('Include/NrcCommon.h', '405434a0fa1011647c7d4e604648dd858a07864ea7ebf960fbd0bc44a8fc2144'),
+            ('Include/NrcD3d12.h', 'f2eea5423f0d8978badfbc8e2d11b5acff8a1847b956108fe7100967d16f6a66'),
+            ('Include/NrcHelpers.hlsli', '6b6801e8aa4501918834c3eacc78bb8bc01789d053f89dc87069f3a8288ccc32'),
+            ('Include/NrcStructures.h', '3236335235d247f4e3fb58aabf55ffb987c789a0b2486586454ba979e6ee82cc'),
+            ('License.md', '5575ad921bfe6027dc830887ff51ceb4097e31c2d538b6932cd4bbdf5c1899a9'),
+            ('Readme.md', 'dd1f325e52374f5c838b974bffe4e33bfc33854a3bff9982c00255460906f145'),
+        ],
+    },
+    {
+        'name': 'NVIDIA NRC v0.16.0.0 (binaries)',
+        'base': 'https://media.githubusercontent.com/media/NVIDIA-RTX/NRC/7de30e4eb2a1a27118eb9a6acf5f715d757240c0/',
+        'dest': 'runtime/thirdparty/nrc',
+        'files': [
+            ('Bin/x64/NRC_D3D12.dll', '32aa1f36b361438b5dd3128213ec93fa676867286ef0710ae1746e794c819b93'),
+            ('Bin/x64/cudart64_13.dll', 'd26fd1c2629594759af569a5252f94e4568d4ebeca67dc323834deb141aa278a'),
+            ('Bin/x64/nvrtc64_130_0.dll', 'c92027e5eae58b6f272cafb438bf59b55deb02bd326b183956e84e0a180dbd14'),
+            ('Bin/x64/nvrtc-builtins64_134.dll', '73768e90526e8a43d5eb356f0ffad198468e8c15e95d45a84c6c4b12fb9aa02f'),
+            ('Lib/x64/NRC_D3D12.lib', '4c228e6fb85765129c8465fcc9e217e89bff4b51afa1062c8d57a78af499da34'),
+        ],
+    },
 ]
 
 

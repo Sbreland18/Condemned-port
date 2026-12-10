@@ -421,13 +421,26 @@ void Add(inout Reservoir r, float3 x, float3 L, float w, float M, inout uint rng
 
     // Pass 1: a new sample per pixel (one cosine ray, its hit lit by one of the engine's lights),
     // merged with the pixel's reservoir of the previous frame where the surface is the same.
+    // With NRC_QUERY (RtNrc): the sample's hit is the pixel's query to the Neural Radiance Cache
+    // (the light leaving it, beyond its direct light) in place of the further bounces, and u4
+    // gets the surface's distance (the cache resolve's, for the next frame's reprojection).
     constexpr char kRestirSampleMain[] = R"HLSL(
+#ifdef NRC_QUERY
+RWTexture2D<float4> g_NrcDistance : register(u4);
+#endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(g_Rect.xy + id.xy);
     if (p.x >= int(g_Rect.z) || p.y >= int(g_Rect.w))
         return;
+#ifdef NRC_QUERY
+    const NrcConstants nrc_k = NrcLoadConstants();
+    NrcContext nrc = NrcCreateContext(nrc_k, NrcMakeBuffers(), uint2(p));
+    NrcPathState nrc_path = NrcCreatePathState(nrc_k, 0.0);
+    nrc.constants.enableTerminationHeuristic = 0; // the query is always at the sample's hit
+    float nrc_distance = 0.0;
+#endif
     float open = 1.0;
     float3 texture = -1.0; // none
     float4 A = 0.0, B = 0.0, C = 0.0;
@@ -512,8 +525,19 @@ void main(uint3 id : SV_DispatchThreadID)
                     const float3 albedo = SampleDraw(prim, draw, q.CommittedTriangleBarycentrics(), hit_t * 0.5).rgb;
                     // Lit by an engine light, and glowing if its material says so.
                     L = albedo * (DirectLight(origin + dir * hit_t, hn, Random(rng)) + DrawEmissive(index));
+#ifdef NRC_QUERY
+                    // The cache brings the rest; its answer is weighed as the resolve weighs
+                    // the sample (the pixel's BRDF over the pdf, before the texture).
+                    {
+                        float3 throughput = BrdfCos(s_material, n, view, dir) / max(DirectionPdf(s_material, n, view, dir), 1e-6) /
+                                            max(colour, 0.02);
+                        float3 radiance = 0.0;
+                        NrcUpdateOnHit(nrc, nrc_path, NrcSurface(nrc_k, origin + dir * hit_t, hn, -dir, albedo), hit_t, 1, throughput, radiance);
+                    }
+#else
                     if (s_path_tracing)
                         L += albedo * FurtherBounces(origin + dir * hit_t, hn, rng);
+#endif
                     x = origin + dir * hit_t - g_EyeShift.xyz;
                 }
             }
@@ -547,8 +571,15 @@ void main(uint3 id : SV_DispatchThreadID)
             A = float4(r.x, target > 0.0 ? r.w_sum / (r.M * target) : 0.0);
             B = float4(r.L, r.M);
             C = float4(c.xyz, PackNormal(n));
+#ifdef NRC_QUERY
+            nrc_distance = length(c.xyz);
+#endif
         }
     }
+#ifdef NRC_QUERY
+    NrcWriteFinalPathInfo(nrc, nrc_path, float3(1.0, 1.0, 1.0), float3(0.0, 0.0, 0.0));
+    g_NrcDistance[p] = nrc_distance;
+#endif
     g_Output[p] = float4(texture, open);
     g_ReservoirA[p] = A;
     g_ReservoirB[p] = B;
@@ -782,6 +813,25 @@ void main(uint3 id : SV_DispatchThreadID)
         }
         else
             hit = q.CommittedRayT();
+    }
+    // RtNrc: the Neural Radiance Cache's light for the pixel, the last frame's from where the
+    // surface was then (the same surface: its distance from that frame's eye agrees).
+    if (g_NrcInfo.y != 0u && g_PrevShift.w > 0.0)
+    {
+        const float4 h = float4(c, 1.0);
+        const float4 pc = float4(dot(g_PrevClip[0], h), dot(g_PrevClip[1], h), dot(g_PrevClip[2], h), dot(g_PrevClip[3], h));
+        if (pc.w > 0.0)
+        {
+            const float2 ndc = pc.xy / pc.w;
+            const int2 q = int2(floor(float2(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * float2(g_Info.yz)));
+            if (all(q >= 0) && all(q < int2(g_Info.yz)))
+            {
+                const float4 cached = g_Textures[g_NrcInfo.x].Load(int3(q, 0));
+                const float then = length(c - g_PrevShift.xyz);
+                if (cached.w > 0.0 && abs(cached.w - then) < 1.0 + 0.02 * then)
+                    irradiance += cached.rgb;
+            }
+        }
     }
 #ifdef RESTIR_RR
     if (s_path_tracing)
@@ -1333,6 +1383,10 @@ cbuffer TraceConstants : register(b0)
     float4 g_ViewZ;       // RtNrd: this frame's eye-relative world to linear view depth (the view matrix's z row)
     float4 g_NrdHit;      // RtNrd: xyz: REBLUR's hit distance parameters (A, B, C); w: the depth marking no surface
     float4 g_PrevViewZ;   // RtRayRegeneration: eye-relative world to the last frame's view depth
+    // RtNrc (the Neural Radiance Cache, rt_nrc.h):
+    uint4 g_NrcRaw[6];    // the cache's constants (the SDK's NrcConstants)
+    float4 g_NrcOrigin;   // xyz: the structures' eye in the world (the cache works in world positions)
+    uint4 g_NrcInfo;      // x: the last frame's cache light (texture index), y: 1 if usable, z: surface distances (resolve)
 };
 RaytracingAccelerationStructure g_Scene : register(t0);
 ByteAddressBuffer g_Vertices : register(t1); // float4 position, float4 TEXCOORD0; three per triangle
@@ -1817,7 +1871,8 @@ bool RtScene::ParseDebugView(const char* text, DebugView& out)
 {
     static const std::pair<const char*, DebugView> kNames[] = {
         {"off", DebugView::Off},     {"normals", DebugView::Normals}, {"depth", DebugView::Depth},
-        {"draws", DebugView::Draws}, {"lights", DebugView::Lights}, {"cache", DebugView::Cache}, {"behind", DebugView::Behind}};
+        {"draws", DebugView::Draws}, {"lights", DebugView::Lights}, {"cache", DebugView::Cache}, {"behind", DebugView::Behind},
+        {"nrc", DebugView::Nrc}};
     for (const auto& [name, view] : kNames)
         if (_stricmp(text, name) == 0)
         {
@@ -1832,6 +1887,7 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
     if (!Available() || scene.positions == nullptr || scene.vertex_count < 3)
         return nullptr;
     m_linalg.Update(m_device);
+    NrcFinish();
     if (m_blas == nullptr)
     {
         m_blas = m_device.CreateAccelerationStructure("scene BLAS (opaque)");
@@ -1905,6 +1961,8 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
                        l.inv_radius != 0.0f ? 1.0f / l.inv_radius : 0.0f, l.colour[0], l.colour[1], l.colour[2],
                        l.type == Video::SceneLight::Type::Point ? "" : Matrix(l.transform).c_str());
     }
+    if (m_view == DebugView::Nrc)
+        return DrawNrcView(scene);
     return m_view != DebugView::Off ? DrawDebugView(scene) : nullptr;
 }
 
@@ -2507,6 +2565,16 @@ namespace
         const std::string gi = kGiShader;
         return gi.substr(0, gi.find("[numthreads(8, 8, 1)]")) + common + main;
     }
+    // The same with the Neural Radiance Cache's HLSL (rt_nrc.h) in the given mode; empty
+    // without the SDK.
+    std::string NrcWith(const char* mode, const char* common, const char* main)
+    {
+        const std::string nrc = RtNrc::Hlsl(mode);
+        if (nrc.empty())
+            return {};
+        const std::string gi = kGiShader;
+        return gi.substr(0, gi.find("[numthreads(8, 8, 1)]")) + nrc + common + main;
+    }
 
     // A compute trace shader as a ray generation shader with Shader Execution Reordering
     // (RtSer; shader model 6.9 library): SER defined, its 8x8 main made the ray generation
@@ -2540,6 +2608,9 @@ namespace
         float view_z[4];        // RtNrd: eye-relative world to linear view depth
         float nrd_hit[4];       // RtNrd: hit distance parameters, depth marking no surface
         float prev_view_z[4];   // RtRayRegeneration: eye-relative world to the last frame's view depth
+        uint32_t nrc[24];       // RtNrc: the cache's constants (Rhi::RadianceCache::Constants)
+        float nrc_origin[4];    // RtNrc: the structures' eye in the world
+        uint32_t nrc_info[4];   // RtNrc: last frame's cache light (texture index), usable, surface distances
     };
 
     // 4x4 inverse (Gauss-Jordan, partial pivoting); false if singular.
@@ -2621,6 +2692,215 @@ namespace
             }
         return true;
     }
+}
+
+bool RtScene::NrcTile(void* restir_constants, Rhi::ComputeBindings& bind, uint32_t width, uint32_t height)
+{
+    if (!m_nrc_wanted || m_nrc_failed || m_path_bounces == 0)
+        return false;
+    auto fail = [&](const char* what, const std::string& why) {
+        LOG_RT(WARN, "Neural Radiance Cache (graphics.ini RtNrc): %s; the path tracer traces its further bounces as before%s%s", what,
+               why.empty() ? "" : ":\n", why.c_str());
+        m_nrc_failed = true;
+        m_nrc.reset();
+        return false;
+    };
+    if (m_nrc == nullptr)
+    {
+        std::string error;
+        if (RtNrc::Hlsl("NRC_QUERY").empty())
+            return fail("not in this build (run tools/fetch_sdks.py)", {});
+        m_nrc = m_device.CreateRadianceCache(error);
+        if (m_nrc == nullptr)
+            return fail("unavailable", error);
+        struct
+        {
+            TracePass& pass;
+            std::string source;
+            const char* name;
+        } passes[5] = {{m_nrc_clear_query, NrcWith("NRC_QUERY", kRestirCommon, RtNrc::kClearMain), "NRC: clear query paths"},
+                       {m_nrc_clear_training, NrcWith("NRC_UPDATE", kRestirCommon, RtNrc::kClearMain), "NRC: clear training paths"},
+                       {m_nrc_training, NrcWith("NRC_UPDATE", kRestirCommon, RtNrc::kTrainingMain), "NRC: training paths"},
+                       {m_nrc_resolve, NrcWith("NRC_QUERY", kRestirCommon, RtNrc::kResolveMain), "NRC: resolve"},
+                       {m_restir_sample_nrc, NrcWith("NRC_QUERY", kRestirCommon, kRestirSampleMain), "ReSTIR GI: samples (NRC queries)"}};
+        for (auto& [pass, source, name] : passes)
+        {
+            pass.pipeline = m_device.CreateComputePipeline(Source(source.c_str()), name, error);
+            if (pass.pipeline == nullptr)
+                return fail("a shader did not build", std::string(name) + ": " + error);
+        }
+        LOG_RT(INFO, "Neural Radiance Cache (graphics.ini RtNrc): %s; the path tracer's samples end at the cache, which trains on "
+                     "paths of up to %u vertices",
+               m_nrc->Name().c_str(), RtNrc::kPathVertices);
+    }
+    // Its size, and its world box around the structures' eye: made again (and the cache reset)
+    // when the eye leaves the box's middle half.
+    bool far = false;
+    for (int i = 0; i < 3; i++)
+        far = far || std::abs(m_built_eye[i] - m_nrc_center[i]) > kNrcBounds * 0.5;
+    if (!m_nrc_configured || width != m_nrc_width || height != m_nrc_height || far)
+    {
+        Rhi::RadianceCacheSettings settings;
+        settings.width = width;
+        settings.height = height;
+        for (int i = 0; i < 3; i++)
+        {
+            m_nrc_center[i] = m_built_eye[i];
+            settings.bounds_min[i] = float(m_built_eye[i] - kNrcBounds);
+            settings.bounds_max[i] = float(m_built_eye[i] + kNrcBounds);
+        }
+        settings.feature_size = 2.0f;
+        settings.max_path_vertices = RtNrc::kPathVertices;
+        settings.reset = m_nrc_configured;
+        if (!m_nrc->Configure(settings))
+            return fail("its buffers could not be made", {});
+        uint32_t tw = 0, th = 0;
+        m_nrc->TrainingSize(tw, th);
+        LOG_RT(INFO, "Neural Radiance Cache: %ux%u, %ux%u training paths, box %.0f units each way from (%.0f, %.0f, %.0f)%s", width, height, tw, th,
+               kNrcBounds, m_built_eye[0], m_built_eye[1], m_built_eye[2], m_nrc_configured ? " (moved: the cache starts over)" : "");
+        m_nrc_configured = true;
+        m_nrc_width = width;
+        m_nrc_height = height;
+        m_nrc_frame = UINT64_MAX;
+        m_nrc_light_frame = UINT64_MAX;
+        auto make = [&](std::unique_ptr<Rhi::Texture>& t, Rhi::Format format, const char* name) {
+            Rhi::TextureDesc td;
+            td.width = width;
+            td.height = height;
+            td.format = format;
+            td.unordered_access = true;
+            td.name = name;
+            t = m_device.CreateTexture(td);
+            return t != nullptr;
+        };
+        if (!make(m_nrc_light, Rhi::Format::R16G16B16A16_FLOAT, "NRC light") ||
+            !make(m_nrc_distance, Rhi::Format::R32_FLOAT, "NRC surface distance"))
+            return fail("its textures could not be made", {});
+    }
+    auto& c = *static_cast<RestirConstants*>(restir_constants);
+    uint32_t tw = 0, th = 0;
+    m_nrc->TrainingSize(tw, th);
+    for (uint32_t i = 0; i < 6; i++)
+        bind.cache_buffers[i] = m_nrc->ShaderBuffer(i);
+    for (Rhi::Buffer* b : bind.cache_buffers)
+        if (b == nullptr)
+            return fail("its buffers are missing", {});
+    // The frame's first tile: the cache's frame begins, and every path starts empty.
+    if (m_nrc_frame != m_frames)
+    {
+        if (!m_nrc->BeginFrame(1.0f))
+            return fail("its frame did not begin", {});
+        m_nrc->Constants(m_nrc_constants);
+        m_nrc_frame = m_frames;
+        std::memcpy(c.nrc, m_nrc_constants, sizeof(c.nrc));
+        Rhi::ComputeBindings clear;
+        clear.constants = &c;
+        clear.constants_size = sizeof(c);
+        for (int i = 0; i < 6; i++)
+            clear.cache_buffers[i] = bind.cache_buffers[i];
+        {
+            Rhi::ScopedMarker marker(m_device, "NRC: clear paths");
+            m_device.Dispatch(*m_nrc_clear_query.pipeline, clear, (width + 7) / 8, (height + 7) / 8, 1);
+            m_device.Dispatch(*m_nrc_clear_training.pipeline, clear, (tw + 7) / 8, (th + 7) / 8, 1);
+        }
+    }
+    std::memcpy(c.nrc, m_nrc_constants, sizeof(c.nrc));
+    for (int i = 0; i < 3; i++)
+        c.nrc_origin[i] = float(m_built_eye[i]);
+    c.nrc_origin[3] = 1.0f;
+    // The tile's training paths (the training grid's points that land in it).
+    {
+        Rhi::ScopedMarker marker(m_device, "NRC: training paths");
+        m_device.Dispatch(*m_nrc_training.pipeline, bind, (tw + 7) / 8, (th + 7) / 8, 1);
+    }
+    bind.more_outputs[3] = m_nrc_distance.get();
+    return true;
+}
+
+Rhi::Texture* RtScene::DrawNrcView(const CapturedScene& scene)
+{
+    if (m_nrc_light == nullptr || m_nrc_light_frame == UINT64_MAX || m_nrc_light_frame + 1 != m_frames || m_view_failed)
+        return nullptr;
+    if (m_nrc_view_pipeline == nullptr)
+    {
+        static const char kNrcView[] = R"HLSL(
+cbuffer ViewConstants : register(b0)
+{
+    uint4 g_View; // x: the cache light (texture index), y, z: size
+};
+Texture2D<float4> g_Textures[] : register(t0, space10);
+RWTexture2D<float4> g_Output : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= g_View.yz))
+        return;
+    const float4 v = g_Textures[g_View.x].Load(int3(id.xy, 0));
+    const float3 c = v.w > 0.0 ? max(v.rgb, 0.0) * 4.0 : float3(0.06, 0.0, 0.08);
+    g_Output[id.xy] = float4(c / (1.0 + c), 1.0);
+}
+)HLSL";
+        std::string error;
+        m_nrc_view_pipeline = m_device.CreateComputePipeline(kNrcView, "NRC: debug view", error);
+        if (m_nrc_view_pipeline == nullptr)
+        {
+            LOG_RT(ERROR, "NRC debug view: the compute shader did not build:\n%s", error.c_str());
+            m_view_failed = true;
+            return nullptr;
+        }
+    }
+    if (m_output == nullptr || m_output->Width() != scene.width || m_output->Height() != scene.height)
+    {
+        Rhi::TextureDesc td;
+        td.width = scene.width;
+        td.height = scene.height;
+        td.format = Rhi::Format::R8G8B8A8_UNORM;
+        td.unordered_access = true;
+        td.name = "ray tracing debug view";
+        m_output = m_device.CreateTexture(td);
+        if (m_output == nullptr)
+            return nullptr;
+    }
+    const uint32_t w = std::min(scene.width, m_nrc_width), h = std::min(scene.height, m_nrc_height);
+    const uint32_t constants[4] = {m_device.TextureIndex(*m_nrc_light, Rhi::Swizzle{}), w, h, 0};
+    Rhi::ComputeBindings bind;
+    bind.constants = constants;
+    bind.constants_size = sizeof(constants);
+    bind.output = m_output.get();
+    {
+        Rhi::ScopedMarker marker(m_device, "NRC: debug view");
+        m_device.Dispatch(*m_nrc_view_pipeline, bind, (w + 7) / 8, (h + 7) / 8, 1);
+    }
+    return m_output.get();
+}
+
+void RtScene::NrcFinish()
+{
+    if (m_nrc == nullptr || m_nrc_frame != m_frames || m_nrc_light_frame == m_frames)
+        return;
+    if (!m_nrc->QueryAndTrain())
+    {
+        LOG_RT(WARN, "Neural Radiance Cache: query and train failed; the path tracer traces its further bounces as before");
+        m_nrc_failed = true;
+        m_nrc.reset();
+        return;
+    }
+    RestirConstants c{};
+    std::memcpy(c.nrc, m_nrc_constants, sizeof(c.nrc));
+    c.nrc_info[2] = m_device.TextureIndex(*m_nrc_distance, Rhi::Swizzle{});
+    Rhi::ComputeBindings bind;
+    bind.constants = &c;
+    bind.constants_size = sizeof(c);
+    bind.output = m_nrc_light.get();
+    for (uint32_t i = 0; i < 6; i++)
+        bind.cache_buffers[i] = m_nrc->ShaderBuffer(i);
+    {
+        Rhi::ScopedMarker marker(m_device, "NRC: resolve");
+        m_device.Dispatch(*m_nrc_resolve.pipeline, bind, (m_nrc_width + 7) / 8, (m_nrc_height + 7) / 8, 1);
+    }
+    m_nrc_light_frame = m_frames;
+    if ((m_nrc_frames++ % 600) == 0)
+        LOG_RT(INFO, "Neural Radiance Cache: frame %llu queried and trained", static_cast<unsigned long long>(m_nrc_frames));
 }
 
 Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
@@ -2748,37 +3028,61 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
     bind.output = m_restir_info.get();
     for (int i = 0; i < 3; i++)
         bind.more_outputs[i] = written[i].get();
+    // RtNrc: the frame's cache work begins (first tile), the tile's training paths are traced,
+    // and the sample pass becomes its NRC_QUERY variant (its hits the cache's queries).
+    const bool nrc = NrcTile(&c, bind, width, height);
+    static const std::string sample_nrc_source = NrcWith("NRC_QUERY", kRestirCommon, kRestirSampleMain);
+    const std::string& sample_text = nrc ? sample_nrc_source : sample_source;
+    std::unique_ptr<Rhi::ComputePipeline>& ser_pipeline = nrc ? m_restir_sample_ser_nrc : m_restir_sample_ser;
+    bool& ser_tried = nrc ? m_ser_nrc_tried : m_ser_tried;
     // With RtSer, the sample pass (where the paths are traced) as a ray generation shader with
     // Shader Execution Reordering; made once, at the first query (else the compute one).
-    if (m_device.Capabilities().ser_on && !m_ser_tried)
+    if (m_device.Capabilities().ser_on && !ser_tried)
     {
-        m_ser_tried = true;
-        const std::string ser_source = RayGenWithSer(Source(sample_source.c_str()), m_device.Capabilities().omm_on);
+        ser_tried = true;
+        const std::string ser_source = RayGenWithSer(Source(sample_text.c_str()), m_device.Capabilities().omm_on);
         std::string error;
         if (!ser_source.empty())
-            m_restir_sample_ser = m_device.CreateRayGenPipeline(ser_source, "ReSTIR GI: samples (SER ray generation)", error);
-        if (m_restir_sample_ser == nullptr)
+            ser_pipeline = m_device.CreateRayGenPipeline(ser_source, nrc ? "ReSTIR GI: samples (SER ray generation, NRC)"
+                                                                          : "ReSTIR GI: samples (SER ray generation)", error);
+        if (ser_pipeline == nullptr)
             LOG_RT(WARN, "Shader Execution Reordering: the ray generation shader did not build; the compute pass is used:\n%s",
                    ser_source.empty() ? "its entry point was not found" : error.c_str());
         else
             LOG_RT(INFO, "Shader Execution Reordering: the ReSTIR GI sample pass runs as a ray generation shader (%s)",
                    m_device.Capabilities().ser_reorders ? "the GPU reorders" : "this GPU accepts the reorder calls but does not reorder");
     }
-    if (m_restir_sample_ser != nullptr)
+    if (ser_pipeline != nullptr)
     {
-        Rhi::ScopedMarker marker(m_device, "ReSTIR GI: samples and temporal reuse (SER)");
-        m_device.DispatchRays(*m_restir_sample_ser, bind, groups_x * 8, groups_y * 8);
+        Rhi::ScopedMarker marker(m_device, nrc ? "ReSTIR GI: samples and temporal reuse (SER, NRC queries)"
+                                               : "ReSTIR GI: samples and temporal reuse (SER)");
+        m_device.DispatchRays(*ser_pipeline, bind, groups_x * 8, groups_y * 8);
+    }
+    else if (nrc)
+    {
+        Rhi::ScopedMarker marker(m_device, "ReSTIR GI: samples and temporal reuse (NRC queries)");
+        m_device.Dispatch(*m_restir_sample_nrc.pipeline, bind, groups_x, groups_y, 1);
     }
     else
     {
         Rhi::ScopedMarker marker(m_device, passes[0].name);
         m_device.Dispatch(*m_restir_sample.pipeline, bind, groups_x, groups_y, 1);
     }
+    // The other passes bind no cache buffers; u4 is theirs again.
+    for (auto& b : bind.cache_buffers)
+        b = nullptr;
+    bind.more_outputs[3] = nullptr;
     // Pass 2 reads them (now shader resources) and writes the light.
     c.trace.info[0] = m_device.TextureIndex(*query.depth, Rhi::Swizzle{});
     for (int i = 0; i < 3; i++)
         c.reservoirs[i] = m_device.TextureIndex(*written[i], Rhi::Swizzle{});
     c.reservoirs[3] = m_device.TextureIndex(*m_restir_info, Rhi::Swizzle{});
+    // RtNrc: the cache's light from the last frame, if this tile's pixels have it.
+    if (nrc && m_nrc_light != nullptr && m_nrc_light_frame != UINT64_MAX && m_nrc_light_frame + 1 == m_frames)
+    {
+        c.nrc_info[0] = m_device.TextureIndex(*m_nrc_light, Rhi::Swizzle{});
+        c.nrc_info[1] = 1;
+    }
     // With FSR Ray Regeneration (query.ray_regeneration, where the GPU has it) or NRD: the
     // resolve writes the tile's denoiser inputs, then the denoiser, then the composite. Not with
     // DLSS Ray Reconstruction (query.guides), which denoises the frame itself. Path tracing

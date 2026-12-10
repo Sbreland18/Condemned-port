@@ -655,6 +655,7 @@ ADV_ROWS = [
     ('ADV_Masks', 'check', 'HUD and arms masks'),
     ('ADV_Omm', 'check', 'Opacity micromaps'),
     ('ADV_Ser', 'check', 'Ray reordering (SER)'),
+    ('ADV_Nrc', 'check', 'Neural radiance cache'),
     ('ADV_Dlss5', 'list', 'DLSS 5 (your own files)'),
 ]
 ADV_NOTE = 'Masks: at once. Others: next start.'

@@ -1477,9 +1477,10 @@ create the state object.
 
 ## SM 6.10 LinAlg: the neural features' check
 
-Neural Radiance Caching and Neural Texture Compression run small networks with the Shader Model
-6.10 LinAlg matrix API. Before either may run, `runtime/rt/rt_linalg.h` checks once, at the
-first ray-traced frame:
+CLAUDE.md plans the neural features (Neural Radiance Caching, Neural Texture Compression) on
+the Shader Model 6.10 LinAlg matrix API. NVIDIA's NRC SDK turned out to run its network on CUDA
+instead (see "Neural Radiance Cache"). NTC's D3D12 inference uses LinAlg. Before any LinAlg
+network may run, `runtime/rt/rt_linalg.h` checks once, at the first ray-traced frame:
 
 1. **Compile, on every GPU.** It compiles one network layer for `cs_6_10` with the pinned DXC
    1.10. The layer multiplies a vector by a 16x16 half-precision matrix (`dx::linalg::Matrix`,
@@ -1500,14 +1501,74 @@ only where `Neural()` holds. Its DXIL is cached as `*_cs610.dxil`. The PIX marke
 
 * `ctest`: `rt_linalg` checks the weights' half encodings and the reference layer. 8 of the 16
   outputs are positive, so ReLU both keeps and clears values.
-* RTX 3080 Ti, level 1, path tracing on, current driver. The log says: "the test layer compiled
-  for cs_6_10 (2872 bytes of DXIL), but the GPU or driver reports no SM 6.10 LinAlg tier
-  (shader model 6.9, LinAlg tier 0x0); neural features (NRC, NTC) off".
+* RTX 3080 Ti, level 1, path tracing on, current driver. The log says that the test layer
+  compiled for cs_6_10 (2872 bytes of DXIL), but the GPU or driver reports no SM 6.10 LinAlg
+  tier (shader model 6.9, LinAlg tier 0x0). The Neural Radiance Cache does not depend on this
+  check: NVIDIA's SDK runs its network on CUDA (see "Neural Radiance Cache").
 * Before it was wired in, I compiled the same layer by hand with `dxc -T cs_6_10`. The DXIL uses
   `linAlgMatrixLoadFromDescriptor`.
 * The GPU half of the check has not run yet: this GPU and driver report no LinAlg. It runs
   unchanged on a GPU and driver that report SM 6.10 with LinAlg, for example the RTX 5090 once
   its driver does.
+
+## Neural Radiance Cache (RtNrc)
+
+`graphics.ini RtNrc = on` works with `RtPathTracing`. It also has a PC Settings row on the
+Advanced page ("Neural radiance cache"), applied at the next start. The path tracer's samples
+stop at NVIDIA's Neural Radiance Cache instead of tracing further bounces. The cache is a small
+network that the game trains as it runs. It predicts the light that leaves a point in a given
+direction.
+
+**How it runs.** The SDK is NRC 0.16 (`runtime/thirdparty/nrc`; see
+docs/third-party-licenses.md):
+
+* `Rhi::RadianceCache` wraps it in the D3D12 backend (`d3d12_radiance_cache.cpp`).
+* The SDK owns its buffers and runs its network on CUDA through D3D12 interop. It ships the
+  CUDA DLLs it needs, so no CUDA install is required.
+* It does **not** use SM 6.10 LinAlg. It runs on the RTX 3080 Ti, which has no LinAlg. It
+  needs an NVIDIA GPU; elsewhere it reports itself unavailable and the path tracer runs as
+  before.
+
+The shaders' side lives in `runtime/rt/rt_nrc.h/.cpp`. The SDK's `Nrc.hlsli` comes in as a
+generated header; its buffers bind as root UAVs u7-u12 (`ComputeBindings::cache_buffers`).
+The GI is traced in tiles, and the cache needs whole frames, so a frame runs like this:
+
+| When | Pass (PIX marker) | What |
+|---|---|---|
+| First tile | `NRC: begin frame`, `NRC: clear paths` | The SDK's frame starts. Every query path and training path starts empty, so pixels no tile traces hold nothing stale. |
+| Each tile | `NRC: training paths` | The training grid's points that land in the tile, jittered each frame. Each is traced from its pixel's surface for up to 4 vertices, cosine-sampled. Each vertex is lit as the GI lights its hits: one engine light plus the material's emission. |
+| Each tile | `ReSTIR GI: samples and temporal reuse (NRC queries)` | The ReSTIR sample's hit becomes the pixel's query. The query asks for the light leaving that point toward the pixel, without its direct light, which ReSTIR already has. It replaces the further bounces. The path's throughput is the pixel's BRDF over the sample's pdf, before the texture, so the answer is weighed as the resolve weighs the sample. |
+| Swap | `NRC: query and train`, `NRC: resolve` | The SDK answers the queries and trains. Each pixel's answer times its throughput goes into the cache light texture, with the surface's distance. |
+| Next frame | ReSTIR resolve | The cache light is added to the pixel's light before the texture, and so before the denoiser. It is taken from where the surface was in the last frame, if the distances agree, like the reservoir history. |
+
+The cache's box is ±16384 units around the eye. When the eye leaves its middle half, the box
+moves and the cache starts over. Before the SDK reallocates its buffers, the GPU is idled and
+the open frame closed. Without that, the game crashed when the camera jumped to the next area
+(the first test run).
+
+**Debug view:** `--rt-view nrc` shows the cache light, tone-mapped at 4x.
+
+**Verification** (RTX 3080 Ti, level 1, `RtPathTracing = on`, `RtNrc = on`, 225 s):
+
+* The SDK starts ("Network is successfully initialized").
+* The cache is 1728x720 with a 229x95 training grid. About 12,600 frames were queried and
+  trained.
+* At the camera jump (about 82 s), the cache moved and started over, and the game ran on.
+* 57.7 fps, against 58.9 fps with further bounces.
+* In the final frame, the picture matches the path tracer without the cache. The mean
+  brightness of the frame is 37.3 against 37.6.
+* `--rt-view nrc` shows the cache's light around the lamp-lit doorway and the floor below it,
+  and next to nothing in the unlit parts of the alley.
+
+* With `--gpu-validation` (150 s, through the camera jump), the D3D12 debug layer reported no
+  errors. It gave one new warning, ID 1328: the SDK creates its buffers with an initial state
+  that D3D12 ignores for buffers.
+
+**Not yet:**
+
+* The cache's light is one frame late; it follows the reservoirs' reprojection.
+* `maxExpectedAverageRadianceValue` is the SDK's default 1.0, and the feature size is 2 units.
+  Neither has been tuned.
 
 ## Ray tracing pipelines in the pipeline cache
 

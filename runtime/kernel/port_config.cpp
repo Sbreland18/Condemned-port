@@ -159,6 +159,11 @@ MaskBuffers = off
 OpacityMicromaps = off
 RtSer = off
 
+# NVIDIA Neural Radiance Cache (with RtPathTracing, NVIDIA GPUs): the GI's paths end at a small
+# network the game trains as it runs, which brings in the light of the further bounces. on /
+# off, applied at the next start.
+RtNrc = off
+
 # DLSS 5 slot (GeForce RTX 50 only): on loads DLSS 5 files that you supply yourself, from your
 # own authorised NVIDIA SDK, placed in the dlss5 folder next to the game. Nothing is included
 # or downloaded. Applied at the next start.
@@ -411,6 +416,8 @@ Preset = auto
                     ok = ParseBool(value, c.opacity_micromaps);
                 else if (Is(name, "RtSer"))
                     ok = ParseBool(value, c.rt_ser);
+                else if (Is(name, "RtNrc"))
+                    ok = ParseBool(value, c.rt_nrc);
                 else if (Is(name, "Dlss5"))
                     ok = ParseBool(value, c.dlss5);
                 else if (Is(name, "RenderTier"))

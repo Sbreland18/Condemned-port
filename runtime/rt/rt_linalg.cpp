@@ -95,7 +95,7 @@ void LinAlgCheck::Update(Rhi::Device& device)
         if (m_pipeline == nullptr)
         {
             LOG_RT(INFO, "SM 6.10 LinAlg: the test layer compiled for cs_6_10 (%zu bytes of DXIL), but %s (shader model %u.%u, LinAlg tier 0x%X); "
-                         "neural features (NRC, NTC) off",
+                         "LinAlg-based neural features off (the NRC SDK runs on CUDA and does not need it)",
                    dxil, error.c_str(), caps.shader_model >> 4, caps.shader_model & 15, caps.linalg_tier);
             return;
         }

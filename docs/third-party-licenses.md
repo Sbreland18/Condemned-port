@@ -215,6 +215,38 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - **Used by.** `runtime/rt/rt_denoiser.cpp` and `runtime/rt/rt_scene.cpp`; see
   `docs/phase5-rt.md`, Denoising.
 
+## NVIDIA Neural Radiance Cache (NRC) SDK: the path tracer's radiance cache
+
+- **Source.** <https://github.com/NVIDIA-RTX/NRC>, tag `v0.16.0.0` (commit `7de30e4e`). The
+  headers come from the repository. The DLLs and the import library are Git LFS objects,
+  served by GitHub's media host; each one's pinned SHA-256 is its LFS object id.
+  `tools/fetch_sdks.py` puts them in the git-ignored `runtime/thirdparty/nrc/`:
+  - `Include/*.h`, `Include/*.hlsli`
+  - `Bin/x64/NRC_D3D12.dll`, `cudart64_13.dll`, `nvrtc64_130_0.dll`, `nvrtc-builtins64_134.dll`
+  - `Lib/x64/NRC_D3D12.lib`
+  - `License.md`, `Readme.md`
+
+  No sign-in, developer account or click-through is involved. Spencer approved the download.
+- **No CUDA install.** The SDK ships the CUDA runtime and NVRTC DLLs it uses. The CUDA
+  Toolkit is not needed to build or run it. It needs an NVIDIA GPU.
+- **Build.** The D3D12 backend compiles `d3d12_radiance_cache.cpp` against the headers and
+  links the import library. `NRC_D3D12.dll` is delay-loaded, so the game starts without it.
+  At configure time, CMake turns the SDK's HLSL into a header in the build folder for the path
+  tracer's shaders. The four DLLs are copied next to the executable. Nothing from the SDK is
+  committed.
+- **Licence.** The **NVIDIA RTX SDKs License** (`License.md`, the same as NRD's and the DLSS
+  runtime's), with its RTX supplement. It is accepted by use. Clauses to keep in mind before
+  any public release (my reading, not legal advice):
+  - The SDK may ship only inside an application with "material additional functionality"
+    (§1(c), §2(a)), never on its own (§4(b)).
+  - It may not be made subject to an open-source licence (§4(e)). It is fetched, never
+    committed.
+  - The supplement asks for NVIDIA's attribution in the credits (§7.1(c)).
+  - The CUDA runtime and NVRTC DLLs come with the SDK. I have not checked them against the
+    CUDA Toolkit's own redistribution terms.
+- **Used by.** `runtime/gpu/d3d12/d3d12_radiance_cache.cpp`, `runtime/rt/rt_nrc.cpp` and
+  `runtime/rt/rt_scene.cpp`; see `docs/phase5-rt.md`, "Neural Radiance Cache".
+
 ## Vulkan: Vulkan-Headers, volk, Vulkan Memory Allocator (Phase 6)
 
 - **Source.** Each comes from its GitHub repository's source archive at a pinned commit, checked
