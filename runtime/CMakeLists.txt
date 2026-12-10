@@ -115,9 +115,17 @@ endif()
 # The DirectX Shader Compiler (Microsoft-signed binaries from the XenosRecomp submodule: the
 # Windows DLLs, or the Linux shared libraries) next to a target that loads it at run time.
 set(XENOS_RECOMP_DIR "${PROJECT_SOURCE_DIR}/tools/XenosRecomp")
-if(WIN32)
+# On Windows the pinned DXC 1.10 (tools/fetch_sdks.py, runtime/thirdparty/dxc-1.10) is used when
+# it was fetched: Shader Model 6.9 (DXR 1.2 Shader Execution Reordering, RtSer) and 6.10 need it.
+# Without it, the submodule's DXC 1.8 (shader model 6.8 and lower; RtSer stays off).
+set(CONDEMNED_DXC110_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/dxc-1.10/bin/x64")
+if(WIN32 AND EXISTS "${CONDEMNED_DXC110_DIR}/dxcompiler.dll" AND EXISTS "${CONDEMNED_DXC110_DIR}/dxil.dll")
+    set(CONDEMNED_DXC_FILES "${CONDEMNED_DXC110_DIR}/dxcompiler.dll" "${CONDEMNED_DXC110_DIR}/dxil.dll")
+    message(STATUS "DXC: 1.10 (runtime/thirdparty/dxc-1.10)")
+elseif(WIN32)
     set(CONDEMNED_DXC_FILES "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxcompiler.dll"
                             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/bin/x64/dxil.dll")
+    message(STATUS "DXC: 1.8 (the XenosRecomp submodule's; run tools/fetch_sdks.py for 1.10)")
 else()
     set(CONDEMNED_DXC_FILES "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/lib/x64/libdxcompiler.so"
                             "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/lib/x64/libdxil.so")

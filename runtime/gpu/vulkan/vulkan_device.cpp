@@ -1650,6 +1650,8 @@ namespace
                 VkAccelerationStructureGeometryKHR d{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
                 d.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
                 d.flags = g.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+                // VERIFIED_NOOP: g.opacity (opacity micromaps) is given only where RenderCaps::omm_on,
+                // which this backend never reports; the triangles stay ordinary.
                 auto& t = d.geometry.triangles;
                 t.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
                 t.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
@@ -1823,6 +1825,13 @@ namespace
         void Dispatch(Rhi::ComputePipeline& pipeline, const Rhi::ComputeBindings& bindings, uint32_t x, uint32_t y, uint32_t z) override
         {
             auto& p = static_cast<VulkanComputePipeline&>(pipeline);
+            if (static bool logged = false; bindings.output_buffer != nullptr && !logged)
+            {
+                // Only the opacity bake writes a buffer, and it runs only where RenderCaps::omm_on
+                // (D3D12, DXR 1.2); this backend does not bind u6.
+                logged = true;
+                LOG_GPU(WARN, "Vulkan: a compute dispatch's buffer output (u6) is not bound by this backend; ignored");
+            }
             if (!m_ray_tracing || p.fixed || !EnsureOpen())
                 return;
             BeginCompute();

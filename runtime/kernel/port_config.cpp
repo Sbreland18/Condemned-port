@@ -151,6 +151,14 @@ AgilitySdk = on
 # the DLSS 5 slot below. on / off.
 MaskBuffers = off
 
+# DXR 1.2 (ray tracing tier 1.2 GPUs and drivers): OpacityMicromaps bakes the alpha-tested
+# geometry's opacity (the fence, the litter) so the GPU skips the texture test where a triangle
+# is wholly solid or wholly clear; RtSer runs the path tracer's bounces with Shader Execution
+# Reordering (the GPU regroups its threads by what they hit, where the GPU can). on / off,
+# applied at the next start.
+OpacityMicromaps = off
+RtSer = off
+
 # DLSS 5 slot (GeForce RTX 50 only): on loads DLSS 5 files that you supply yourself, from your
 # own authorised NVIDIA SDK, placed in the dlss5 folder next to the game. Nothing is included
 # or downloaded. Applied at the next start.
@@ -399,6 +407,10 @@ Preset = auto
                     ok = ParseBool(value, c.agility_sdk);
                 else if (Is(name, "MaskBuffers"))
                     ok = ParseBool(value, c.mask_buffers);
+                else if (Is(name, "OpacityMicromaps"))
+                    ok = ParseBool(value, c.opacity_micromaps);
+                else if (Is(name, "RtSer"))
+                    ok = ParseBool(value, c.rt_ser);
                 else if (Is(name, "Dlss5"))
                     ok = ParseBool(value, c.dlss5);
                 else if (Is(name, "RenderTier"))

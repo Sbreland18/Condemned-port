@@ -79,8 +79,8 @@ namespace Rhi
                  c.agility_version != 0 ? std::to_string(c.agility_version).c_str() : "not loaded (Windows's D3D12)",
                  c.ray_tracing ? "yes" : "no", c.dxr_tier / 10, c.dxr_tier % 10,
                  c.shader_model != 0 ? (std::to_string(c.shader_model >> 4) + "." + std::to_string(c.shader_model & 15)).c_str() : "n/a",
-                 c.ser ? (c.ser_reorders ? "yes (reorders)" : "yes (API only, no reordering on this GPU)") : "no",
-                 c.omm ? "yes" : "no",
+                 c.ser ? (std::string(c.ser_reorders ? "yes (reorders)" : "yes (API only, no reordering on this GPU)") + (c.ser_on ? ", in use" : "")).c_str() : "no",
+                 c.omm ? (c.omm_on ? "yes, in use" : "yes") : "no",
                  c.Neural() ? "yes" : (c.shader_model >= 0x6A ? "no (driver reports no LinAlg tier; NVIDIA's needs its developer driver)"
                                                                : "no (needs SM 6.10: the Agility SDK runtime and a driver with it)"),
                  c.dlss ? "yes" : "no", c.dlss_rr ? "yes" : "no", c.dlss5_files ? (c.dlss5_feature ? "present, feature reported by Streamline" : "present, not loaded") : "not supplied", TierName(tier),

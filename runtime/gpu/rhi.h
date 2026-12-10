@@ -366,7 +366,15 @@ namespace Rhi
         Buffer* vertices = nullptr;
         uint32_t offset = 0, vertex_count = 0, stride = kCapturedVertexBytes;
         bool opaque = true;
+        // Opacity micromaps (DXR 1.2; RenderCaps::omm_on): from `opacity_offset` in `opacity`,
+        // one uint32 a triangle, its whole-triangle state (kOpacity*). The triangle's
+        // non-opaque hits are then resolved by the hardware where the state is known; unknown
+        // ones still reach the shader as candidates.
+        Buffer* opacity = nullptr;
+        uint32_t opacity_offset = 0;
     };
+    // Whole-triangle opacity states (D3D12_RAYTRACING_OPACITY_MICROMAP_STATE, subdivision 0).
+    constexpr uint32_t kOpacityTransparent = 0, kOpacityOpaque = 1, kOpacityUnknownTransparent = 2, kOpacityUnknownOpaque = 3;
     struct RayInstance
     {
         AccelerationStructure* blas = nullptr;
@@ -385,6 +393,7 @@ namespace Rhi
     //   RaytracingAccelerationStructure t0     scene
     //   ByteAddressBuffer t1, t2               buffers[0], buffers[1]
     //   RWTexture2D<float4> u0                 output (a texture made with unordered_access)
+    //   RWByteAddressBuffer u6                 output_buffer (a buffer, written)
     //   Texture2D<float4> g_Textures[] : register(t0, space10), SamplerState g_Samplers[] :
     //   register(s0, space11)                  the bindless textures and samplers (TextureIndex,
     //                                          SamplerIndex)
@@ -396,6 +405,7 @@ namespace Rhi
         Buffer* buffers[2] = {};
         Texture* output = nullptr;            // u0
         Texture* more_outputs[5] = {};        // u1-u5 (RWTexture2D, written; not read back as UAVs)
+        Buffer* output_buffer = nullptr;      // u6 (RWByteAddressBuffer, written)
     };
 
     // A compute shader compiled elsewhere (DXIL, shader model 6.x, for D3D12; SPIR-V for Vulkan,
@@ -666,6 +676,20 @@ namespace Rhi
         {
             (void)ticket, (void)data;
             return false;
+        }
+        // A ray generation shader (DXR 1.2 Shader Execution Reordering, RenderCaps::ser_on): HLSL
+        // for a shader model 6.9 library whose `main` is [shader("raygeneration")], reading the
+        // registers of ComputeBindings as a compute shader does; it traces inline only (no hit
+        // groups or miss shaders). Run by DispatchRays, one thread a ray (width x height).
+        virtual std::unique_ptr<ComputePipeline> CreateRayGenPipeline(const std::string& hlsl, const char* name, std::string& error)
+        {
+            (void)hlsl, (void)name;
+            error = "no ray generation pipelines on this device";
+            return nullptr;
+        }
+        virtual void DispatchRays(ComputePipeline& pipeline, const ComputeBindings& bindings, uint32_t width, uint32_t height)
+        {
+            (void)pipeline, (void)bindings, (void)width, (void)height; // VERIFIED_NOOP: no pipeline is made without CreateRayGenPipeline
         }
         virtual std::unique_ptr<ComputePipeline> CreateComputePipeline(const std::string& hlsl, const char* name, std::string& error)
         {

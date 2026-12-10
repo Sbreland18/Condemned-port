@@ -33,6 +33,8 @@ namespace Rhi
         bool ser = false;               // Shader Execution Reordering available (DXR 1.2)
         bool ser_reorders = false;      // ... and the hardware actually reorders
         bool omm = false;               // Opacity Micromaps (DXR 1.2)
+        bool omm_on = false;            // ... and in use (graphics.ini OpacityMicromaps)
+        bool ser_on = false;            // SER in use (graphics.ini RtSer; ray generation pipelines)
         bool dlss = false;              // DLSS Super Resolution through Streamline
         bool dlss_rr = false;           // DLSS Ray Reconstruction
         bool dlss5_files = false;       // user-supplied DLSS 5 files present (never shipped; dlss5_slot.h)

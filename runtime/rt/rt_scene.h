@@ -122,6 +122,10 @@ private:
     bool m_restir = true;
     uint32_t m_path_bounces = 0;
     TracePass m_restir_sample, m_restir_resolve;
+    // The sample pass as a ray generation shader with Shader Execution Reordering (RtSer,
+    // RenderCaps::ser_on), when it builds.
+    std::unique_ptr<Rhi::ComputePipeline> m_restir_sample_ser;
+    bool m_ser_tried = false;
     std::unique_ptr<Rhi::Texture> m_reservoirs[2][3], m_restir_info;
     uint32_t m_restir_set = 0;          // the set this frame writes
     uint64_t m_restir_frame = UINT64_MAX; // m_frames at the last query
@@ -258,6 +262,16 @@ private:
     std::vector<BoundsRead> m_bounds_reads;
     uint64_t m_cache_bytes = 0, m_cache_moved = 0, m_cache_missing = 0, m_cache_shared = 0, m_cache_near = 0, m_last_scene_frame = 0;
     double m_last_eye[3] = {};
+    // Opacity micromaps (DXR 1.2, RenderCaps::omm_on; docs/phase5-rt.md "DXR 1.2"): each
+    // alpha-tested triangle's opacity, baked every frame from its texture (BakeOpacity), linked
+    // to the alpha-tested structure; a count of the states read back now and then.
+    void BakeOpacity(const CapturedScene& scene, std::vector<Rhi::RayGeometry>& alpha);
+    std::unique_ptr<Rhi::ComputePipeline> m_opacity_pipeline, m_opacity_count_pipeline;
+    std::unique_ptr<Rhi::Buffer> m_opacity, m_opacity_records;
+    std::unique_ptr<Rhi::Texture> m_opacity_counts;
+    uint64_t m_opacity_read = 0, m_opacity_frames = 0;
+    uint32_t m_opacity_triangles = 0;
+    bool m_opacity_failed = false;
     std::unique_ptr<Rhi::ComputePipeline> m_bounds_pipeline;
     std::unique_ptr<Rhi::Buffer> m_bounds_ranges;
     std::unique_ptr<Rhi::Texture> m_bounds_output;

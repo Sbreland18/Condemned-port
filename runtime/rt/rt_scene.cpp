@@ -191,6 +191,15 @@ void main(uint3 id : SV_DispatchThreadID)
     //   B: the light it sends towards the pixel (albedo there times its direct light), M (count)
     //   C: the pixel's own position (relative to the camera eye), its normal packed
     constexpr char kRestirCommon[] = R"HLSL(
+// Shader Execution Reordering (RtSer: the sample pass as a ray generation shader, SM 6.9): after
+// each bounce's ray, the GPU may regroup the threads by what they hit (the hit's geometry, a
+// run of draws, as the coherence hint), so the shading that follows (texture, lights) runs
+// together. Without SER, nothing.
+#ifdef SER
+#define SER_REORDER(q) dx::MaybeReorderThread(dx::HitObject::FromRayQuery(q), q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0x80u | (q.CommittedGeometryIndex() & 0x7Fu) : 0u, 8)
+#else
+#define SER_REORDER(q)
+#endif
 RWTexture2D<float4> g_ReservoirA : register(u1);
 RWTexture2D<float4> g_ReservoirB : register(u2);
 RWTexture2D<float4> g_ReservoirC : register(u3);
@@ -364,6 +373,7 @@ float3 FurtherBounces(float3 p, float3 n, inout uint rng)
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
         q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
         q.Proceed();
+        SER_REORDER(q);
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
             break;
         const float hit_t = q.CommittedRayT();
@@ -485,6 +495,7 @@ void main(uint3 id : SV_DispatchThreadID)
             RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
             q.TraceRayInline(g_Scene, RAY_FLAG_NONE, kOpaqueMask, ray);
             q.Proceed();
+            SER_REORDER(q);
             float3 x = 0.0, L = 0.0;
             if (dot(n, dir) > 0.0 && q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
@@ -1600,6 +1611,199 @@ void main(uint3 id : SV_DispatchThreadID)
 
 namespace
 {
+    // The opacity bake (RtScene::BakeOpacity): one thread a triangle. A triangle whose texture
+    // passes the alpha test (alpha >= 0.5, the trace shaders' threshold) at every point of a
+    // grid at most half a texel apart is opaque, one that fails everywhere transparent, any
+    // other unknown (the trace shaders still test it). The grid samples the top mip level
+    // with the draw's sampler; a triangle needing more than kMaxGrid points a side is left
+    // unknown rather than sampled sparsely.
+    constexpr char kOpacityShader[] = R"HLSL(
+cbuffer Constants : register(b0)
+{
+    uint4 g_Info; // x: records, y: triangles
+};
+ByteAddressBuffer g_Vertices : register(t1);
+ByteAddressBuffer g_Records : register(t2); // per draw: first triangle, count, first state, texture; sampler, flags, 0, 0
+RWByteAddressBuffer g_States : register(u6);
+Texture2D<float4> g_Textures[] : register(t0, space10);
+SamplerState g_Samplers[] : register(s0, space11);
+static const uint kMaxGrid = 48;
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const uint i = id.y * 65535u * 64u + id.x;
+    if (i >= g_Info.y)
+        return;
+    uint lo = 0, hi = g_Info.x; // the last record whose first state is <= i
+    while (hi - lo > 1u)
+    {
+        const uint mid = (lo + hi) / 2u;
+        if (g_Records.Load(mid * 32u + 8u) <= i)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    const uint4 r = g_Records.Load4(lo * 32u);
+    const uint2 r2 = g_Records.Load2(lo * 32u + 16u);
+    uint state = 1u; // opaque: a draw without a texture blocks everywhere (the trace shaders' rule)
+    if ((r2.y & 1u) != 0u)
+    {
+        const uint prim = r.x + (i - r.z);
+        const float2 ta = asfloat(g_Vertices.Load2(prim * 96u + 16u)), tb = asfloat(g_Vertices.Load2(prim * 96u + 48u)),
+                     tc = asfloat(g_Vertices.Load2(prim * 96u + 80u));
+        Texture2D<float4> texture = g_Textures[r.w];
+        SamplerState smp = g_Samplers[r2.x];
+        uint w, h;
+        texture.GetDimensions(w, h);
+        const float2 e1 = (tb - ta) * float2(w, h), e2 = (tc - ta) * float2(w, h), e3 = (tc - tb) * float2(w, h);
+        const float side = max(max(length(e1), length(e2)), length(e3)); // the longest edge, in texels
+        const uint n = uint(ceil(2.0 * side)) + 1u;
+        if (n > kMaxGrid || any(isnan(ta + tb + tc)))
+            state = 3u; // unknown (opaque)
+        else
+        {
+            bool pass = false, fail = false;
+            for (uint a = 0; a <= n && !(pass && fail); a++)
+                for (uint b = 0; a + b <= n && !(pass && fail); b++)
+                {
+                    const float2 bary = float2(a, b) / float(n);
+                    const float alpha = texture.SampleLevel(smp, ta + bary.x * (tb - ta) + bary.y * (tc - ta), 0.0).a;
+                    pass = pass || alpha >= 0.5;
+                    fail = fail || alpha < 0.5;
+                }
+            state = pass && fail ? 3u : pass ? 1u : 0u;
+        }
+    }
+    g_States.Store(i * 4u, state);
+}
+)HLSL";
+
+    // A count of the baked states (a texel: transparent, opaque, unknown, all), for the log.
+    constexpr char kOpacityCountShader[] = R"HLSL(
+cbuffer Constants : register(b0)
+{
+    uint4 g_Info; // y: triangles
+};
+ByteAddressBuffer g_States : register(t1);
+RWTexture2D<float4> g_Output : register(u0);
+groupshared uint s_counts[4];
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_GroupThreadID)
+{
+    if (id.x < 4u)
+        s_counts[id.x] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint c[4] = {0u, 0u, 0u, 0u};
+    for (uint i = id.x; i < g_Info.y; i += 256u)
+        c[min(g_States.Load(i * 4u), 3u)]++;
+    InterlockedAdd(s_counts[0], c[0]);
+    InterlockedAdd(s_counts[1], c[1]);
+    InterlockedAdd(s_counts[2], c[2] + c[3]);
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x == 0u)
+        g_Output[uint2(0, 0)] = float4(s_counts[0], s_counts[1], s_counts[2], g_Info.y);
+}
+)HLSL";
+}
+
+void RtScene::BakeOpacity(const CapturedScene& scene, std::vector<Rhi::RayGeometry>& alpha)
+{
+    if (m_opacity_failed || alpha.empty())
+        return;
+    if (m_opacity_pipeline == nullptr)
+    {
+        std::string error;
+        m_opacity_pipeline = m_device.CreateComputePipeline(kOpacityShader, "Opacity micromaps: bake", error);
+        if (m_opacity_pipeline != nullptr)
+            m_opacity_count_pipeline = m_device.CreateComputePipeline(kOpacityCountShader, "Opacity micromaps: count", error);
+        Rhi::TextureDesc td;
+        td.format = Rhi::Format::R32G32B32A32_FLOAT;
+        td.unordered_access = true;
+        td.name = "Opacity micromaps: counts";
+        m_opacity_counts = m_device.CreateTexture(td);
+        if (m_opacity_pipeline == nullptr || m_opacity_count_pipeline == nullptr || m_opacity_counts == nullptr)
+        {
+            LOG_RT(ERROR, "Opacity micromaps: the bake shaders did not build; alpha-tested geometry keeps the shader test:\n%s", error.c_str());
+            m_opacity_failed = true;
+            return;
+        }
+    }
+    // Per alpha-tested draw: its triangles' place among the positions and among the states
+    // (the alpha-tested draws' triangles in order, as the alpha list holds them).
+    std::vector<uint32_t> records;
+    uint32_t triangles = 0;
+    for (const CapturedDraw& d : scene.draws)
+    {
+        if (!d.alpha_test || d.vertex_count < 3)
+            continue;
+        const uint32_t count = d.vertex_count / 3;
+        const uint32_t record[8] = {d.first_vertex / 3, count, triangles, d.texture, d.sampler, d.has_texture ? 1u : 0u, 0u, 0u};
+        records.insert(records.end(), std::begin(record), std::end(record));
+        triangles += count;
+    }
+    if (triangles == 0)
+        return;
+    const uint32_t bytes = triangles * 4;
+    if (m_opacity == nullptr || m_opacity->Size() < bytes)
+        m_opacity = m_device.CreateBuffer(std::max<uint32_t>(bytes * 2, 4096), "opacity micromaps: states");
+    const uint32_t record_bytes = uint32_t(records.size() * 4);
+    if (m_opacity_records == nullptr || m_opacity_records->Size() < record_bytes)
+        m_opacity_records = m_device.CreateBuffer(std::max<uint32_t>(record_bytes * 2, 4096), "opacity micromaps: draws");
+    if (m_opacity == nullptr || m_opacity_records == nullptr)
+    {
+        LOG_RT(ERROR, "Opacity micromaps: buffers of %u bytes could not be made; off", bytes);
+        m_opacity_failed = true;
+        return;
+    }
+    m_device.UploadBuffer(*m_opacity_records, 0, records.data(), record_bytes);
+    const uint32_t constants[4] = {uint32_t(records.size() / 8), triangles, 0, 0};
+    Rhi::ComputeBindings bind;
+    bind.constants = constants;
+    bind.constants_size = sizeof(constants);
+    bind.buffers[0] = scene.positions;
+    bind.buffers[1] = m_opacity_records.get();
+    bind.output_buffer = m_opacity.get();
+    {
+        Rhi::ScopedMarker marker(m_device, "Opacity micromaps: bake");
+        const uint32_t groups = (triangles + 63) / 64;
+        m_device.Dispatch(*m_opacity_pipeline, bind, std::min<uint32_t>(groups, 65535), (groups + 65534) / 65535, 1);
+    }
+    // Each alpha-tested geometry's states start where its first draw's do: the alpha list
+    // joins consecutive draws, whose states are consecutive too.
+    uint32_t at = 0;
+    for (Rhi::RayGeometry& g : alpha)
+    {
+        g.opacity = m_opacity.get();
+        g.opacity_offset = at * 4;
+        at += g.vertex_count / 3;
+    }
+    m_opacity_triangles = triangles;
+    // Now and then, how many of each state (logged when it is back).
+    std::vector<uint8_t> data;
+    if (m_opacity_read != 0 && m_device.FetchRead(m_opacity_read, data))
+    {
+        m_opacity_read = 0;
+        float c[4] = {};
+        if (data.size() >= sizeof(c))
+            std::memcpy(c, data.data(), sizeof(c));
+        LOG_RT(INFO, "Opacity micromaps: %.0f alpha-tested triangles: %.0f opaque, %.0f transparent (the hardware decides), %.0f unknown (the shader tests)",
+               c[3], c[1], c[0], c[2]);
+    }
+    if (m_opacity_frames++ % 600 == 0 && m_opacity_read == 0)
+    {
+        Rhi::ComputeBindings count;
+        count.constants = constants;
+        count.constants_size = sizeof(constants);
+        count.buffers[0] = m_opacity.get();
+        count.output = m_opacity_counts.get();
+        Rhi::ScopedMarker marker(m_device, "Opacity micromaps: count");
+        m_device.Dispatch(*m_opacity_count_pipeline, count, 1, 1, 1);
+        m_opacity_read = m_device.RequestRead(*m_opacity_counts);
+    }
+}
+
+namespace
+{
     std::string Matrix(const float (&m)[16])
     {
         char text[256];
@@ -1656,6 +1860,8 @@ Rhi::Texture* RtScene::OnSceneCaptured(const CapturedScene& scene)
     }
     // Each instance's ID is where its geometries start in m_geometry_starts (the debug views
     // find a hit triangle's place in the positions through it).
+    if (m_device.Capabilities().omm_on)
+        BakeOpacity(scene, alpha);
     std::vector<Rhi::RayInstance> instances;
     m_geometry_starts.clear();
     auto add = [&](Rhi::AccelerationStructure& blas, const std::vector<Rhi::RayGeometry>& list, uint8_t mask) {
@@ -2301,6 +2507,28 @@ namespace
         return gi.substr(0, gi.find("[numthreads(8, 8, 1)]")) + common + main;
     }
 
+    // A compute trace shader as a ray generation shader with Shader Execution Reordering
+    // (RtSer; shader model 6.9 library): SER defined, its 8x8 main made the ray generation
+    // entry (one ray a pixel, the same pixel for the same thread index), and, with opacity
+    // micromaps on, its ray queries allowed to meet them (an SM 6.9 shader states it in the
+    // RayQuery type; the pipeline flag covers only older shader models).
+    std::string RayGenWithSer(std::string source, bool opacity_micromaps)
+    {
+        const std::string entry = "[numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID)\n{\n";
+        const size_t at = source.find(entry);
+        if (at == std::string::npos)
+            return {};
+        source.replace(at, entry.size(), "[shader(\"raygeneration\")]\nvoid main()\n{\n    const uint3 id = DispatchRaysIndex();\n");
+        if (opacity_micromaps)
+            for (size_t p = source.find("RayQuery<"); p != std::string::npos; p = source.find("RayQuery<", p + 1))
+            {
+                const size_t close = source.find('>', p);
+                if (close != std::string::npos)
+                    source.insert(close, ", RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS");
+            }
+        return "#define SER 1\n" + source;
+    }
+
     struct RestirConstants
     {
         TraceConstants trace;
@@ -2519,6 +2747,28 @@ Rhi::Texture* RtScene::TraceRestir(const TraceQuery& query, bool occlusion)
     bind.output = m_restir_info.get();
     for (int i = 0; i < 3; i++)
         bind.more_outputs[i] = written[i].get();
+    // With RtSer, the sample pass (where the paths are traced) as a ray generation shader with
+    // Shader Execution Reordering; made once, at the first query (else the compute one).
+    if (m_device.Capabilities().ser_on && !m_ser_tried)
+    {
+        m_ser_tried = true;
+        const std::string ser_source = RayGenWithSer(Source(sample_source.c_str()), m_device.Capabilities().omm_on);
+        std::string error;
+        if (!ser_source.empty())
+            m_restir_sample_ser = m_device.CreateRayGenPipeline(ser_source, "ReSTIR GI: samples (SER ray generation)", error);
+        if (m_restir_sample_ser == nullptr)
+            LOG_RT(WARN, "Shader Execution Reordering: the ray generation shader did not build; the compute pass is used:\n%s",
+                   ser_source.empty() ? "its entry point was not found" : error.c_str());
+        else
+            LOG_RT(INFO, "Shader Execution Reordering: the ReSTIR GI sample pass runs as a ray generation shader (%s)",
+                   m_device.Capabilities().ser_reorders ? "the GPU reorders" : "this GPU accepts the reorder calls but does not reorder");
+    }
+    if (m_restir_sample_ser != nullptr)
+    {
+        Rhi::ScopedMarker marker(m_device, "ReSTIR GI: samples and temporal reuse (SER)");
+        m_device.DispatchRays(*m_restir_sample_ser, bind, groups_x * 8, groups_y * 8);
+    }
+    else
     {
         Rhi::ScopedMarker marker(m_device, passes[0].name);
         m_device.Dispatch(*m_restir_sample.pipeline, bind, groups_x, groups_y, 1);

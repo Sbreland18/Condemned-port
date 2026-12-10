@@ -1371,6 +1371,110 @@ on an RX 9000 series card. Things to look at there:
 - Material type 0 everywhere. AMD's guide recommends starting there.
 - The guide's tunables (`FfxApiConfigureDenoiserKey`) are left at their defaults.
 
+## DXR 1.2: opacity micromaps and Shader Execution Reordering (`OpacityMicromaps`, `RtSer`)
+
+Both are on PC Settings > Advanced, off by default, and apply at the next start. Both need DXR
+tier 1.2; without it each logs why it stays off. The start-up capability log says
+"Opacity Micromaps yes, in use" and "Shader Execution Reordering ..., in use".
+
+### Opacity micromaps
+
+**What it does.** The alpha-tested geometry is the chain-link fence and the litter. Without
+micromaps, every ray that meets one of its triangles asks the shader to test the texture's alpha
+(`Occluder`, kAlphaTestedMask). With micromaps:
+
+* each frame, `RtScene::BakeOpacity` classifies every alpha-tested triangle (one thread each):
+  * **opaque**: every point of a grid at most half a texel apart (top mip level, the draw's
+    sampler) passes alpha >= 0.5, the trace shaders' threshold;
+  * **transparent**: every point fails;
+  * **unknown**: otherwise, or when the triangle would need more than 48 points a side.
+* The alpha-tested structure is built as `D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES` linked to
+  those states.
+* The hardware then commits opaque triangles and skips transparent ones on its own. Only unknown
+  ones reach the shader as candidates, which test them as before.
+
+**Whole-triangle states only.** The micromaps are subdivision level 0: four 4-state micromaps,
+one per state, built once. A triangle's index is its state. Finer subdivision would need the
+micro-triangle order (the "bird curve"), and I did not guess it:
+
+* the D3D spec gives the order only as a figure;
+* the only code for it I found is in NVIDIA's OMM SDK, under the NVIDIA RTX SDKs licence.
+
+A level-0 micromap has one 2-bit state, and its byte repeats that state four times, so the bit
+order within the byte does not matter.
+
+**Pipelines.** A ray query in a pre-SM 6.9 shader that meets a micromap triangle is undefined
+unless its pipeline allows it. So while the setting is on, every compute and draw pipeline
+carries `D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS` (0x80;
+from the Agility SDK 1.621 header, missing from the Windows SDK's). The SM 6.9 SER shader below
+states it in its `RayQuery` type instead. Pipelines with the flag are cached in an `omm`
+subfolder, because a library entry loads only with the description it was stored with.
+
+New RHI pieces: `RayGeometry::opacity`, and `ComputeBindings::output_buffer` (u6, a root UAV;
+the bake writes the states with it).
+
+**Verification on the RTX 3080 Ti, level 1, path tracing on:**
+
+* `--gpu-validation`: no D3D12 errors. The only warnings are the existing ones about clear
+  values, DSV format and CheckFeatureSupport1.
+* The log: "opacity micromap array built (4 whole-triangle states, 65536 bytes)". In the
+  alley, of 1875 alpha-tested triangles, 97 were opaque, 0 transparent and 1778 unknown.
+* The picture with micromaps on matches the picture with them off. The only difference is the
+  police light's blink phase.
+
+**Limits:**
+
+* Most triangles stay unknown. The fence's quads mix holes and wire, and many triangles are
+  larger than the grid allows. With whole-triangle states the gain is small; the full benefit
+  needs subdivided micromaps (see above).
+* The grid samples the top mip level, while the trace shaders choose a level from the hit
+  distance. A far triangle judged opaque could, at a coarse level, have read alpha below 0.5 at
+  its edge.
+* Vulkan: not implemented (`VK_EXT_opacity_micromap`). The backend never reports it.
+
+### Shader Execution Reordering
+
+**What it does.** The path tracer's rays are traced in ReSTIR GI's sample pass. With `RtSer` on,
+that pass runs as a DXR ray generation shader (shader model 6.9 library) instead of a compute
+shader:
+
+* After each bounce's ray query, `dx::MaybeReorderThread(dx::HitObject::FromRayQuery(q), hint, 8)`
+  lets the GPU regroup threads by what they hit before shading. The hint is hit or miss, plus the
+  hit geometry's index (a run of draws).
+* `MaybeReorderThread` exists only in ray generation shaders. So the backend got
+  `CreateRayGenPipeline` / `DispatchRays`: a state object with the compute root signature as its
+  global root signature, and a one-record shader table. It traces inline only, so it needs no
+  hit groups or miss shaders. A hit object made from a ray query is a NOP hit object.
+* The shader is the same source with its 8x8 entry turned into the ray generation entry, so
+  each pixel gets the same thread and the same random numbers.
+* If it fails to build, the compute pass is used and the log says why.
+
+**DXC 1.10.** Shader model 6.9 needs a newer compiler than the submodule's 1.8. When
+`tools/fetch_sdks.py` has fetched the pinned DXC 1.10 (`runtime/thirdparty/dxc-1.10`), CMake now
+copies it next to the game; otherwise it keeps 1.8 and SER stays off.
+
+**State objects are not cached.** A pipeline library holds pipeline state objects only. The
+ray generation shader's DXIL is cached in `shaders/` (`*_lib69.dxil`), so later runs only
+create the state object.
+
+**Verification on the RTX 3080 Ti, level 1, path tracing and micromaps on:**
+
+* The log: "the ReSTIR GI sample pass runs as a ray generation shader (this GPU accepts the
+  reorder calls but does not reorder)".
+* `--gpu-validation`: no D3D12 errors.
+* The picture matches the compute pass's, apart from the police light's blink phase.
+* About 58 fps, the same as without SER (this GPU does not reorder).
+* Run with an empty shader cache, DXC 1.10 compiled every translated shader. The same three
+  prebuild shaders fail as with 1.8 ("undeclared identifier 'i31'"), which is a known translator
+  gap, not new.
+
+**Limits:**
+
+* The RTX 3080 Ti reports SER as API only: it accepts the calls but does not reorder. The speed
+  gain shows only on GPUs that report reordering (RTX 40 / 50).
+* Only the sample pass is reordered. The resolve pass traces one visibility ray per pixel, and
+  there is little to regroup.
+
 ## Ray tracing pipelines in the pipeline cache
 
 CLAUDE.md §8 asks for every new pipeline to be in the startup pipeline cache. The draw

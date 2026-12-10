@@ -105,7 +105,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 55> g_rows = {{
+    std::array<Row, 57> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -157,6 +157,8 @@ namespace
         {kAdvPage, "ADV_Tier", "RenderTier", true, {}}, // applied at the next start (presenter.cpp)
         {kAdvPage, "ADV_Agility", "AgilitySdk", false, {}},
         {kAdvPage, "ADV_Masks", "MaskBuffers", false, {}},
+        {kAdvPage, "ADV_Omm", "OpacityMicromaps", false, {}}, // next start
+        {kAdvPage, "ADV_Ser", "RtSer", false, {}},            // next start
         {kAdvPage, "ADV_Dlss5", "Dlss5", true, {}}, // applied at the next start (dlss5_slot.h)
         {kHdrPage, "HDR_PaperWhite", "PaperWhite", true, {}}, // applied at once (presenter.cpp)
         {kHdrPage, "HDR_Peak", "PeakBrightness", true, {}},
@@ -415,6 +417,10 @@ namespace
             return c.agility_sdk;
         if (strcmp(row.setting, "MaskBuffers") == 0)
             return c.mask_buffers;
+        if (strcmp(row.setting, "OpacityMicromaps") == 0)
+            return c.opacity_micromaps;
+        if (strcmp(row.setting, "RtSer") == 0)
+            return c.rt_ser;
         if (strcmp(row.setting, "Backend") == 0)
             return c.backend == Port::Config::GraphicsBackend::Vulkan;
         return c.hdr;

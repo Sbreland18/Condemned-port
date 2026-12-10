@@ -653,9 +653,11 @@ ADV_ROWS = [
     ('ADV_Tier', 'list', 'Rendering tier'),
     ('ADV_Agility', 'check', 'DirectX 12 Agility SDK'),
     ('ADV_Masks', 'check', 'HUD and arms masks'),
+    ('ADV_Omm', 'check', 'Opacity micromaps'),
+    ('ADV_Ser', 'check', 'Ray reordering (SER)'),
     ('ADV_Dlss5', 'list', 'DLSS 5 (your own files)'),
 ]
-ADV_NOTE = 'Applied at the next start.'
+ADV_NOTE = 'Masks: at once. Others: next start.'
 # The HDR calibration page (PC Settings > HDR, frontEnd_PCHdr.xur): the HDR10 levels, applied
 # at once (Rhi::Device::SetHdrLevels). While it has the focus the presenter draws two test
 # marks where the menu's photograph is; the notes say what to look for.

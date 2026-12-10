@@ -329,6 +329,7 @@ namespace
         kComputeOutput3,
         kComputeOutput4,
         kComputeOutput5,
+        kComputeOutputBuffer, // u6 (root UAV: raw buffer)
         kComputeRootParameterCount
     };
 
@@ -577,6 +578,20 @@ namespace
             c.ser = c.omm = c.dxr_tier >= 12; // DXR 1.2: both are part of the tier
             if (c.ser && SUCCEEDED(m_device->CheckFeatureSupport(static_cast<D3D12_FEATURE>(65), &o22, sizeof(o22))))
                 c.ser_reorders = o22.ser_actually_reorders != FALSE;
+            // DXR 1.2 in use (graphics.ini OpacityMicromaps, RtSer; next start). Ray queries
+            // that may meet triangles with opacity micromaps must be made with
+            // D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS
+            // (0x80 in the Agility SDK 1.621 d3d12.h; the translated and ray tracing shaders are
+            // compiled for SM 6.5), else such a hit is undefined: every pipeline that can trace
+            // gets it while they are on.
+            const Port::Config& config = Port::Config::Get();
+            c.omm_on = c.omm && config.opacity_micromaps && m_device5 != nullptr && m_compute_root != nullptr;
+            c.ser_on = c.ser && config.rt_ser && m_device5 != nullptr && m_compute_root != nullptr;
+            if (config.opacity_micromaps && !c.omm_on)
+                LOG_GPU(INFO, "DXR 1.2: OpacityMicromaps = on, but this GPU or driver has no DXR tier 1.2; off");
+            if (config.rt_ser && !c.ser_on)
+                LOG_GPU(INFO, "DXR 1.2: RtSer = on, but this GPU or driver has no DXR tier 1.2; off");
+            m_pso_flags = c.omm_on ? static_cast<D3D12_PIPELINE_STATE_FLAGS>(0x80) : D3D12_PIPELINE_STATE_FLAG_NONE;
             if (m_streamline != nullptr)
             {
                 c.dlss = m_streamline->DlssSupported();
@@ -1110,6 +1125,10 @@ namespace
                 return;
             std::error_code ec;
             m_cache_dir = std::filesystem::path(std::u8string(dir.begin(), dir.end())); // UTF-8 (SDL_GetBasePath)
+            // Pipelines made with the opacity micromap flag are kept apart from those without:
+            // a library entry loads only with the description it was stored with.
+            if (m_pso_flags != D3D12_PIPELINE_STATE_FLAG_NONE)
+                m_cache_dir /= "omm";
             std::filesystem::create_directories(m_cache_dir / "shaders", ec);
             if (ec)
             {
@@ -1343,6 +1362,7 @@ namespace
                                                  const std::shared_ptr<const std::vector<uint8_t>>& root_blob, const void* cs, size_t size)
         {
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.Flags = m_pso_flags; // opacity micromaps for ray queries (QueryCapabilities)
             pd.pRootSignature = root;
             pd.CS = {cs, size};
             ComPtr<ID3D12PipelineState> state;
@@ -1578,6 +1598,7 @@ namespace
                                        D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
                     const auto& vs = *shaders.at(e.vs);
                     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                    pd.Flags = m_pso_flags; // opacity micromaps for ray queries (QueryCapabilities)
                     pd.pRootSignature = m_root_signature.Get();
                     pd.VS = {vs.data(), vs.size()};
                     if (e.ps != 0)
@@ -1638,6 +1659,7 @@ namespace
                     }
                     const auto& cs = *compute_blobs.at(e.cs);
                     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+                    pd.Flags = m_pso_flags; // opacity micromaps for ray queries (QueryCapabilities)
                     pd.pRootSignature = root.Get();
                     pd.CS = {cs.data(), cs.size()};
                     wchar_t name[24];
@@ -1765,6 +1787,23 @@ namespace
                 params[kComputeOutput1 + i].DescriptorTable.NumDescriptorRanges = 1;
                 params[kComputeOutput1 + i].DescriptorTable.pDescriptorRanges = &ranges[3 + i];
             }
+            {
+                D3D12_HEAP_PROPERTIES heap{};
+                heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC rd = BufferDesc(256);
+                rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                             IID_PPV_ARGS(&m_null_uav_buffer)),
+                           "CreateCommittedResource (compute u6 placeholder)"))
+                {
+                    m_device5.Reset();
+                    m_list4.Reset();
+                    return;
+                }
+                m_null_uav_buffer->SetName(L"compute u6 placeholder");
+            }
+            params[kComputeOutputBuffer].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+            params[kComputeOutputBuffer].Descriptor.ShaderRegister = 6;
             D3D12_ROOT_SIGNATURE_DESC rs{};
             rs.NumParameters = kComputeRootParameterCount;
             rs.pParameters = params;
@@ -1851,6 +1890,7 @@ namespace
                 elements.push_back({"TEXCOORD", e.semantic_index, ToDxgi(e.format), e.slot, e.offset,
                                     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+            pd.Flags = m_pso_flags; // opacity micromaps for ray queries (QueryCapabilities)
             pd.pRootSignature = m_root_signature.Get();
             pd.VS = {desc.vertex_shader->data(), desc.vertex_shader->size()};
             SetCaptureStreamOutput(pd);
@@ -2038,25 +2078,115 @@ namespace
             return true;
         }
 
+        // The opacity micromap array the alpha-tested geometry links to (DXR 1.2,
+        // RenderCaps::omm_on): four micromaps of subdivision level 0 (one micro-triangle, the
+        // whole triangle), 4-state, holding transparent, opaque, unknown-transparent and
+        // unknown-opaque in that order, so a triangle's micromap index is its state
+        // (Rhi::kOpacity*). Level 0 needs no knowledge of the micro-triangle order; each
+        // micromap's byte repeats its 2-bit state in all four positions. Built once.
+        bool BuildOpacityStates()
+        {
+            if (m_opacity_built)
+                return true;
+            if (m_opacity_failed || !EnsureOpen())
+                return false;
+            m_opacity_failed = true; // until it succeeds
+            PIXScopedEvent event(m_list.Get(), "Opacity micromaps (whole-triangle states)");
+            constexpr uint32_t kDescsAt = 128; // the micromaps' data at 0, their descriptions here
+            uint8_t source[kDescsAt + 4 * sizeof(D3D12_RAYTRACING_OPACITY_MICROMAP_DESC)] = {};
+            const uint8_t states[4] = {0x00, 0x55, 0xAA, 0xFF}; // 2-bit 0, 1, 2, 3 repeated
+            for (uint32_t i = 0; i < 4; i++)
+            {
+                source[i * 16] = states[i];
+                D3D12_RAYTRACING_OPACITY_MICROMAP_DESC d{};
+                d.ByteOffset = i * 16;
+                d.SubdivisionLevel = 0;
+                d.Format = D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT_OC1_4_STATE;
+                std::memcpy(source + kDescsAt + i * sizeof(d), &d, sizeof(d));
+            }
+            m_opacity_source = CreateBuffer(sizeof(source), "opacity micromaps: source");
+            if (m_opacity_source == nullptr)
+                return false;
+            UploadBuffer(*m_opacity_source, 0, source, sizeof(source));
+            auto& src = static_cast<D3D12Buffer&>(*m_opacity_source);
+            Use(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            const D3D12_GPU_VIRTUAL_ADDRESS va = src.resource->GetGPUVirtualAddress();
+            const D3D12_RAYTRACING_OPACITY_MICROMAP_HISTOGRAM_ENTRY histogram{4, 0, D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT_OC1_4_STATE};
+            D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC array{};
+            array.NumOmmHistogramEntries = 1;
+            array.pOmmHistogram = &histogram;
+            array.InputBuffer = va; // 128-byte aligned: a buffer's start
+            array.PerOmmDescs = {va + kDescsAt, sizeof(D3D12_RAYTRACING_OPACITY_MICROMAP_DESC)};
+            D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
+            inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_ARRAY;
+            inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            inputs.NumDescs = 1;
+            inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+            inputs.pOpacityMicromapArrayDesc = &array;
+            m_opacity_states.name = L"opacity micromaps (whole-triangle states)";
+            if (!BuildAccelerationStructure(m_opacity_states, inputs))
+            {
+                LOG_GPU(ERROR, "DXR 1.2: the opacity micromap array could not be built; alpha-tested geometry keeps the shader test");
+                return false;
+            }
+            LOG_GPU(INFO, "DXR 1.2: opacity micromap array built (4 whole-triangle states, %llu bytes)",
+                    static_cast<unsigned long long>(m_opacity_states.buffer_size));
+            m_opacity_built = true;
+            m_opacity_failed = false;
+            return true;
+        }
+
         bool BuildBottomLevel(Rhi::AccelerationStructure& blas, const std::vector<Rhi::RayGeometry>& geometry, bool fast_build) override
         {
             if (m_device5 == nullptr || geometry.empty() || !EnsureOpen())
                 return false;
+            const bool any_opacity = std::any_of(geometry.begin(), geometry.end(), [](const Rhi::RayGeometry& g) { return g.opacity != nullptr; });
+            // Without the micromap array (its build failed, logged) the triangles stay ordinary.
+            const bool use_opacity = any_opacity && BuildOpacityStates();
             PIXScopedEvent event(m_list.Get(), "BLAS build");
             std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> descs;
+            // Opacity micromap geometry points at its triangles and linkage (kept here until
+            // the build is recorded).
+            std::vector<D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC> triangles;
+            std::vector<D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC> links;
+            triangles.reserve(geometry.size());
+            links.reserve(geometry.size());
             for (const auto& g : geometry)
             {
                 auto* b = static_cast<D3D12Buffer*>(g.vertices);
                 if (b == nullptr || g.vertex_count < 3)
                     continue;
                 Use(*b, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC t{};
+                t.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+                t.VertexCount = g.vertex_count - g.vertex_count % 3;
+                t.VertexBuffer.StartAddress = b->resource->GetGPUVirtualAddress() + g.offset;
+                t.VertexBuffer.StrideInBytes = g.stride;
                 D3D12_RAYTRACING_GEOMETRY_DESC d{};
-                d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
                 d.Flags = g.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
-                d.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
-                d.Triangles.VertexCount = g.vertex_count - g.vertex_count % 3;
-                d.Triangles.VertexBuffer.StartAddress = b->resource->GetGPUVirtualAddress() + g.offset;
-                d.Triangles.VertexBuffer.StrideInBytes = g.stride;
+                if (auto* o = static_cast<D3D12Buffer*>(g.opacity); o != nullptr && use_opacity)
+                {
+                    // One state a triangle (Rhi::kOpacity*), each the index of one of the four
+                    // whole-triangle micromaps (BuildOpacityStates); the geometry's opaque flag
+                    // no longer applies.
+                    Use(*o, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    triangles.push_back(t);
+                    D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC link{};
+                    link.OpacityMicromapIndexBuffer.StartAddress = o->resource->GetGPUVirtualAddress() + g.opacity_offset;
+                    link.OpacityMicromapIndexBuffer.StrideInBytes = 4;
+                    link.OpacityMicromapIndexFormat = DXGI_FORMAT_R32_UINT;
+                    link.OpacityMicromapBaseLocation = 0;
+                    link.OpacityMicromapArray = m_opacity_states.buffer->GetGPUVirtualAddress();
+                    links.push_back(link);
+                    d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES;
+                    d.OmmTriangles.pTriangles = &triangles.back();
+                    d.OmmTriangles.pOmmLinkage = &links.back();
+                }
+                else
+                {
+                    d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+                    d.Triangles = t;
+                }
                 descs.push_back(d);
             }
             if (descs.empty())
@@ -2155,10 +2285,12 @@ namespace
             return p;
         }
 
-        void Dispatch(Rhi::ComputePipeline& pipeline, const Rhi::ComputeBindings& bindings, uint32_t x, uint32_t y, uint32_t z) override
+        // The compute root signature and a dispatch's bindings (Rhi::ComputeBindings), for
+        // Dispatch and DispatchRays (a ray generation shader reads the same registers).
+        bool BindCompute(const Rhi::ComputeBindings& bindings)
         {
             if (m_compute_root == nullptr || !EnsureOpen())
-                return;
+                return false;
             // No render targets in a dispatch: textures the last draws rendered to can be read
             // (TransitionPending leaves bound targets alone); the next draw binds its own.
             m_current_rt = m_current_rt2 = m_current_depth = nullptr;
@@ -2168,7 +2300,7 @@ namespace
             {
                 Upload u;
                 if (!Allocate(bindings.constants_size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, u))
-                    return;
+                    return false;
                 memcpy(u.cpu, bindings.constants, bindings.constants_size);
                 m_list->SetComputeRootConstantBufferView(kComputeConstants, u.gpu);
             }
@@ -2207,7 +2339,7 @@ namespace
                     if (m_srv_next >= kBindlessViewLimit && m_free_srv.empty())
                     {
                         LOG_GPU(ERROR, "D3D12: out of descriptor slots for a compute output");
-                        return;
+                        return false;
                     }
                     out->uav = TakeFree(m_free_srv, m_srv_next);
                     m_device->CreateUnorderedAccessView(out->resource.Get(), nullptr, nullptr, CpuHandle(m_srv_heap.Get(), m_srv_size, uint32_t(out->uav)));
@@ -2215,10 +2347,125 @@ namespace
                 Use(*out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 m_list->SetComputeRootDescriptorTable(slots[i], {heap.ptr + uint64_t(out->uav) * m_srv_size});
             }
+            // A root UAV needs an address: without a buffer output, a small buffer of its own
+            // (never written by a shader that is not given one).
+            if (auto* ob = static_cast<D3D12Buffer*>(bindings.output_buffer); ob != nullptr)
+            {
+                Use(*ob, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                m_list->SetComputeRootUnorderedAccessView(kComputeOutputBuffer, ob->resource->GetGPUVirtualAddress());
+            }
+            else
+                m_list->SetComputeRootUnorderedAccessView(kComputeOutputBuffer, m_null_uav_buffer->GetGPUVirtualAddress());
             m_list->SetComputeRootDescriptorTable(kComputeTextures, heap);
             m_list->SetComputeRootDescriptorTable(kComputeSamplers, m_sampler_heap->GetGPUDescriptorHandleForHeapStart());
+            return true;
+        }
+
+        void Dispatch(Rhi::ComputePipeline& pipeline, const Rhi::ComputeBindings& bindings, uint32_t x, uint32_t y, uint32_t z) override
+        {
+            if (!BindCompute(bindings))
+                return;
             m_list->SetPipelineState(static_cast<D3D12ComputePipeline&>(pipeline).state.Get());
             m_list->Dispatch(x, y, z);
+            m_current_pipeline = nullptr; // the next draw sets its graphics pipeline again
+        }
+
+        // A ray generation pipeline (CreateRayGenPipeline): a DXR state object of the one shader,
+        // with the compute root signature as its global root signature, and its shader table (the
+        // one ray generation record; no hit groups or miss shaders, as it traces only inline).
+        class D3D12RayGenPipeline final : public Rhi::ComputePipeline
+        {
+        public:
+            ComPtr<ID3D12StateObject> state;
+            ComPtr<ID3D12Resource> table;
+        };
+
+        std::unique_ptr<Rhi::ComputePipeline> CreateRayGenPipeline(const std::string& hlsl, const char* name, std::string& error) override
+        {
+            if (m_compute_root == nullptr || m_device5 == nullptr)
+            {
+                error = "no ray tracing on this device";
+                return nullptr;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            // DXIL from the disk cache when there (keyed by the source, as compute shaders).
+            std::vector<uint8_t> bytecode;
+            char file[48];
+            snprintf(file, sizeof(file), "%016llx_lib69.dxil", static_cast<unsigned long long>(XXH3_64bits(hlsl.data(), hlsl.size())));
+            if (!m_cache_dir.empty())
+                if (std::ifstream in(m_cache_dir / "shaders" / file, std::ios::binary); in)
+                    bytecode.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            if (bytecode.empty())
+            {
+                if (!Rhi::CompileD3D12ShaderProfile(hlsl, L"lib_6_9", bytecode, error))
+                    return nullptr;
+                if (!m_cache_dir.empty())
+                    WriteCachedShader(file, bytecode);
+            }
+            static const wchar_t kExport[] = L"main";
+            D3D12_EXPORT_DESC export_desc{kExport, nullptr, D3D12_EXPORT_FLAG_NONE};
+            D3D12_DXIL_LIBRARY_DESC library{};
+            library.DXILLibrary = {bytecode.data(), bytecode.size()};
+            library.NumExports = 1;
+            library.pExports = &export_desc;
+            D3D12_GLOBAL_ROOT_SIGNATURE global{m_compute_root.Get()};
+            D3D12_RAYTRACING_SHADER_CONFIG shader_config{4, 8}; // no TraceRay: the smallest payload and attributes
+            D3D12_RAYTRACING_PIPELINE_CONFIG pipeline_config{1};
+            D3D12_STATE_SUBOBJECT subobjects[] = {
+                {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library},
+                {D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &global},
+                {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &shader_config},
+                {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipeline_config},
+            };
+            D3D12_STATE_OBJECT_DESC desc{D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, UINT(std::size(subobjects)), subobjects};
+            auto p = std::make_unique<D3D12RayGenPipeline>();
+            if (FAILED(m_device5->CreateStateObject(&desc, IID_PPV_ARGS(&p->state))))
+            {
+                error = "CreateStateObject failed";
+                return nullptr;
+            }
+            p->state->SetName(Widen(name).c_str());
+            ComPtr<ID3D12StateObjectProperties> properties;
+            const void* identifier = nullptr;
+            if (SUCCEEDED(p->state.As(&properties)))
+                identifier = properties->GetShaderIdentifier(kExport);
+            if (identifier == nullptr)
+            {
+                error = "no shader identifier for main";
+                return nullptr;
+            }
+            // The shader table: one record (the identifier), in an upload heap (written once).
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            const D3D12_RESOURCE_DESC rd = BufferDesc(D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT);
+            void* mapped = nullptr;
+            if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                         IID_PPV_ARGS(&p->table)),
+                       "CreateCommittedResource (shader table)") ||
+                FAILED(p->table->Map(0, nullptr, &mapped)))
+            {
+                error = "shader table";
+                return nullptr;
+            }
+            std::memcpy(mapped, identifier, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+            p->table->Unmap(0, nullptr);
+            m_compute_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            m_compute_work_count++;
+            return p;
+        }
+
+        void DispatchRays(Rhi::ComputePipeline& pipeline, const Rhi::ComputeBindings& bindings, uint32_t width, uint32_t height) override
+        {
+            auto& p = static_cast<D3D12RayGenPipeline&>(pipeline);
+            if (m_list4 == nullptr || !BindCompute(bindings))
+                return;
+            m_list4->SetPipelineState1(p.state.Get());
+            D3D12_DISPATCH_RAYS_DESC d{};
+            d.RayGenerationShaderRecord = {p.table->GetGPUVirtualAddress(), D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES};
+            d.Width = width;
+            d.Height = height;
+            d.Depth = 1;
+            m_list4->DispatchRays(&d);
             m_current_pipeline = nullptr; // the next draw sets its graphics pipeline again
         }
 
@@ -2621,7 +2868,8 @@ namespace
             b->size = size;
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-            const D3D12_RESOURCE_DESC rd = BufferDesc(std::max<uint32_t>(size, 4));
+            D3D12_RESOURCE_DESC rd = BufferDesc(std::max<uint32_t>(size, 4));
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; // a compute dispatch's output_buffer (u6)
             if (!Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                          IID_PPV_ARGS(&b->resource)),
                        "CreateCommittedResource (buffer)"))
@@ -2808,6 +3056,7 @@ namespace
                 elements.push_back({"TEXCOORD", e.semantic_index, ToDxgi(e.format), e.slot, e.offset,
                                     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0});
             D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+            pd.Flags = m_pso_flags; // opacity micromaps for ray queries (QueryCapabilities)
             pd.pRootSignature = m_root_signature.Get();
             pd.VS = {desc.vertex_shader->data(), desc.vertex_shader->size()};
             pd.PS = {desc.pixel_shader->data(), desc.pixel_shader->size()};
@@ -3874,6 +4123,14 @@ namespace
         ComPtr<ID3D12Device5> m_device5;
         ComPtr<ID3D12GraphicsCommandList4> m_list4;
         ComPtr<ID3D12RootSignature> m_compute_root;
+        // D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS while
+        // opacity micromaps are on (QueryCapabilities), on every pipeline that can trace.
+        D3D12_PIPELINE_STATE_FLAGS m_pso_flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+        ComPtr<ID3D12Resource> m_null_uav_buffer; // u6 when a dispatch has no buffer output
+        // The four whole-triangle opacity micromaps (BuildOpacityStates), and its source data.
+        D3D12AccelerationStructure m_opacity_states;
+        std::unique_ptr<Rhi::Buffer> m_opacity_source;
+        bool m_opacity_built = false, m_opacity_failed = false;
         D3D12Buffer* m_stream_output = nullptr;
         // RequestRead / FetchRead: copies on their way back.
         struct PendingRead

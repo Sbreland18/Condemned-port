@@ -126,6 +126,13 @@ namespace Port
         // HUD is drawn, a HUD mask and a first-person arms mask, for the upscalers / frame
         // generation (Streamline tags) and the DLSS 5 slot. Read each frame.
         bool mask_buffers = false;
+        // DXR 1.2 (docs/phase5-rt.md "DXR 1.2"): opacity micromaps for the alpha-tested
+        // geometry (each triangle's opacity baked, so the hardware skips the shader test where
+        // it is known), and Shader Execution Reordering for the path tracer's bounces (a ray
+        // generation shader that lets the GPU regroup threads by what they hit). Both need
+        // DXR tier 1.2; next start.
+        bool opacity_micromaps = false;
+        bool rt_ser = false;
         // The DLSS 5 slot (runtime/gpu/dlss5_slot.h): with files the player supplies in the
         // dlss5 folder next to the game, on a GeForce RTX 50, Streamline is asked to load them.
         // Nothing is shipped or downloaded. Next start.
