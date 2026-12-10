@@ -190,7 +190,12 @@ if(CONDEMNED_RHI_D3D12)
         set(CONDEMNED_HAS_STREAMLINE ON)
         target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_STREAMLINE=1)
         target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${STREAMLINE_SDK_DIR}/include")
-        target_link_libraries(CondemnedGpuD3D12 PRIVATE wintrust crypt32) # sl::security signature checks
+        # Streamline's signature check, defined once for both backends (streamline_signature.h).
+        add_library(CondemnedStreamlineSignature STATIC gpu/streamline_signature.cpp)
+        target_include_directories(CondemnedStreamlineSignature PUBLIC gpu)
+        target_include_directories(CondemnedStreamlineSignature SYSTEM PRIVATE "${STREAMLINE_SDK_DIR}/include")
+        target_link_libraries(CondemnedStreamlineSignature PRIVATE wintrust crypt32)
+        target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedStreamlineSignature)
         message(STATUS "NVIDIA Streamline SDK: found (${STREAMLINE_SDK_DIR})")
     else()
         set(CONDEMNED_HAS_STREAMLINE OFF)
@@ -208,10 +213,12 @@ if(CONDEMNED_RHI_D3D12)
     if(EXISTS "${VULKAN_SDK_DIR}/headers/include/vulkan/vulkan_core.h" AND EXISTS "${VULKAN_SDK_DIR}/volk/volk.h"
        AND EXISTS "${VULKAN_SDK_DIR}/vma/include/vk_mem_alloc.h")
         add_library(CondemnedGpuVulkan STATIC gpu/vulkan/vulkan_device.cpp gpu/vulkan/vulkan_libs.cpp
-                                              gpu/vulkan/vulkan_shader_compiler.cpp)
+                                              gpu/vulkan/vulkan_shader_compiler.cpp gpu/vulkan/vulkan_upscaler_fsr.cpp
+                                              gpu/vulkan/vulkan_upscaler_xess.cpp gpu/vulkan/vulkan_streamline.cpp)
         target_include_directories(CondemnedGpuVulkan SYSTEM PRIVATE "${VULKAN_SDK_DIR}/headers/include" "${VULKAN_SDK_DIR}/volk"
                                                                "${VULKAN_SDK_DIR}/vma/include"
-                                                               "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc")
+                                                               "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
+                                                               "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
         # Dear ImGui's Vulkan backend (the overlay), with its functions from volk.
         add_library(CondemnedImGuiVulkan STATIC "${IMGUI_DIR}/backends/imgui_impl_vulkan.cpp")
         target_include_directories(CondemnedImGuiVulkan SYSTEM PUBLIC "${IMGUI_DIR}/backends" "${VULKAN_SDK_DIR}/headers/include"
@@ -221,6 +228,32 @@ if(CONDEMNED_RHI_D3D12)
         target_compile_options(CondemnedImGuiVulkan PRIVATE -w)
         target_link_libraries(CondemnedGpuVulkan PRIVATE CondemnedImGuiVulkan CondemnedDisplayInfo)
         message(STATUS "Vulkan backend: Vulkan-Headers, volk and VMA found")
+        # The upscaler SDKs' Vulkan parts (milestone 5), from the same pinned releases as D3D12's.
+        if(CONDEMNED_HAS_FSR AND EXISTS "${FSR_SDK_DIR}/api/include/vk/ffx_api_vk.h"
+           AND EXISTS "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_loader_vk.dll")
+            set(CONDEMNED_HAS_FSR_VK ON)
+            target_compile_definitions(CondemnedGpuVulkan PRIVATE CONDEMNED_HAS_FSR_VK=1)
+            target_include_directories(CondemnedGpuVulkan SYSTEM PRIVATE "${FSR_SDK_DIR}/api/include" "${FSR_SDK_DIR}/upscalers/include")
+            message(STATUS "AMD FSR SDK for Vulkan: found")
+        else()
+            set(CONDEMNED_HAS_FSR_VK OFF)
+            message(STATUS "AMD FSR SDK for Vulkan: not found, left out (run tools/fetch_sdks.py)")
+        endif()
+        if(CONDEMNED_HAS_XESS AND EXISTS "${XESS_SDK_DIR}/inc/xess/xess_vk.h")
+            target_compile_definitions(CondemnedGpuVulkan PRIVATE CONDEMNED_HAS_XESS_VK=1)
+            target_include_directories(CondemnedGpuVulkan SYSTEM PRIVATE "${XESS_SDK_DIR}/inc")
+            message(STATUS "Intel XeSS SDK for Vulkan: found")
+        else()
+            message(STATUS "Intel XeSS SDK for Vulkan: not found, left out (run tools/fetch_sdks.py)")
+        endif()
+        if(CONDEMNED_HAS_STREAMLINE AND EXISTS "${STREAMLINE_SDK_DIR}/include/sl_helpers_vk.h")
+            target_compile_definitions(CondemnedGpuVulkan PRIVATE CONDEMNED_HAS_STREAMLINE_VK=1)
+            target_include_directories(CondemnedGpuVulkan SYSTEM PRIVATE "${STREAMLINE_SDK_DIR}/include")
+            target_link_libraries(CondemnedGpuVulkan PRIVATE CondemnedStreamlineSignature)
+            message(STATUS "NVIDIA Streamline SDK for Vulkan: found")
+        else()
+            message(STATUS "NVIDIA Streamline SDK for Vulkan: not found, DLSS is left out on Vulkan (run tools/fetch_sdks.py)")
+        endif()
     else()
         add_library(CondemnedGpuVulkan STATIC gpu/vulkan/vulkan_missing.cpp)
         message(STATUS "Vulkan backend: Vulkan-Headers, volk or VMA not found, left out (run tools/fetch_sdks.py)")
@@ -356,6 +389,12 @@ if(CONDEMNED_RHI_D3D12)
                 "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_loader_dx12.dll"
                 "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_upscaler_dx12.dll"
                 "$<TARGET_FILE_DIR:Condemned>")
+    endif()
+    if(CONDEMNED_HAS_FSR_VK)
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_loader_vk.dll"
+                "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_upscaler_vk.dll" "$<TARGET_FILE_DIR:Condemned>")
     endif()
     if(CONDEMNED_HAS_FSR_DENOISER)
         add_custom_command(TARGET Condemned POST_BUILD

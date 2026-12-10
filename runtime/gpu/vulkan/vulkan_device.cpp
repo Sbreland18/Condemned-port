@@ -27,6 +27,9 @@
 
 #include "vulkan_backend.h"
 #include "vulkan_common.h"
+#include "vulkan_streamline.h"
+#include "vulkan_upscalers.h"
+#include "vulkan_xess.h"
 #include "display_info.h"
 #include "log.h"
 #include "present_shaders.h"
@@ -38,8 +41,15 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <cwchar>
 #include <mutex>
+#include <shared_mutex>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
+
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
@@ -47,6 +57,9 @@
 namespace
 {
     constexpr uint32_t kFramesInFlight = 3;
+    // Frames the game thread may start ahead of the GPU (LatencySleep), as the D3D12 backend's
+    // kMaxFrameLatency.
+    constexpr uint32_t kMaxFrameLatency = 2;
     constexpr VkDeviceSize kStagingChunk = VkDeviceSize(16) << 20;
     constexpr uint32_t kConstantBlocks = 4;        // Rhi::ConstantBlock
     constexpr uint32_t kBlockSlots = 5;            // those, then the raster ray constants (b5 space4: set 4 binding 5)
@@ -189,6 +202,7 @@ namespace
         std::string name;
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkImageUsageFlags usage = 0; // as created (the upscaler SDKs describe images by it)
         uint32_t layers = 1;
         VkImage image = VK_NULL_HANDLE;
         VmaAllocation allocation = VK_NULL_HANDLE;
@@ -380,9 +394,18 @@ namespace
                         VK_API_VERSION_MINOR(loader_version));
                 return false;
             }
+            // NVIDIA Streamline (DLSS, Reflex; vulkan_streamline.h): initialised before the
+            // instance, then every Vulkan function is loaded through its interposer.
+            if (!desc.streamline)
+                LOG_GPU(INFO, "Streamline: off (--no-streamline)");
+            else if (!NvidiaPresent())
+                LOG_GPU(INFO, "Streamline: no NVIDIA GPU; DLSS and Reflex are unavailable");
+            else if ((m_streamline = Rhi::Vulkan::Streamline::Create()) != nullptr)
+                volkInitializeCustom(m_streamline->GetInstanceProcAddr());
             if (!CreateInstance(desc.validation || desc.gpu_based_validation, desc.gpu_based_validation) || !ChooseAdapter() ||
                 !CreateDevice() || !CreateSurface(desc.window) || !CreateFrames() || !CreateBindings())
                 return false;
+            OpenDiskCache(desc.cache_dir);
             CreateFrameTimer(); // optional (GpuFrameMs then reports 0); before the first frame opens
             ChooseOutputFormat();
             if (!CreateSwapchain())
@@ -396,10 +419,236 @@ namespace
                 return false;
             }
             m_linear_clamp = SamplerIndex(Rhi::SamplerDesc{});
+            StartPrebuild();
             return true;
         }
 
         std::string AdapterName() const override { return m_adapter_name; }
+
+        // ---- Low latency: AMD Anti-Lag 2 (VK_AMD_anti_lag) --------------------------------
+        // As the D3D12 backend's (d3d12_antilag.h): no markers and no Boost. The driver delays
+        // the input stage (LatencySleep, the game thread before input is read) so the CPU does
+        // not run ahead of the GPU; the present stage of the same frame is reported just before
+        // vkQueuePresentKHR (EndFrame), for the frame of the last RenderSubmitEnd, as D3D12's
+        // present markers. With it off, both calls pass mode OFF.
+
+        // With Streamline, NVIDIA Reflex as on D3D12 (its sleep and PC Latency markers; the
+        // present markers in EndFrame).
+        bool LowLatencyAvailable() const override
+        {
+            return m_anti_lag || (m_streamline != nullptr && m_streamline->ReflexAvailable());
+        }
+
+        void SetLowLatency(Rhi::LowLatencyMode mode) override
+        {
+            m_anti_lag_on = m_anti_lag && mode != Rhi::LowLatencyMode::Off; // Anti-Lag 2 has no Boost
+            if (m_streamline != nullptr)
+                m_streamline->SetReflexMode(mode);
+        }
+
+        // Frame pacing, as the D3D12 backend's: before each frame's simulation the game thread
+        // waits until the GPU has finished all but kMaxFrameLatency - 1 of the frames it started
+        // (D3D12 waits on the swap chain's frame latency object; here on the timeline the
+        // frames' submissions signal). Each wait is matched by an ended frame, so a frame that
+        // has not ended does not leave the game thread waiting for one that will not come.
+        void LatencySleep(uint64_t frame) override
+        {
+            if (m_frames_done != VK_NULL_HANDLE && m_slot_waits < m_frames_ended.load() + kMaxFrameLatency)
+            {
+                const uint64_t n = ++m_slot_waits;
+                if (n > kMaxFrameLatency)
+                {
+                    const uint64_t value = n - kMaxFrameLatency;
+                    VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+                    wait.semaphoreCount = 1;
+                    wait.pSemaphores = &m_frames_done;
+                    wait.pValues = &value;
+                    if (vkWaitSemaphores(m_device, &wait, 1000000000ull) == VK_TIMEOUT && !m_slot_timeout_logged)
+                    {
+                        m_slot_timeout_logged = true;
+                        LOG_GPU(WARN, "Vulkan: frame %llu not finished after 1 s (frame %llu); continuing",
+                                static_cast<unsigned long long>(value), static_cast<unsigned long long>(frame));
+                    }
+                }
+            }
+            AntiLagUpdate(VK_ANTI_LAG_STAGE_INPUT_AMD, frame);
+            if (m_streamline != nullptr)
+            {
+                std::shared_lock lock(m_swapchain_use);
+                m_streamline->Sleep(frame);
+            }
+        }
+
+        void MarkLatency(Rhi::LatencyMarker marker, uint64_t frame) override
+        {
+            // Anti-Lag 2 has no markers but the frame of the last submission.
+            if (marker == Rhi::LatencyMarker::RenderSubmitEnd)
+                m_latency_frame = frame;
+            if (m_streamline != nullptr)
+            {
+                std::shared_lock lock(m_swapchain_use);
+                m_streamline->Mark(marker, frame);
+            }
+        }
+
+        void AntiLagUpdate(VkAntiLagStageAMD stage, uint64_t frame)
+        {
+            if (!m_anti_lag || vkAntiLagUpdateAMD == nullptr)
+                return;
+            VkAntiLagPresentationInfoAMD info{VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD};
+            info.stage = stage;
+            info.frameIndex = frame;
+            VkAntiLagDataAMD data{VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD};
+            data.mode = m_anti_lag_on ? VK_ANTI_LAG_MODE_ON_AMD : VK_ANTI_LAG_MODE_OFF_AMD;
+            data.maxFPS = 0; // no limit (the game's own frame cap applies)
+            data.pPresentationInfo = &info;
+            vkAntiLagUpdateAMD(m_device, &data);
+        }
+
+        // ---- Upscalers (vulkan_upscalers.h) ------------------------------------------------
+
+        class Upscaler final : public Rhi::Upscaler
+        {
+        public:
+            Upscaler(VulkanDevice& owner, std::unique_ptr<Rhi::Vulkan::UpscalerBackend> backend)
+                : m_owner(owner), m_backend(std::move(backend))
+            {
+            }
+            const std::string& Name() const override { return m_backend->Name(); }
+            void RenderSize(uint32_t& width, uint32_t& height) const override
+            {
+                width = m_backend->render_size[0], height = m_backend->render_size[1];
+            }
+            void MinRenderSize(uint32_t& width, uint32_t& height) const override
+            {
+                width = m_backend->min_render_size[0], height = m_backend->min_render_size[1];
+            }
+            bool Dispatch(const Rhi::UpscaleParams& params) override { return m_owner.DispatchUpscaler(*m_backend, params); }
+            bool RayReconstruction() const override { return m_backend->ray_reconstruction; }
+
+        private:
+            VulkanDevice& m_owner;
+            std::unique_ptr<Rhi::Vulkan::UpscalerBackend> m_backend;
+        };
+
+        std::unique_ptr<Rhi::Upscaler> CreateUpscaler(const Rhi::UpscalerDesc& desc) override
+        {
+            const Rhi::Vulkan::DeviceInfo info{m_instance, m_adapter, m_device, m_queue, m_queue_family};
+            std::unique_ptr<Rhi::Vulkan::UpscalerBackend> backend;
+            switch (desc.kind)
+            {
+            case Rhi::UpscalerKind::Fsr:
+                backend = Rhi::Vulkan::CreateFsrUpscaler(info, desc);
+                break;
+            case Rhi::UpscalerKind::Xess:
+                backend = Rhi::Vulkan::CreateXessUpscaler(info, desc);
+                break;
+            case Rhi::UpscalerKind::Dlss:
+                backend = CreateDlss(desc);
+                break;
+            }
+            if (backend == nullptr)
+                return nullptr;
+            return std::make_unique<Upscaler>(*this, std::move(backend));
+        }
+
+        // The SDK's view of a texture; empty for nullptr.
+        Rhi::Vulkan::UpscaleImage UpscaleImageOf(VulkanTexture* t)
+        {
+            if (t == nullptr)
+                return {};
+            VmaAllocationInfo info{};
+            vmaGetAllocationInfo(m_allocator, t->allocation, &info);
+            return {t->image, DirectView(*t), t->format, t->usage, t->desc.width, t->desc.height, info.deviceMemory};
+        }
+
+        bool DispatchUpscaler(Rhi::Vulkan::UpscalerBackend& backend, const Rhi::UpscaleParams& p)
+        {
+            if (p.colour == nullptr || p.depth == nullptr || p.motion == nullptr || p.output == nullptr || !EnsureOpen())
+                return false;
+            auto get = [](Rhi::Texture* t) { return t != nullptr ? static_cast<VulkanTexture*>(t) : nullptr; };
+            VulkanTexture* in[7] = {get(p.colour), get(p.depth), get(p.motion), nullptr, nullptr, nullptr, nullptr};
+            if (backend.ray_reconstruction)
+            {
+                if (p.diffuse_albedo == nullptr || p.specular_albedo == nullptr || p.normal_roughness == nullptr)
+                    return false;
+                in[3] = get(p.diffuse_albedo), in[4] = get(p.specular_albedo), in[5] = get(p.normal_roughness);
+                in[6] = get(p.specular_hit_distance);
+            }
+            VulkanTexture* out = get(p.output);
+            if (!out->desc.unordered_access)
+            {
+                LOG_GPU(ERROR, "Vulkan: upscaler output '%s' was not made with unordered_access", out->name.c_str());
+                return false;
+            }
+            BeginCompute();
+            PushMarker(backend.Name().c_str());
+            // The layouts of vulkan_upscalers.h; the SDKs' own barriers start from them.
+            for (VulkanTexture* t : in)
+                if (t != nullptr)
+                    Use(*t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            Use(*out, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, kStorageAccess);
+            Rhi::Vulkan::UpscaleResources r;
+            r.colour = UpscaleImageOf(in[0]);
+            r.depth = UpscaleImageOf(in[1]);
+            r.motion = UpscaleImageOf(in[2]);
+            r.diffuse_albedo = UpscaleImageOf(in[3]);
+            r.specular_albedo = UpscaleImageOf(in[4]);
+            r.normal_roughness = UpscaleImageOf(in[5]);
+            r.specular_hit_distance = UpscaleImageOf(in[6]);
+            r.output = UpscaleImageOf(out);
+            VkCommandBuffer cb = m_frames[m_frame_slot].commands;
+            const bool ok = backend.Dispatch(cb, r, p);
+            // The SDK's work is done, as far as later uses can tell, with a full barrier; its
+            // bindings are its own: the draws' sets are bound again.
+            MemoryBarrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+            out->stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, out->access = kStorageAccess;
+            PopMarker();
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipeline_layout, 0, 4, m_bindless, 0, nullptr);
+            m_constants_dirty = true;
+            m_bound_pipeline = VK_NULL_HANDLE;
+            return ok;
+        }
+
+        // DLSS (vulkan_streamline.cpp), or nullptr without Streamline (logged).
+        std::unique_ptr<Rhi::Vulkan::UpscalerBackend> CreateDlss(const Rhi::UpscalerDesc& desc)
+        {
+            return Rhi::Vulkan::CreateDlssUpscaler(m_streamline.get(), desc);
+        }
+
+        // Whether Vulkan sees an NVIDIA GPU, through a throwaway instance made with vulkan-1.dll's
+        // own functions (Streamline's guide: test instances are not made through it).
+        static bool NvidiaPresent()
+        {
+            VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+            app.apiVersion = VK_API_VERSION_1_3;
+            VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+            ci.pApplicationInfo = &app;
+            VkInstance probe = VK_NULL_HANDLE;
+            if (vkCreateInstance(&ci, nullptr, &probe) != VK_SUCCESS)
+                return false;
+            auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(vkGetInstanceProcAddr(probe, "vkEnumeratePhysicalDevices"));
+            auto properties =
+                reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(vkGetInstanceProcAddr(probe, "vkGetPhysicalDeviceProperties"));
+            auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(probe, "vkDestroyInstance"));
+            bool found = false;
+            uint32_t count = 0;
+            if (enumerate != nullptr && properties != nullptr && enumerate(probe, &count, nullptr) == VK_SUCCESS)
+            {
+                std::vector<VkPhysicalDevice> adapters(count);
+                if (enumerate(probe, &count, adapters.data()) == VK_SUCCESS)
+                    for (VkPhysicalDevice a : adapters)
+                    {
+                        VkPhysicalDeviceProperties p{};
+                        properties(a, &p);
+                        found = found || p.vendorID == 0x10DE;
+                    }
+            }
+            if (destroy != nullptr)
+                destroy(probe, nullptr);
+            return found;
+        }
 
         // ---- Frames ------------------------------------------------------------------------
 
@@ -418,11 +667,13 @@ namespace
             if (m_swapchain_dirty)
             {
                 WaitIdle();
+                std::unique_lock lock(m_swapchain_use);
                 CreateSwapchain();
             }
             uint32_t image = UINT32_MAX;
             if (m_swapchain != VK_NULL_HANDLE)
             {
+                std::unique_lock lock(m_swapchain_use);
                 const VkResult r = vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &image);
                 if (r == VK_ERROR_OUT_OF_DATE_KHR)
                     m_swapchain_dirty = true, image = UINT32_MAX;
@@ -453,18 +704,24 @@ namespace
             VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
             wait.semaphore = f.acquired;
             wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+            // Signalled: the frame's count on the pacing timeline (LatencySleep), and the
+            // image's present semaphore.
+            VkSemaphoreSubmitInfo signal[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
+            signal[0].semaphore = m_frames_done;
+            signal[0].value = m_frames_submitted + 1;
+            signal[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
             VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
             submit.commandBufferInfoCount = 1;
             submit.pCommandBufferInfos = &command;
+            submit.signalSemaphoreInfoCount = 1;
+            submit.pSignalSemaphoreInfos = signal;
             if (image != UINT32_MAX)
             {
-                signal.semaphore = m_presented[image];
-                signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                signal[1].semaphore = m_presented[image];
+                signal[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                 submit.waitSemaphoreInfoCount = 1;
                 submit.pWaitSemaphoreInfos = &wait;
-                submit.signalSemaphoreInfoCount = 1;
-                submit.pSignalSemaphoreInfos = &signal;
+                submit.signalSemaphoreInfoCount = 2;
             }
             vkResetFences(m_device, 1, &f.fence);
             const VkResult submitted = vkQueueSubmit2(m_queue, 1, &submit, f.fence);
@@ -475,12 +732,22 @@ namespace
             }
             if (!Check(submitted, "vkQueueSubmit2"))
                 return false;
+            m_frames_submitted++;
+            m_frames_ended.store(m_frames_submitted);
             if (m_capture.buffer != VK_NULL_HANDLE)
                 WriteCapture(f);
             m_frame_slot = (m_frame_slot + 1) % kFramesInFlight;
+            // New pipelines go to the disk cache at most every 300 frames (and at exit).
+            if (++m_frames_since_save >= 300)
+                SaveDiskCache(), m_frames_since_save = 0;
             if (image == UINT32_MAX)
                 return true; // nothing to present (minimized, or the swap chain is being remade)
 
+            const uint64_t latency_frame = m_latency_frame.load();
+            AntiLagUpdate(VK_ANTI_LAG_STAGE_PRESENT_AMD, latency_frame);
+            std::unique_lock swapchain_lock(m_swapchain_use);
+            if (m_streamline != nullptr)
+                m_streamline->Mark(Rhi::LatencyMarker::PresentStart, latency_frame);
             VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             info.waitSemaphoreCount = 1;
             info.pWaitSemaphores = &m_presented[image];
@@ -488,6 +755,9 @@ namespace
             info.pSwapchains = &m_swapchain;
             info.pImageIndices = &image;
             const VkResult r = vkQueuePresentKHR(m_queue, &info);
+            if (m_streamline != nullptr)
+                m_streamline->Mark(Rhi::LatencyMarker::PresentEnd, latency_frame);
+            swapchain_lock.unlock();
             if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
                 m_swapchain_dirty = true;
             else if (r == VK_ERROR_DEVICE_LOST)
@@ -652,6 +922,7 @@ namespace
             m_width = width;
             m_height = height;
             WaitIdle();
+            std::unique_lock lock(m_swapchain_use);
             if (!CreateSwapchain())
                 return false;
             LOG_GPU(INFO, "Vulkan swap chain resized to %ux%u", m_extent.width, m_extent.height);
@@ -662,11 +933,17 @@ namespace
 
         bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode, std::string& error) override
         {
-            // As the D3D12 backend: pixel shaders that sample a cube map are compiled for shader
-            // model 6.5 where the device traces rays (xenos_shader_common.h: their ray-traced
-            // reflections use RayQuery); everything else for 6.0.
-            const bool ray_query = pixel && m_ray_tracing && hlsl.find("tfetchCube(s") != std::string::npos;
-            return Rhi::Vulkan::CompileSpirv(hlsl, ray_query ? L"ps_6_5" : pixel ? L"ps_6_0" : L"vs_6_0", bytecode, error);
+            return CompileCached(hlsl, ShaderProfile(hlsl, pixel), {}, bytecode, error);
+        }
+
+        bool PrecompileShader(const std::string& hlsl, bool pixel, std::string& error) override
+        {
+            error.clear();
+            if (m_cache_dir.empty())
+                return false;
+            std::vector<uint8_t> spirv;
+            bool compiled = false;
+            return CompileCached(hlsl, ShaderProfile(hlsl, pixel), {}, spirv, error, &compiled) && compiled;
         }
 
         std::unique_ptr<Rhi::Pipeline> CreatePipeline(const Rhi::PipelineDesc& desc) override
@@ -675,7 +952,27 @@ namespace
         }
 
         // color0: the first target's format (the present pass's pipelines use the swap chain's).
+        // A pre-built one if the manifest had it (StartPrebuild), else made and remembered.
         std::unique_ptr<Rhi::Pipeline> CreatePipelineFor(const Rhi::PipelineDesc& desc, VkFormat color0)
+        {
+            if (m_cache_dir.empty() || desc.vertex_shader == nullptr)
+                return MakeGraphicsPipeline(desc, color0);
+            std::vector<uint8_t> payload = GraphicsPayload(desc, color0);
+            const uint64_t vs = Hash(*desc.vertex_shader), ps = desc.pixel_shader != nullptr ? Hash(*desc.pixel_shader) : 0;
+            const uint64_t key = RecipeKey(kRecipeGraphics, payload, {vs, ps});
+            if (auto p = TakePrebuilt(m_prebuilt, key))
+                return p;
+            auto p = MakeGraphicsPipeline(desc, color0);
+            if (p != nullptr)
+            {
+                m_pipelines_made++;
+                Remember(key, kRecipeGraphics, std::move(payload), {desc.vertex_shader, desc.pixel_shader});
+            }
+            return p;
+        }
+
+        // Thread-safe (the pre-build thread makes them too).
+        std::unique_ptr<Rhi::Pipeline> MakeGraphicsPipeline(const Rhi::PipelineDesc& desc, VkFormat color0)
         {
             if (desc.stream_output)
                 return CreateStreamOutputPipeline(desc); // nullptr without ray tracing, as the D3D12 backend
@@ -820,7 +1117,7 @@ namespace
             pi.pDynamicState = &dy;
             pi.layout = m_pipeline_layout;
             auto p = std::make_unique<VulkanPipeline>();
-            const VkResult r = vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &pi, nullptr, &p->pipeline);
+            const VkResult r = vkCreateGraphicsPipelines(m_device, m_pipeline_cache, 1, &pi, nullptr, &p->pipeline);
             vkDestroyShaderModule(m_device, modules[0], nullptr);
             vkDestroyShaderModule(m_device, modules[1], nullptr);
             if (!Check(r, "vkCreateGraphicsPipelines"))
@@ -869,6 +1166,7 @@ namespace
                 ci.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
             if (desc.unordered_access)
                 ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+            t->usage = ci.usage;
             ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             VkImageFormatProperties props{};
             if (vkGetPhysicalDeviceImageFormatProperties(m_adapter, ci.format, ci.imageType, ci.tiling, ci.usage, ci.flags, &props) !=
@@ -1473,8 +1771,20 @@ namespace
 
         std::unique_ptr<Rhi::ComputePipeline> CreateComputePipeline(const std::string& hlsl, const char* name, std::string& error) override
         {
+            Bytes payload;
+            payload.PutString(name != nullptr ? name : "");
+            const uint64_t key = RecipeKey(kRecipeCompute, payload.data, {Hash(hlsl.data(), hlsl.size())});
+            if (auto p = TakePrebuilt(m_prebuilt_compute, key))
+                return p;
             const auto t0 = std::chrono::steady_clock::now();
-            auto p = MakeComputePipeline(hlsl, name, error);
+            std::vector<uint8_t> spirv;
+            std::unique_ptr<Rhi::ComputePipeline> p;
+            if (!m_ray_tracing)
+                error = "no ray tracing on this device";
+            else if (CompileCached(hlsl, L"cs_6_5", ComputeBindArgs(), spirv, error))
+                p = MakeComputeFromSpirv(spirv, name, error);
+            if (p != nullptr)
+                Remember(key, kRecipeCompute, std::move(payload.data), {&spirv});
             m_compute_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             m_compute_work_count++;
             return p;
@@ -1559,8 +1869,23 @@ namespace
 
         std::unique_ptr<Rhi::ComputePipeline> CreateFixedComputePipeline(const Rhi::FixedComputeDesc& desc, std::string& error) override
         {
+            uint64_t key = 0;
+            std::vector<uint8_t> payload;
+            if (!m_cache_dir.empty() && desc.spirv != nullptr)
+            {
+                payload = FixedPayload(desc);
+                key = RecipeKey(kRecipeFixed, payload, {Hash(desc.spirv, desc.spirv_size)});
+                if (auto p = TakePrebuilt(m_prebuilt_compute, key))
+                    return p;
+            }
             const auto t0 = std::chrono::steady_clock::now();
             auto p = MakeFixedComputePipeline(desc, error);
+            if (p != nullptr && key != 0)
+            {
+                const std::vector<uint8_t> spirv(static_cast<const uint8_t*>(desc.spirv),
+                                                 static_cast<const uint8_t*>(desc.spirv) + desc.spirv_size);
+                Remember(key, kRecipeFixed, std::move(payload), {&spirv});
+            }
             m_compute_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             m_compute_work_count++;
             return p;
@@ -1780,6 +2105,30 @@ namespace
             m_colorspace_ext = has(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME); // HDR10's colour space
             if (m_colorspace_ext)
                 extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+            // XeSS's instance extensions (vulkan_xess.h), when libxess.dll is there and the
+            // instance has every one; otherwise XeSS is left out on Vulkan.
+            uint32_t api_version = VK_API_VERSION_1_3;
+            {
+                std::vector<const char*> xess;
+                uint32_t xess_api = 0;
+                if (Rhi::Vulkan::XessInstanceExtensions(xess, xess_api))
+                {
+                    const char* missing = nullptr;
+                    for (const char* e : xess)
+                        if (!has(e))
+                            missing = e;
+                    if (missing != nullptr)
+                        LOG_GPU(INFO, "Vulkan: XeSS left out: the instance has no %s", missing);
+                    else
+                    {
+                        for (const char* e : xess)
+                            if (std::none_of(extensions.begin(), extensions.end(), [&](const char* x) { return std::strcmp(x, e) == 0; }))
+                                extensions.push_back(e);
+                        api_version = std::max(api_version, xess_api);
+                        m_xess_instance = true;
+                    }
+                }
+            }
 
             std::vector<const char*> layers;
             bool validation_on = false;
@@ -1811,7 +2160,7 @@ namespace
             VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
             app.pApplicationName = "Condemned";
             app.pEngineName = "Condemned port";
-            app.apiVersion = VK_API_VERSION_1_3;
+            app.apiVersion = api_version;
             VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
             ci.pApplicationInfo = &app;
             ci.enabledLayerCount = uint32_t(layers.size());
@@ -1906,6 +2255,9 @@ namespace
                                     has_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
                     m_derivatives_nv = has_ext(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
                     m_derivatives_khr = has_ext(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+                    m_anti_lag = has_ext(VK_AMD_ANTI_LAG_EXTENSION_NAME); // AMD's drivers with Anti-Lag 2
+                    // VK_NV_low_latency2 (Streamline adds it for Reflex) needs present ids.
+                    m_present_id = m_streamline != nullptr && has_ext(VK_KHR_PRESENT_ID_EXTENSION_NAME);
                 }
             }
             if (m_adapter == VK_NULL_HANDLE)
@@ -1954,7 +2306,15 @@ namespace
             }
             if (m_derivatives_nv || m_derivatives_khr)
                 chain(supported_cd);
+            VkPhysicalDeviceAntiLagFeaturesAMD supported_al{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
+            if (m_anti_lag)
+                chain(supported_al);
+            VkPhysicalDevicePresentIdFeaturesKHR supported_pid{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+            if (m_present_id)
+                chain(supported_pid);
             vkGetPhysicalDeviceFeatures2(m_adapter, &supported);
+            m_anti_lag = m_anti_lag && supported_al.antiLag;
+            m_present_id = m_present_id && supported_pid.presentId;
             m_maintenance5 = m_maintenance5 && supported_m5.maintenance5;
             if (m_ray_tracing)
             {
@@ -2011,6 +2371,7 @@ namespace
             enable12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
             enable12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
             enable12.bufferDeviceAddress = VK_TRUE;
+            enable12.timelineSemaphore = VK_TRUE; // frame pacing (LatencySleep); required by Vulkan 1.2
             enable12.scalarBlockLayout = VK_TRUE;
             enable12.pNext = m_maintenance5 ? &enable_m5 : nullptr;
             VkPhysicalDeviceVulkan13Features enable13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -2030,6 +2391,10 @@ namespace
             enable_tf.transformFeedback = VK_TRUE;
             VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR enable_cd{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
             enable_cd.computeDerivativeGroupQuads = VK_TRUE;
+            // Where the GPU has them, for the upscaler SDKs' own shaders (FSR's declare Int16 and
+            // linear compute derivatives).
+            enable_cd.computeDerivativeGroupLinear = supported_cd.computeDerivativeGroupLinear;
+            enable.features.shaderInt16 = supported.features.shaderInt16;
             void** enable_tail = m_maintenance5 ? &enable_m5.pNext : &enable12.pNext;
             auto enable_chain = [&](auto& feature) {
                 *enable_tail = &feature;
@@ -2045,6 +2410,16 @@ namespace
             }
             if (m_derivatives_nv || m_derivatives_khr)
                 enable_chain(enable_cd);
+            VkPhysicalDeviceAntiLagFeaturesAMD enable_al{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
+            enable_al.antiLag = VK_TRUE;
+            if (m_anti_lag)
+                enable_chain(enable_al);
+            VkPhysicalDevicePresentIdFeaturesKHR enable_pid{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+            enable_pid.presentId = VK_TRUE;
+            if (m_present_id)
+                enable_chain(enable_pid);
+            // Private data (1.3) where the GPU has it: Streamline's and DLSS's own use.
+            enable13.privateData = supported13.privateData;
             const float priority = 1.0f;
             VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
             qi.queueFamilyIndex = m_queue_family;
@@ -2065,15 +2440,72 @@ namespace
                 extensions.push_back(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
             if (m_derivatives_khr)
                 extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+            if (m_anti_lag)
+                extensions.push_back(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+            if (m_present_id)
+                extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
             VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
             ci.pNext = &enable;
             ci.queueCreateInfoCount = 1;
             ci.pQueueCreateInfos = &qi;
+            // XeSS's device extensions and features (vulkan_xess.h), where the device has every
+            // extension; XeSS patches the feature chain. If the device cannot be made with them,
+            // it is made again without (our own structures restored), and XeSS is left out.
+            const size_t own_extensions = extensions.size();
+            const VkPhysicalDeviceFeatures2 own_enable = enable;
+            const VkPhysicalDeviceVulkan12Features own12 = enable12;
+            const VkPhysicalDeviceVulkan13Features own13 = enable13;
+            void* const own_tail = *enable_tail;
+            bool xess = false;
+            if (m_xess_instance)
+            {
+                std::vector<const char*> wanted;
+                uint32_t count = 0;
+                vkEnumerateDeviceExtensionProperties(m_adapter, nullptr, &count, nullptr);
+                std::vector<VkExtensionProperties> available(count);
+                vkEnumerateDeviceExtensionProperties(m_adapter, nullptr, &count, available.data());
+                const char* missing = nullptr;
+                if (Rhi::Vulkan::XessDeviceExtensions(m_instance, m_adapter, wanted))
+                    for (const char* e : wanted)
+                        if (std::none_of(available.begin(), available.end(), [&](const VkExtensionProperties& a) { return std::strcmp(a.extensionName, e) == 0; }))
+                            missing = e;
+                if (missing != nullptr)
+                    LOG_GPU(INFO, "Vulkan: XeSS left out: %s has no %s", m_adapter_name.c_str(), missing);
+                else
+                {
+                    for (const char* e : wanted)
+                        if (std::none_of(extensions.begin(), extensions.end(), [&](const char* x) { return std::strcmp(x, e) == 0; }))
+                            extensions.push_back(e);
+                    void* chain = &enable;
+                    xess = Rhi::Vulkan::XessDeviceFeatures(m_instance, m_adapter, &chain);
+                    if (xess)
+                        ci.pNext = chain;
+                    else
+                        extensions.resize(own_extensions);
+                }
+            }
             ci.enabledExtensionCount = uint32_t(extensions.size());
             ci.ppEnabledExtensionNames = extensions.data();
-            if (!Check(vkCreateDevice(m_adapter, &ci, nullptr, &m_device), "vkCreateDevice"))
+            VkResult created = vkCreateDevice(m_adapter, &ci, nullptr, &m_device);
+            if (created != VK_SUCCESS && xess)
+            {
+                LOG_GPU(WARN, "Vulkan: the device could not be made with XeSS's extensions and features (%d); XeSS left out", int(created));
+                xess = false;
+                extensions.resize(own_extensions);
+                enable = own_enable, enable12 = own12, enable13 = own13;
+                *enable_tail = own_tail;
+                ci.pNext = &enable;
+                ci.enabledExtensionCount = uint32_t(extensions.size());
+                ci.ppEnabledExtensionNames = extensions.data();
+                created = vkCreateDevice(m_adapter, &ci, nullptr, &m_device);
+            }
+            if (!Check(created, "vkCreateDevice"))
                 return false;
+            Rhi::Vulkan::XessSetEnabled(xess);
+            if (m_streamline != nullptr)
+                m_streamline->DeviceReady(m_adapter);
             volkLoadDevice(m_device);
+            LOG_GPU(INFO, "Vulkan: AMD Anti-Lag 2 %s", m_anti_lag ? "available (VK_AMD_anti_lag)" : "not available (no VK_AMD_anti_lag: not an AMD driver with it)");
             vkGetDeviceQueue(m_device, m_queue_family, 0, &m_queue);
 
             VkPhysicalDeviceVulkan12Properties props12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -2136,6 +2568,12 @@ namespace
 
         bool CreateFrames()
         {
+            VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+            timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo paced{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            paced.pNext = &timeline;
+            if (!Check(vkCreateSemaphore(m_device, &paced, nullptr, &m_frames_done), "vkCreateSemaphore (frame pacing)"))
+                return false;
             for (Frame& f : m_frames)
             {
                 VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -2500,9 +2938,21 @@ namespace
 
         void Shutdown()
         {
+            m_prebuild_stop = true;
+            if (m_prebuild.joinable())
+                m_prebuild.join();
             if (m_device != VK_NULL_HANDLE)
             {
                 vkDeviceWaitIdle(m_device);
+                SaveDiskCache();
+                if (!m_cache_dir.empty())
+                    LOG_GPU(INFO, "Vulkan: pipelines this run: %u pre-built and used, %u made (%zu pre-built unused)", m_prebuilt_hits,
+                            m_pipelines_made, m_prebuilt.size() + m_prebuilt_compute.size());
+                m_prebuilt.clear();
+                m_prebuilt_compute.clear();
+                if (m_pipeline_cache != VK_NULL_HANDLE)
+                    vkDestroyPipelineCache(m_device, m_pipeline_cache, nullptr);
+                m_pipeline_cache = VK_NULL_HANDLE;
                 if (m_overlay_ready)
                 {
                     ImGui_ImplVulkan_Shutdown();
@@ -2595,6 +3045,8 @@ namespace
                     vkDestroyFence(m_device, f.fence, nullptr);
                     vkDestroyCommandPool(m_device, f.pool, nullptr);
                 }
+                if (m_frames_done != VK_NULL_HANDLE)
+                    vkDestroySemaphore(m_device, m_frames_done, nullptr);
                 for (VkSampler s : m_samplers)
                     vkDestroySampler(m_device, s, nullptr);
                 if (m_timestamps != VK_NULL_HANDLE)
@@ -2618,6 +3070,7 @@ namespace
                 DestroySwapchain();
                 if (m_allocator != VK_NULL_HANDLE)
                     vmaDestroyAllocator(m_allocator);
+                m_streamline.reset(); // slShutdown: after its swap chain, before the device
                 vkDestroyDevice(m_device, nullptr);
                 m_device = VK_NULL_HANDLE;
             }
@@ -2993,16 +3446,15 @@ namespace
             return args;
         }
 
-        std::unique_ptr<Rhi::ComputePipeline> MakeComputePipeline(const std::string& hlsl, const char* name, std::string& error)
+        // A bindless compute pipeline from its SPIR-V as DXC wrote it. Thread-safe.
+        std::unique_ptr<Rhi::ComputePipeline> MakeComputeFromSpirv(std::vector<uint8_t> spirv, const char* name, std::string& error)
         {
             if (!m_ray_tracing)
             {
                 error = "no ray tracing on this device";
                 return nullptr;
             }
-            std::vector<uint8_t> spirv;
-            if (!Rhi::Vulkan::CompileSpirv(hlsl, L"cs_6_5", spirv, error, ComputeBindArgs()) ||
-                !Rhi::Vulkan::UnknownStorageFormats(spirv, error))
+            if (!Rhi::Vulkan::UnknownStorageFormats(spirv, error))
                 return nullptr;
             auto p = std::make_unique<VulkanComputePipeline>();
             if (!CreateComputeState(spirv, m_compute_layout, name, p->pipeline, error))
@@ -3031,7 +3483,7 @@ namespace
             ci.stage.module = module;
             ci.stage.pName = "main";
             ci.layout = layout;
-            const VkResult r = vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+            const VkResult r = vkCreateComputePipelines(m_device, m_pipeline_cache, 1, &ci, nullptr, &pipeline);
             vkDestroyShaderModule(m_device, module, nullptr);
             if (!Check(r, "vkCreateComputePipelines"))
             {
@@ -3144,6 +3596,504 @@ namespace
             return p;
         }
 
+        // ---- Disk caches (CLAUDE.md §5.3 and §8) -------------------------------------------
+        //
+        // In <cache_dir>/vulkan/ (D3D12's caches are beside it):
+        // - shaders/<hash>.spv: compiled SPIR-V, keyed by the HLSL, the profile and kCacheVersion;
+        // - pipelines.vkcache: the VkPipelineCache, used by every pipeline made, saved every 300
+        //   frames when it grew and at exit; one of another driver or GPU is not loaded;
+        // - pipelines.manifest and blobs/<hash>.spv: each pipeline made, with what is needed to
+        //   make it again (its SPIR-V, its state). At launch a background thread makes them all
+        //   (StartPrebuild), so the first draw or dispatch that needs one finds it ready.
+
+        // SPIR-V compile options, the pipeline layouts and the manifest's format: bump when
+        // any changes (older caches are then rebuilt).
+        static constexpr uint32_t kCacheVersion = 1;
+        static constexpr uint32_t kManifestMagic = 0x4D4B5056; // "VPKM"
+        enum : uint32_t { kRecipeGraphics = 0, kRecipeCompute = 1, kRecipeFixed = 2 };
+
+        struct Recipe
+        {
+            uint64_t key = 0;
+            uint32_t kind = kRecipeGraphics;
+            std::vector<uint8_t> payload; // the state (graphics), the name (compute), the description (fixed)
+            std::vector<uint64_t> blobs;  // XXH3 of each SPIR-V (blobs/<hash>.spv); 0: none
+        };
+
+        // Byte writer and reader for recipes (little-endian host).
+        struct Bytes
+        {
+            std::vector<uint8_t> data;
+            template <class T> void Put(const T& v)
+            {
+                const auto* p = reinterpret_cast<const uint8_t*>(&v);
+                data.insert(data.end(), p, p + sizeof(T));
+            }
+            void PutString(const std::string& s)
+            {
+                Put(uint32_t(s.size()));
+                data.insert(data.end(), s.begin(), s.end());
+            }
+        };
+        struct Reader
+        {
+            const std::vector<uint8_t>& data;
+            size_t at = 0;
+            bool ok = true;
+            template <class T> T Get()
+            {
+                T v{};
+                if (at + sizeof(T) > data.size())
+                    ok = false;
+                else
+                    std::memcpy(&v, data.data() + at, sizeof(T)), at += sizeof(T);
+                return v;
+            }
+            std::string GetString()
+            {
+                const uint32_t n = Get<uint32_t>();
+                if (!ok || at + n > data.size())
+                {
+                    ok = false;
+                    return {};
+                }
+                std::string s(reinterpret_cast<const char*>(data.data() + at), n);
+                at += n;
+                return s;
+            }
+        };
+
+        static uint64_t Hash(const void* data, size_t size) { return XXH3_64bits(data, size); }
+        static uint64_t Hash(const std::vector<uint8_t>& v) { return Hash(v.data(), v.size()); }
+
+        // A graphics pipeline's description without its shaders (CreatePipelineFor).
+        static std::vector<uint8_t> GraphicsPayload(const Rhi::PipelineDesc& d, VkFormat color0)
+        {
+            Bytes b;
+            b.Put(uint32_t(color0));
+            const uint8_t fields[] = {uint8_t(d.topology), uint8_t(d.cull), uint8_t(d.front_ccw), uint8_t(d.blend),
+                                      uint8_t(d.src), uint8_t(d.dst), uint8_t(d.src_alpha), uint8_t(d.dst_alpha),
+                                      uint8_t(d.op), uint8_t(d.op_alpha), d.write_mask, uint8_t(d.color_format),
+                                      uint8_t(d.depth_format), uint8_t(d.depth_test), uint8_t(d.depth_write), uint8_t(d.depth_func),
+                                      uint8_t(d.stencil_test), uint8_t(d.front.func), uint8_t(d.front.fail), uint8_t(d.front.depth_fail),
+                                      uint8_t(d.front.pass), uint8_t(d.back.func), uint8_t(d.back.fail), uint8_t(d.back.depth_fail),
+                                      uint8_t(d.back.pass), d.stencil_read_mask, d.stencil_write_mask, uint8_t(d.second_format),
+                                      uint8_t(d.stream_output)};
+            for (uint8_t f : fields)
+                b.Put(f);
+            b.Put(uint32_t(d.elements.size()));
+            for (const auto& e : d.elements)
+            {
+                b.Put(e.semantic_index);
+                b.Put(uint32_t(e.format));
+                b.Put(e.slot);
+                b.Put(e.offset);
+            }
+            return b.data;
+        }
+
+        static bool GraphicsFromPayload(const std::vector<uint8_t>& payload, Rhi::PipelineDesc& d, VkFormat& color0)
+        {
+            Reader r{payload};
+            color0 = VkFormat(r.Get<uint32_t>());
+            uint8_t f[29];
+            for (uint8_t& v : f)
+                v = r.Get<uint8_t>();
+            d.topology = Rhi::Topology(f[0]), d.cull = Rhi::CullMode(f[1]), d.front_ccw = f[2] != 0, d.blend = f[3] != 0;
+            d.src = Rhi::BlendFactor(f[4]), d.dst = Rhi::BlendFactor(f[5]), d.src_alpha = Rhi::BlendFactor(f[6]),
+            d.dst_alpha = Rhi::BlendFactor(f[7]);
+            d.op = Rhi::BlendOp(f[8]), d.op_alpha = Rhi::BlendOp(f[9]), d.write_mask = f[10], d.color_format = Rhi::Format(f[11]);
+            d.depth_format = Rhi::Format(f[12]), d.depth_test = f[13] != 0, d.depth_write = f[14] != 0,
+            d.depth_func = Rhi::CompareFunc(f[15]);
+            d.stencil_test = f[16] != 0;
+            d.front = {Rhi::CompareFunc(f[17]), Rhi::StencilOp(f[18]), Rhi::StencilOp(f[19]), Rhi::StencilOp(f[20])};
+            d.back = {Rhi::CompareFunc(f[21]), Rhi::StencilOp(f[22]), Rhi::StencilOp(f[23]), Rhi::StencilOp(f[24])};
+            d.stencil_read_mask = f[25], d.stencil_write_mask = f[26], d.second_format = Rhi::Format(f[27]), d.stream_output = f[28] != 0;
+            const uint32_t n = r.Get<uint32_t>();
+            for (uint32_t i = 0; r.ok && i < n && i < 64; ++i)
+            {
+                Rhi::VertexElement e;
+                e.semantic_index = r.Get<uint32_t>();
+                e.format = Rhi::Format(r.Get<uint32_t>());
+                e.slot = r.Get<uint32_t>();
+                e.offset = r.Get<uint32_t>();
+                d.elements.push_back(e);
+            }
+            return r.ok && r.at == payload.size();
+        }
+
+        // A fixed-binding pipeline's description without its SPIR-V (CreateFixedComputePipeline).
+        static std::vector<uint8_t> FixedPayload(const Rhi::FixedComputeDesc& d)
+        {
+            Bytes b;
+            b.PutString(d.name != nullptr ? d.name : "");
+            const uint32_t fields[] = {d.constants_register, d.constants_space, d.samplers_register, d.samplers_space,
+                                       d.sampler_count, d.resources_register, d.resources_space, d.textures, d.storage_textures,
+                                       d.spirv_sampler_shift, d.spirv_texture_shift, d.spirv_constant_shift, d.spirv_storage_shift};
+            for (uint32_t f : fields)
+                b.Put(f);
+            for (bool linear : d.sampler_linear)
+                b.Put(uint8_t(linear));
+            return b.data;
+        }
+
+        static bool FixedFromPayload(const std::vector<uint8_t>& payload, Rhi::FixedComputeDesc& d, std::string& name)
+        {
+            Reader r{payload};
+            name = r.GetString();
+            uint32_t* fields[] = {&d.constants_register, &d.constants_space, &d.samplers_register, &d.samplers_space,
+                                  &d.sampler_count, &d.resources_register, &d.resources_space, &d.textures, &d.storage_textures,
+                                  &d.spirv_sampler_shift, &d.spirv_texture_shift, &d.spirv_constant_shift, &d.spirv_storage_shift};
+            for (uint32_t* f : fields)
+                *f = r.Get<uint32_t>();
+            for (bool& linear : d.sampler_linear)
+                linear = r.Get<uint8_t>() != 0;
+            d.name = name.c_str();
+            return r.ok && r.at == payload.size();
+        }
+
+        static uint64_t RecipeKey(uint32_t kind, const std::vector<uint8_t>& payload, std::initializer_list<uint64_t> extra)
+        {
+            XXH3_state_t* state = XXH3_createState();
+            XXH3_64bits_reset(state);
+            XXH3_64bits_update(state, &kCacheVersion, sizeof(kCacheVersion));
+            XXH3_64bits_update(state, &kind, sizeof(kind));
+            XXH3_64bits_update(state, payload.data(), payload.size());
+            for (uint64_t e : extra)
+                XXH3_64bits_update(state, &e, sizeof(e));
+            const uint64_t key = XXH3_64bits_digest(state);
+            XXH3_freeState(state);
+            return key;
+        }
+
+        static std::string HexName(uint64_t hash)
+        {
+            char name[24];
+            std::snprintf(name, sizeof(name), "%016llx.spv", static_cast<unsigned long long>(hash));
+            return name;
+        }
+
+        static bool ReadFile(const std::filesystem::path& path, std::vector<uint8_t>& data)
+        {
+            std::ifstream in(path, std::ios::binary);
+            if (!in)
+                return false;
+            data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            return !data.empty();
+        }
+
+        // Written whole or not at all (a temporary file renamed over it).
+        static bool WriteFile(const std::filesystem::path& path, const void* data, size_t size)
+        {
+            std::filesystem::path temp = path;
+            temp += ".tmp";
+            {
+                std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+                if (!out)
+                    return false;
+                out.write(static_cast<const char*>(data), std::streamsize(size));
+                if (!out)
+                    return false;
+            }
+            std::error_code ec;
+            std::filesystem::rename(temp, path, ec);
+            if (ec)
+                std::filesystem::remove(temp, ec);
+            return !ec;
+        }
+
+        // Before the first pipeline: the folders, the pipeline cache and the manifest.
+        void OpenDiskCache(const std::string& dir)
+        {
+            if (dir.empty())
+                return;
+            std::error_code ec;
+            m_cache_dir = std::filesystem::path(std::u8string(dir.begin(), dir.end())) / "vulkan"; // UTF-8 (SDL_GetBasePath)
+            std::filesystem::create_directories(m_cache_dir / "shaders", ec);
+            if (!ec)
+                std::filesystem::create_directories(m_cache_dir / "blobs", ec);
+            if (ec)
+            {
+                LOG_GPU(WARN, "Vulkan: shader cache folder %s could not be created (%s); no disk cache", dir.c_str(),
+                        ec.message().c_str());
+                m_cache_dir.clear();
+                return;
+            }
+            std::vector<uint8_t> data;
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(m_adapter, &props);
+            if (ReadFile(m_cache_dir / "pipelines.vkcache", data))
+            {
+                // VkPipelineCacheHeaderVersionOne: the driver checks it too, but one of another
+                // GPU or driver would only be ignored, and saved over.
+                VkPipelineCacheHeaderVersionOne header{};
+                if (data.size() < sizeof(header))
+                    data.clear();
+                else
+                {
+                    std::memcpy(&header, data.data(), sizeof(header));
+                    if (header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || header.vendorID != props.vendorID ||
+                        header.deviceID != props.deviceID ||
+                        std::memcmp(header.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) != 0)
+                    {
+                        LOG_GPU(INFO, "Vulkan: pipeline cache is from another GPU or driver; rebuilding it");
+                        data.clear();
+                    }
+                }
+            }
+            VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            ci.initialDataSize = data.size();
+            ci.pInitialData = data.empty() ? nullptr : data.data();
+            if (!Check(vkCreatePipelineCache(m_device, &ci, nullptr, &m_pipeline_cache), "vkCreatePipelineCache"))
+            {
+                ci.initialDataSize = 0, ci.pInitialData = nullptr;
+                data.clear();
+                if (!Check(vkCreatePipelineCache(m_device, &ci, nullptr, &m_pipeline_cache), "vkCreatePipelineCache (empty)"))
+                    m_pipeline_cache = VK_NULL_HANDLE;
+            }
+            m_cache_saved_size = data.size();
+            LoadManifest();
+            LOG_GPU(INFO, "Vulkan: disk cache in %s (pipeline cache %zu bytes loaded, %zu pipelines listed)",
+                    (dir + "/vulkan").c_str(), data.size(), m_manifest.size());
+        }
+
+        void LoadManifest()
+        {
+            std::vector<uint8_t> data;
+            if (!ReadFile(m_cache_dir / "pipelines.manifest", data))
+                return;
+            Reader r{data};
+            if (r.Get<uint32_t>() != kManifestMagic || r.Get<uint32_t>() != kCacheVersion || r.Get<uint32_t>() != uint32_t(m_ray_tracing))
+            {
+                LOG_GPU(INFO, "Vulkan: pipeline manifest is from another version or device; rebuilding it");
+                return;
+            }
+            const uint32_t count = r.Get<uint32_t>();
+            for (uint32_t i = 0; r.ok && i < count; ++i)
+            {
+                Recipe e;
+                e.key = r.Get<uint64_t>();
+                e.kind = r.Get<uint32_t>();
+                const uint32_t bytes = r.Get<uint32_t>();
+                if (!r.ok || r.at + bytes > data.size())
+                    break;
+                e.payload.assign(data.begin() + std::ptrdiff_t(r.at), data.begin() + std::ptrdiff_t(r.at + bytes));
+                r.at += bytes;
+                const uint32_t blobs = r.Get<uint32_t>();
+                for (uint32_t b = 0; r.ok && b < blobs && b < 4; ++b)
+                    e.blobs.push_back(r.Get<uint64_t>());
+                if (!r.ok)
+                    break;
+                if (m_manifest_keys.insert(e.key).second)
+                    m_manifest.push_back(std::move(e));
+            }
+        }
+
+        // A pipeline made (not pre-built): into the manifest with its SPIR-V, once.
+        void Remember(uint64_t key, uint32_t kind, std::vector<uint8_t> payload, std::initializer_list<const std::vector<uint8_t>*> spirv)
+        {
+            if (m_cache_dir.empty())
+                return;
+            Recipe e;
+            e.key = key;
+            e.kind = kind;
+            e.payload = std::move(payload);
+            for (const auto* s : spirv)
+            {
+                if (s == nullptr || s->empty())
+                {
+                    e.blobs.push_back(0);
+                    continue;
+                }
+                const uint64_t h = Hash(*s);
+                e.blobs.push_back(h);
+                std::error_code ec;
+                const auto path = m_cache_dir / "blobs" / HexName(h);
+                if (!std::filesystem::exists(path, ec))
+                    WriteFile(path, s->data(), s->size());
+            }
+            std::lock_guard lock(m_manifest_mutex);
+            if (m_manifest_keys.insert(key).second)
+            {
+                m_manifest.push_back(std::move(e));
+                m_manifest_dirty = true;
+            }
+        }
+
+        // A pre-built pipeline for this key, taken (each is used once), or nullptr.
+        template <class T> std::unique_ptr<T> TakePrebuilt(std::unordered_map<uint64_t, std::unique_ptr<T>>& from, uint64_t key)
+        {
+            std::lock_guard lock(m_prebuilt_mutex);
+            const auto it = from.find(key);
+            if (it == from.end())
+                return nullptr;
+            auto p = std::move(it->second);
+            from.erase(it);
+            m_prebuilt_hits++;
+            return p;
+        }
+
+        // Every manifest pipeline, made on a background thread with the pipeline cache.
+        void StartPrebuild()
+        {
+            if (m_manifest.empty())
+                return;
+            m_prebuild = std::thread([this, recipes = m_manifest] {
+                const auto t0 = std::chrono::steady_clock::now();
+                std::unordered_map<uint64_t, std::vector<uint8_t>> blobs;
+                auto blob = [&](uint64_t h) -> const std::vector<uint8_t>* {
+                    if (h == 0)
+                        return nullptr;
+                    auto [it, made] = blobs.try_emplace(h);
+                    if (made && !ReadFile(m_cache_dir / "blobs" / HexName(h), it->second))
+                        it->second.clear();
+                    return it->second.empty() ? nullptr : &it->second;
+                };
+                uint32_t made = 0, compute = 0, failed = 0;
+                for (const Recipe& e : recipes)
+                {
+                    if (m_prebuild_stop)
+                        return;
+                    std::string error;
+                    if (e.kind == kRecipeGraphics && e.blobs.size() == 2)
+                    {
+                        Rhi::PipelineDesc d;
+                        VkFormat color0 = VK_FORMAT_UNDEFINED;
+                        d.vertex_shader = blob(e.blobs[0]);
+                        d.pixel_shader = blob(e.blobs[1]);
+                        std::unique_ptr<Rhi::Pipeline> p;
+                        if (GraphicsFromPayload(e.payload, d, color0) && d.vertex_shader != nullptr &&
+                            (d.stream_output || d.pixel_shader != nullptr))
+                            p = MakeGraphicsPipeline(d, color0);
+                        if (p == nullptr)
+                        {
+                            failed++;
+                            continue;
+                        }
+                        std::lock_guard lock(m_prebuilt_mutex);
+                        m_prebuilt.emplace(e.key, std::move(p));
+                    }
+                    else if ((e.kind == kRecipeCompute || e.kind == kRecipeFixed) && e.blobs.size() == 1)
+                    {
+                        const std::vector<uint8_t>* spirv = blob(e.blobs[0]);
+                        std::unique_ptr<Rhi::ComputePipeline> p;
+                        if (spirv != nullptr && e.kind == kRecipeCompute)
+                        {
+                            Reader r{e.payload};
+                            const std::string name = r.GetString();
+                            if (r.ok)
+                                p = MakeComputeFromSpirv(*spirv, name.c_str(), error);
+                        }
+                        else if (spirv != nullptr)
+                        {
+                            Rhi::FixedComputeDesc d;
+                            std::string name;
+                            if (FixedFromPayload(e.payload, d, name))
+                            {
+                                d.spirv = spirv->data();
+                                d.spirv_size = spirv->size();
+                                p = MakeFixedComputePipeline(d, error);
+                            }
+                        }
+                        if (p == nullptr)
+                        {
+                            failed++;
+                            continue;
+                        }
+                        compute++;
+                        std::lock_guard lock(m_prebuilt_mutex);
+                        m_prebuilt_compute.emplace(e.key, std::move(p));
+                    }
+                    else
+                    {
+                        failed++;
+                        continue;
+                    }
+                    made++;
+                }
+                LOG_GPU(INFO, "Vulkan: pre-built %u pipelines (%u of them compute) in %.1f ms (%u not made)", made, compute,
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), failed);
+            });
+        }
+
+        // The pipeline cache when it grew, and the manifest when it changed.
+        void SaveDiskCache()
+        {
+            if (m_cache_dir.empty())
+                return;
+            if (m_pipeline_cache != VK_NULL_HANDLE)
+            {
+                size_t size = 0;
+                if (vkGetPipelineCacheData(m_device, m_pipeline_cache, &size, nullptr) == VK_SUCCESS && size != m_cache_saved_size)
+                {
+                    std::vector<uint8_t> data(size);
+                    if (vkGetPipelineCacheData(m_device, m_pipeline_cache, &size, data.data()) == VK_SUCCESS &&
+                        WriteFile(m_cache_dir / "pipelines.vkcache", data.data(), size))
+                        m_cache_saved_size = size;
+                }
+            }
+            std::lock_guard lock(m_manifest_mutex);
+            if (!m_manifest_dirty)
+                return;
+            Bytes b;
+            b.Put(kManifestMagic);
+            b.Put(kCacheVersion);
+            b.Put(uint32_t(m_ray_tracing));
+            b.Put(uint32_t(m_manifest.size()));
+            for (const Recipe& e : m_manifest)
+            {
+                b.Put(e.key);
+                b.Put(e.kind);
+                b.Put(uint32_t(e.payload.size()));
+                b.data.insert(b.data.end(), e.payload.begin(), e.payload.end());
+                b.Put(uint32_t(e.blobs.size()));
+                for (uint64_t h : e.blobs)
+                    b.Put(h);
+            }
+            if (WriteFile(m_cache_dir / "pipelines.manifest", b.data.data(), b.data.size()))
+                m_manifest_dirty = false;
+        }
+
+        // SPIR-V from shaders/ (keyed by the HLSL, the profile and kCacheVersion), else
+        // compiled and stored there. compiled: whether DXC ran.
+        bool CompileCached(const std::string& hlsl, const wchar_t* profile, const std::vector<std::wstring>& extra,
+                           std::vector<uint8_t>& spirv, std::string& error, bool* compiled = nullptr)
+        {
+            if (compiled != nullptr)
+                *compiled = false;
+            std::filesystem::path path;
+            if (!m_cache_dir.empty())
+            {
+                XXH3_state_t* state = XXH3_createState();
+                XXH3_64bits_reset(state);
+                XXH3_64bits_update(state, &kCacheVersion, sizeof(kCacheVersion));
+                XXH3_64bits_update(state, profile, std::wcslen(profile) * sizeof(wchar_t));
+                for (const auto& a : extra)
+                    XXH3_64bits_update(state, a.data(), a.size() * sizeof(wchar_t));
+                XXH3_64bits_update(state, hlsl.data(), hlsl.size());
+                path = m_cache_dir / "shaders" / HexName(XXH3_64bits_digest(state));
+                XXH3_freeState(state);
+                if (ReadFile(path, spirv))
+                    return true;
+            }
+            if (!Rhi::Vulkan::CompileSpirv(hlsl, profile, spirv, error, extra))
+                return false;
+            if (compiled != nullptr)
+                *compiled = true;
+            if (!path.empty())
+                WriteFile(path, spirv.data(), spirv.size());
+            return true;
+        }
+
+        const wchar_t* ShaderProfile(const std::string& hlsl, bool pixel) const
+        {
+            // As the D3D12 backend: pixel shaders that sample a cube map are compiled for shader
+            // model 6.5 where the device traces rays (xenos_shader_common.h: their ray-traced
+            // reflections use RayQuery); everything else for 6.0.
+            const bool ray_query = pixel && m_ray_tracing && hlsl.find("tfetchCube(s") != std::string::npos;
+            return ray_query ? L"ps_6_5" : pixel ? L"ps_6_0" : L"vs_6_0";
+        }
+
         // Whether frame `frame` (recorded in slot `slot`) is done on the GPU.
         bool FrameDone(uint64_t frame, uint32_t slot)
         {
@@ -3224,7 +4174,7 @@ namespace
             pi.layout = m_pipeline_layout;
             auto p = std::make_unique<VulkanPipeline>();
             p->stream_output = true;
-            const VkResult r = vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &pi, nullptr, &p->pipeline);
+            const VkResult r = vkCreateGraphicsPipelines(m_device, m_pipeline_cache, 1, &pi, nullptr, &p->pipeline);
             vkDestroyShaderModule(m_device, module, nullptr);
             if (!Check(r, "vkCreateGraphicsPipelines (capture)"))
                 return nullptr;
@@ -4206,11 +5156,41 @@ namespace
         // shaders, transform feedback for the scene capture, storage images without a format
         // (CreateDevice decides; all or none, as the D3D12 backend's DXR 1.1).
         bool m_ray_tracing = false;
+        std::unique_ptr<Rhi::Vulkan::Streamline> m_streamline; // NVIDIA Streamline (Init), or nullptr
+        // Reflex's calls name the swap chain (VK_NV_low_latency2, from the game thread) while
+        // acquire, present and remaking it need it externally synchronised (the render thread):
+        // shared for the former, exclusive for the latter.
+        std::shared_mutex m_swapchain_use;
+        // Frame pacing (LatencySleep): a timeline the submissions count up on.
+        VkSemaphore m_frames_done = VK_NULL_HANDLE;
+        uint64_t m_frames_submitted = 0;            // render thread
+        std::atomic<uint64_t> m_frames_ended{0};    // the same, for the game thread
+        uint64_t m_slot_waits = 0;                  // game thread
+        bool m_slot_timeout_logged = false;
+        bool m_xess_instance = false;           // the instance has XeSS's extensions (CreateInstance)
+        bool m_anti_lag = false;                // VK_AMD_anti_lag with its feature
+        bool m_present_id = false;              // VK_KHR_present_id, for Streamline's VK_NV_low_latency2
+        std::atomic<bool> m_anti_lag_on{false}; // SetLowLatency (game thread); read where the stages are reported
+        std::atomic<uint64_t> m_latency_frame{0}; // the frame of the last RenderSubmitEnd: the one presented next
         bool m_derivatives_nv = false, m_derivatives_khr = false; // compute shader derivatives: NRD's quad intrinsics
         VkDeviceSize m_scratch_alignment = 256;
         VkDescriptorSetLayout m_compute_set_layout = VK_NULL_HANDLE, m_raster_ray_layout = VK_NULL_HANDLE;
         VkPipelineLayout m_compute_layout = VK_NULL_HANDLE;
         std::vector<VkDescriptorPoolSize> m_frame_pool_sizes;
+        // Disk caches (OpenDiskCache): empty m_cache_dir: none.
+        std::filesystem::path m_cache_dir;
+        VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
+        size_t m_cache_saved_size = 0;
+        uint32_t m_frames_since_save = 0, m_pipelines_made = 0, m_prebuilt_hits = 0;
+        std::mutex m_manifest_mutex; // m_manifest, m_manifest_keys, m_manifest_dirty
+        std::vector<Recipe> m_manifest;
+        std::unordered_set<uint64_t> m_manifest_keys;
+        bool m_manifest_dirty = false;
+        std::mutex m_prebuilt_mutex; // m_prebuilt, m_prebuilt_compute, m_prebuilt_hits
+        std::unordered_map<uint64_t, std::unique_ptr<Rhi::Pipeline>> m_prebuilt;               // recipe key -> pipeline, taken on first use
+        std::unordered_map<uint64_t, std::unique_ptr<Rhi::ComputePipeline>> m_prebuilt_compute; // likewise
+        std::thread m_prebuild;
+        std::atomic<bool> m_prebuild_stop{false};
         VkSampler m_fixed_samplers[2] = {}; // point and linear, clamped: fixed-binding pipelines' static samplers
         // What an absent binding gets (shaders do not read it): a small buffer, a 1x1 storage
         // image and a scene with no instances.

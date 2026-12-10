@@ -32,8 +32,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SDKS = [
     {
         # AMD FSR SDK (FidelityFX SDK) v2.4.0: FSR upscaling and FSR Ray Regeneration (the
-        # denoiser) through the FFX API loader. The listed files are MIT-licensed
-        # (Kits/FidelityFX/docs/license.md, second section).
+        # denoiser) through the FFX API loader; the Vulkan loader and upscaler for the Vulkan
+        # backend (this release has no Vulkan denoiser). The listed files are MIT-licensed
+        # (Kits/FidelityFX/docs/license.md, second section, which names each).
         'name': 'AMD FSR SDK v2.4.0',
         'base': 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/'
                 '7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/',
@@ -45,6 +46,8 @@ SDKS = [
             ('api/include/ffx_api_loader.h', '18d1901dbbc881e8131b91c65ad44bb3b4a1de6c31435d5b75236f16727ba80e'),
             ('api/include/dx12/ffx_api_dx12.h', 'c9afbc3c4c673723e9e5369a666f0ff54560543b5a93537f8ff453bf1c3bf530'),
             ('api/include/dx12/ffx_api_dx12.hpp', 'a4f02dcf86ed5c05f76b3cb83d8b3410f0b8c96f5d6042e48cca30dd25bac7f2'),
+            ('api/include/vk/ffx_api_vk.h', '09ac1855bc4c2f711243d6982909385072ca3f8d30db44d1a82ee5bd637832ad'),
+            ('api/include/vk/ffx_api_vk.hpp', '7757c3ffa6b1e189bca5eec3b8c93aa8f802386642648a0dfeb8c2c52502e5ba'),
             ('upscalers/include/ffx_upscale.h', '13091e7fe5fd9c82b1fb7c044b9f08f664d9653f599d2ea500738709236fca4d'),
             ('upscalers/include/ffx_upscale.hpp', '52066379fd629080ed5c9a2821627cd7a3b972e6592565c7f3fa54a95404bac0'),
             ('denoisers/include/ffx_denoiser.h', '64deddd5482a302903b06d1a319b83e66d1792f493447204a2356de2d48f3ca5'),
@@ -52,11 +55,14 @@ SDKS = [
             ('signedbin/amd_fidelityfx_loader_dx12.dll', 'e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb'),
             ('signedbin/amd_fidelityfx_upscaler_dx12.dll', 'aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace'),
             ('signedbin/amd_fidelityfx_denoiser_dx12.dll', '4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c'),
+            ('signedbin/amd_fidelityfx_loader_vk.dll', '38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9'),
+            ('signedbin/amd_fidelityfx_upscaler_vk.dll', '4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7'),
             ('docs/license.md', '32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb'),
         ],
     },
     {
-        # Intel XeSS SDK v3.0.2: XeSS Super Resolution (D3D12). Intel Simplified Software
+        # Intel XeSS SDK v3.0.2: XeSS Super Resolution (D3D12, and Vulkan through the same
+        # libxess.dll). Intel Simplified Software
         # License (binary redistribution, LICENSE.txt).
         'name': 'Intel XeSS SDK v3.0.2',
         'base': 'https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/',
@@ -64,6 +70,7 @@ SDKS = [
         'files': [
             ('inc/xess/xess.h', '98dc435f5aed252d83a161fc1f86223f20c67eb863214fe3b5cb215a3f6e3319'),
             ('inc/xess/xess_d3d12.h', 'a582a60c3e39ee6fd6aa4871e23082cfb5ec510f98a19fc04acf7a7edb2f6b6c'),
+            ('inc/xess/xess_vk.h', '859086df3c531ceccab628b287f69bd9a4528045bcbdd8c639589082dcbf8977'),
             ('inc/xess/xess_debug.h', '067d2ba4cc8380d83b36d4648412cd1f911f7990085b0a063ae5b4adb0cce358'),
             ('inc/xess/xess_d3d12_debug.h', 'a1c1c2a2f10fa3602fbefbbb89d567c3ce92eaacc13448587b8d9eff1f151f53'),
             ('bin/libxess.dll', '251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7'),
@@ -103,6 +110,7 @@ SDKS = [
             ('include/sl_dlss.h', 'd2c8c61fa71794c8ba424cebce5b3079ebfab8e47ed98b4b00cf8b257ecfd6b5'),
             ('include/sl_dlss_d.h', '6e51cf9815301c597d0657970a668147e34a20db5a76d0af254ec11248f5c4fe'),
             ('include/sl_helpers.h', '48629edbf25dfdb6444c91235fc278f0f9a5878243fae83204c5906ce9eacd8a'),
+            ('include/sl_helpers_vk.h', '82604567d239d00ac0ac2270cec744f6f11266e1d9d5187a95d4954f76d8c41c'),
             ('include/sl_hooks.h', 'cfeff70a52e1cc012cf4c955a15cc9d0b290f7e084dcb3c0168a9af06ff8f122'),
             ('include/sl_pcl.h', 'f43c5135fc8d5349ccd345e424f8cf1f61953a9f17e9897204b0741a3ab7b0fb'),
             ('include/sl_reflex.h', '3b623a1189e04a686384d224a58c4ad9974c4e6e3204077676f6ec529475164c'),

@@ -3,6 +3,7 @@
 
 #include "d3d12_streamline.h"
 #include "log.h"
+#include "streamline_signature.h"
 
 #if CONDEMNED_HAS_STREAMLINE
 
@@ -19,7 +20,6 @@
 #include <sl_dlss_d.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
-#include <sl_security.h> // sl::security::verifyEmbeddedSignature (defined in the header: this file only)
 
 #include <atomic>
 #include <cstdio>
@@ -141,7 +141,7 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
     }
     // Streamline's guide: verify the interposer's signatures (Windows' and NVIDIA's) by full
     // path before loading it; it verifies its plugins the same way.
-    if (!sl::security::verifyEmbeddedSignature(interposer.c_str()))
+    if (!Rhi::StreamlineSigned(interposer.c_str()))
     {
         LOG_GPU(ERROR, "Streamline: sl.interposer.dll is not signed by NVIDIA; not loaded");
         return nullptr;

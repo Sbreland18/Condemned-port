@@ -53,12 +53,16 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   from that commit by `tools/fetch_sdks.py` into the git-ignored
   `runtime/thirdparty/fidelityfx/`, each checked against a pinned SHA-256. No sign-in or
   licence click-through is involved.
-- Files: the FFX API headers (`api/include/ffx_api*.h(pp)`, `api/include/dx12/`), the
+- Files: the FFX API headers (`api/include/ffx_api*.h(pp)`, `api/include/dx12/`,
+  `api/include/vk/`), the
   upscaler headers (`upscalers/include/ffx_upscale.h(pp)`), the denoiser headers
   (`denoisers/include/ffx_denoiser.h(pp)`), and the AMD-signed binaries
   `signedbin/amd_fidelityfx_loader_dx12.dll`, `signedbin/amd_fidelityfx_upscaler_dx12.dll` and
-  `signedbin/amd_fidelityfx_denoiser_dx12.dll` (Authenticode: Advanced Micro Devices), copied
-  next to the executable by the build.
+  `signedbin/amd_fidelityfx_denoiser_dx12.dll`, and for the Vulkan backend
+  `signedbin/amd_fidelityfx_loader_vk.dll` and `signedbin/amd_fidelityfx_upscaler_vk.dll`
+  (about 36 MB; Spencer approved them on 2026-12-10) (Authenticode: Advanced Micro Devices),
+  copied next to the executable by the build. This release has no Vulkan denoiser, so FSR
+  Ray Regeneration is D3D12 only.
 - License: MIT. `Kits/FidelityFX/docs/license.md` (fetched with them) lists these files
   under its MIT section. The rest of the SDK, which is not used, is under AMD's binary-only
   licence in the same file. Ship the MIT notice with binary builds.
@@ -74,7 +78,8 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0), files fetched from that commit by
   `tools/fetch_sdks.py` into the git-ignored `runtime/thirdparty/xess/`, each checked against
   a pinned SHA-256. No sign-in or licence click-through is involved.
-- Files: `inc/xess/xess.h`, `xess_d3d12.h`, `xess_debug.h` and `xess_d3d12_debug.h`, and the
+- Files: `inc/xess/xess.h`, `xess_d3d12.h`, `xess_debug.h` and `xess_d3d12_debug.h`,
+  `xess_vk.h` for the Vulkan backend (approved 2026-12-10), and the
   Intel-signed `bin/libxess.dll`, which the build copies next to the executable. Also
   `LICENSE.txt` and `third-party-programs.txt`.
 - License: Intel Simplified Software License (Version October 2022), `LICENSE.txt`. Use and
@@ -125,7 +130,8 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   - No sign-in is needed. The NVIDIA RTX SDKs License is accepted by use, which Spencer
     approved before the download.
 - **Files.**
-  - Headers: the `include/sl*.h` that the integration uses.
+  - Headers: the `include/sl*.h` that the integration uses, with `sl_helpers_vk.h` for the
+    Vulkan backend (approved 2026-12-10). The DLLs are the same for D3D12 and Vulkan.
   - NVIDIA-signed DLLs from `bin/x64/`: `sl.interposer.dll`, `sl.common.dll`,
     `sl.dlss.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlss.dll`, and for Ray
     Reconstruction `sl.dlss_d.dll` and `nvngx_dlssd.dll` (with the header `sl_dlss_d.h`).

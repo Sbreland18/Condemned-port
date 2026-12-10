@@ -17,7 +17,7 @@ D3D12 stays the default and must keep working. `ctest` stays green.
 | 2. Raster: textures, buffers, pipelines, the title's shaders as SPIR-V | Done (see "Verification of milestone 2") |
 | 3. Present pass, HDR10, ImGui overlay, PIX-style markers | Done (see "Verification of milestone 3") |
 | 4. Compute, ray queries, acceleration structures, stream output (Phase 5 on Vulkan) | Done (see "Verification of milestone 4"); Ray Reconstruction and Ray Regeneration come with the upscalers in milestone 5 |
-| 5. Pipeline cache, upscalers and low latency where their SDKs have Vulkan | — |
+| 5. Pipeline cache, upscalers and low latency where their SDKs have Vulkan | Done (see "Verification of milestone 5"); FSR Ray Regeneration stays D3D12-only (no Vulkan denoiser in FSR SDK v2.4.0) |
 | 6. Linux / Steam Deck build | — |
 
 ## The `Backend` setting
@@ -308,6 +308,107 @@ All runs used a scratch config and save folder (`mousetest2.ps1`), never the pla
   the extension it reports nothing, and the overlay leaves the line out.
 - **`present_shaders` test:** now also compiles the five present shaders to SPIR-V.
 
+## Milestone 5: what the backend does
+
+- **Pipeline cache** (`<shader cache>/vulkan/`, the same `cache_dir` as D3D12's):
+  - `shaders/<xxh3>.spv`: compiled SPIR-V, keyed by the cache version, profile, extra
+    arguments and HLSL, so DXC runs once per shader;
+  - `pipelines.vkcache`: the `VkPipelineCache`, loaded only when its header's vendor, device and
+    UUID match this GPU and driver;
+  - `pipelines.manifest` and `blobs/`: one recipe per pipeline made (graphics, bindless compute
+    or fixed compute), with what is needed to make it again.
+
+  At start a background thread makes every listed pipeline (§8's startup builder); the frame's
+  `CreatePipelineFor` and the compute creators take the ready ones by key. The files are written
+  every 300 frames and at shutdown (temporary file, then rename).
+- **Upscalers** (`vulkan_upscalers.h`). `CreateUpscaler` wraps an SDK backend, as D3D12's does.
+  Each dispatch:
+  - ends the rendering scope;
+  - moves the inputs to `SHADER_READ_ONLY_OPTIMAL` and the output to `GENERAL`;
+  - records the SDK's work into the frame's command buffer, under a marker with the SDK's name;
+  - puts a full barrier after it and binds the draws' bindless sets again.
+
+  The SDKs are:
+  - **FSR** (`vulkan_upscaler_fsr.cpp`) through `amd_fidelityfx_loader_vk.dll`;
+  - **XeSS** (`vulkan_upscaler_xess.cpp`) through `libxess.dll`'s Vulkan entry points;
+  - **DLSS Super Resolution and Ray Reconstruction** (`vulkan_streamline.cpp`) through
+    Streamline.
+- **XeSS's requirements.** XeSS names instance extensions, device extensions and device
+  features. They are added only when the instance and device have every one (XeSS patches the
+  feature chain). If the device cannot be made with them, it is made again with the backend's own
+  structures, and XeSS is left out (logged).
+- **Streamline** (manual hooking, as on D3D12, from the same v2.14.16 release).
+  - **Start.** A throwaway instance made with vulkan-1.dll's own functions looks for an NVIDIA
+    GPU. If there is one, `sl.interposer.dll` is checked for NVIDIA's signature, loaded and
+    initialised for Vulkan before the instance.
+  - **Loading.** volk then loads every function through the interposer's
+    `vkGetInstanceProcAddr`. It gives vulkan-1.dll's functions except the ones Streamline
+    intercepts: instance and device creation (which add its extensions, features and queues and
+    tell it the device), and the swap chain and present (which drive its per-frame work).
+  - **Signature check.** `sl_security.h` defines its functions in the header, so both backends
+    now share one copy (`runtime/gpu/streamline_signature.cpp`).
+  - **Extra device features.** Where the GPU has them: `VK_KHR_present_id` (which Streamline's
+    `VK_NV_low_latency2` needs but does not add) and `privateData` (used by Streamline and DLSS).
+    FSR's shaders also need `shaderInt16` and linear compute derivatives, enabled where present.
+- **Low latency.**
+  - **AMD Anti-Lag 2** through `VK_AMD_anti_lag`:
+    - the input stage in `LatencySleep`;
+    - the present stage just before `vkQueuePresentKHR`, for the frame of the last
+      `RenderSubmitEnd`.
+  - **NVIDIA Reflex and PC Latency markers** through Streamline, as on D3D12.
+  - **Locking.** Reflex's calls name the swap chain from the game thread, while acquire,
+    present and remaking the swap chain need it externally synchronised. A shared mutex
+    separates them (validation's thread-safety check found this).
+- **Frame pacing**, as D3D12's `kMaxFrameLatency = 2`. Before each frame's simulation, the game
+  thread waits on a timeline semaphore that every frame's submission counts up. It waits until at
+  most one earlier frame is unfinished on the GPU. D3D12 waits on the swap chain's frame latency
+  object instead.
+
+## Verification of milestone 5
+
+As for milestone 4: scratch config and save folder, New Game into the alley, 1728x720,
+RTX 3080 Ti. The captures are at 160 s, compared as 8-bit SDR (`HDR = off`) with D3D12
+under the same settings. The police light at the end of the alley flashes and is not in step
+between runs, so the centre third is reported apart.
+
+- **Build:** clean, with no new warnings (`b423.log`). **ctest:** 9 of 9.
+- **Pipeline cache:**
+  - first launch with an empty cache: "0 bytes loaded, 0 pipelines listed";
+  - second launch: "pipeline cache 2259383 bytes loaded, 110 pipelines listed", "pre-built 110
+    pipelines (28 of them compute) in 150.0 ms (0 not made)";
+  - NRD's denoiser creation went from about 100 ms to about 12 ms;
+  - 0 validation messages on both launches.
+- **FSR 3.1.6, Quality** (1152x480 to 1728x720):
+  - 0 validation errors. AMD's own shaders give one kind of warning: they declare 32-bit
+    storage formats for 16-bit float images, in FSR's SPD mip chain;
+  - against D3D12: mean difference 0.04/255 left and right of the light, 0.63/255 overall, no
+    pixel off by more than 16 outside the light.
+- **XeSS 2.0.2:** runs, with 0 validation messages.
+- **DLSS 310.9.16 Super Resolution, Quality**, with Reflex on:
+  - 0 validation errors after the fixes above;
+  - against D3D12: mean difference 0.21/255, 0.00% of pixels off by more than 16.
+- **DLSS Ray Reconstruction 310.9.16** (shadows, AO, GI and reflections on):
+  - 0 validation messages;
+  - against D3D12: the same picture; the difference is the light's colour (blue against red in
+    the two frames). Left of it the mean difference is 0.15/255, with 0.00% of pixels off by
+    more than 16.
+- **Reflex**, measured as simulation start to GPU end (NVIDIA's report):
+  - VSync off: 20-21 ms on Vulkan and 21-22 ms on D3D12;
+  - VSync on: 27.7 ms on Vulkan (36 ms before the frame pacing) and 16.6 ms on D3D12. With
+    FIFO, frames wait for a swap chain image on the GPU. Present-wait cannot pace from the game
+    thread: `vkWaitForPresentKHR` needs the swap chain externally synchronised.
+- **Known:**
+  - Streamline logs that three of its Vulkan hooks (`CmdBindPipeline`,
+    `CmdBindDescriptorSets`, `BeginCommandBuffer`) are not supported with manual hooking. They
+    are for its command-list state tracking, which is off: the backend binds its own state again
+    after each evaluation.
+  - With `--gpu-validation` and Streamline loaded, `ExitProcess` ends with 0xC0000409 while
+    the validation layer unloads. Without validation the exit is clean (exit code 4 in the test
+    runs).
+  - Anti-Lag 2 is untested: there is no AMD GPU here. The log says "not available (no
+    VK_AMD_anti_lag ...)" on NVIDIA.
+  - FSR Ray Regeneration stays D3D12-only: FSR SDK v2.4.0 has no Vulkan denoiser.
+
 ## Milestone 4: what the backend does
 
 Phase 5's ray tracing runs on Vulkan through the same `Rhi::Device` calls as on D3D12;
@@ -383,8 +484,8 @@ New Game into the alley, 1728x720 on the HDR display, RTX 3080 Ti.
     difference is the police light, which flashes and is not in step (path-traced bounce light
     spreads its red over the back wall): left of it 0.03% of pixels differ by more than 32
     steps, right of it 0.00%.
-- **Not checked yet:** `RtRayReconstruction` (DLSS) and `RtRayRegeneration` (FSR), which need
-  the upscalers on Vulkan (milestone 5); AMD and Intel GPUs.
+- **Not checked yet:** AMD and Intel GPUs. `RtRayReconstruction` was checked in milestone 5;
+  `RtRayRegeneration` stays D3D12-only.
 
 ## Verification of milestone 3
 
