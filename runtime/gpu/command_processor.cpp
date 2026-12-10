@@ -443,6 +443,18 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         m_texture_materials.clear();
         LOG_GPU(INFO, "Material overrides %s", materials ? "on" : "off");
     }
+    // The controller prompts switched (Xbox / PlayStation, button_glyphs.h): the prompt images
+    // are uploaded again, with or without their PlayStation versions.
+    if (const Port::PromptSet set = Port::GetPromptSet(); set != m_prompt_set)
+    {
+        m_prompt_set = set;
+        int again = 0;
+        for (auto& [key, gt] : m_guest_textures)
+            if (gt.glyph)
+                gt.uploaded = false, gt.checked_frame = ~0ull, again++;
+        LOG_GPU(INFO, "Button prompts: %s (%d prompt textures uploaded again)",
+                ButtonGlyphs::Name(set == Port::PromptSet::PlayStation ? ButtonGlyphs::Set::PlayStation : ButtonGlyphs::Set::Xbox), again);
+    }
     m_frames++;
     const bool changed = !(m_frame == m_last_logged);
     if ((m_frames <= 3 || changed) && m_summaries < 200)

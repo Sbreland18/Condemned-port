@@ -28,6 +28,7 @@ namespace Port
         std::mutex g_hdr_mutex;
         HdrDisplay g_hdr_display;
         std::atomic<bool> g_hdr_calibrating{false};
+        std::atomic<int> g_prompt_set{0};
 
         constexpr char kDefaultFile[] = R"(# Condemned PC port graphics and frame-rate options. Edit and restart the game, or change them
 # in the game: Options > PC Settings (saved here).
@@ -675,6 +676,16 @@ Preset = custom
     bool HdrCalibrating()
     {
         return g_hdr_calibrating.load();
+    }
+
+    void SetPromptSet(PromptSet set)
+    {
+        g_prompt_set = int(set);
+    }
+
+    PromptSet GetPromptSet()
+    {
+        return PromptSet(g_prompt_set.load());
     }
 
     const Config& Config::Get()

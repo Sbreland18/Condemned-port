@@ -105,7 +105,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 51> g_rows = {{
+    std::array<Row, 52> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -131,6 +131,7 @@ namespace
         {kInputPage, "IN_GyroAim", "GyroAim", false, {}},
         {kInputPage, "IN_GyroSens", "GyroSensitivity", true, {}},
         {kInputPage, "IN_AdaptiveTriggers", "AdaptiveTriggers", false, {}},
+        {kInputPage, "IN_Prompts", "ButtonPrompts", true, {}}, // applied at once (host_input.cpp)
         {kInputPage, "IN_Volume", "Volume", true, {}},
         {kInputPage, "IN_DynamicRange", "DynamicRange", true, {}},
         {kInputPage, "IN_MuteUnfocused", "MuteOnFocusLoss", false, {}},
@@ -226,6 +227,8 @@ namespace
             if (strcmp(row.setting, "MouseSensitivity") == 0 || strcmp(row.setting, "GyroSensitivity") == 0)
                 for (const float v : {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f})
                     ch.push_back({"x" + Number(v), Number(v)});
+            else if (strcmp(row.setting, "ButtonPrompts") == 0)
+                ch = {{"Automatic", "auto"}, {"Xbox", "xbox"}, {"PlayStation", "playstation"}};
             else if (strcmp(row.setting, "Volume") == 0)
                 for (int pct = 0; pct <= 100; pct += 10)
                     ch.push_back({std::to_string(pct) + "%", Number(float(pct) / 100.0f)});

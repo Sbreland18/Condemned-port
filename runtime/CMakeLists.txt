@@ -362,6 +362,7 @@ add_library(CondemnedGpu STATIC
     gpu/command_processor.cpp
     gpu/command_processor_draw.cpp
     gpu/material_overrides.cpp
+    gpu/button_glyphs.cpp
     gpu/perf_overlay.cpp
     gpu/achievement_popup.cpp
     gpu/render_caps.cpp
@@ -375,7 +376,8 @@ add_library(CondemnedGpu STATIC
 )
 target_include_directories(CondemnedGpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
 target_include_directories(CondemnedGpu SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
-target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuVulkan CondemnedImGui)
+target_link_libraries(CondemnedGpu PUBLIC CondemnedKernel CondemnedXenosRecomp SDL3::SDL3-static PRIVATE CondemnedGpuVulkan CondemnedImGui
+    CondemnedZlib)
 if(CONDEMNED_RHI_D3D12)
     target_link_libraries(CondemnedGpu PRIVATE CondemnedGpuD3D12)
     target_compile_definitions(CondemnedGpu PRIVATE CONDEMNED_RHI_D3D12=1)
@@ -548,6 +550,11 @@ add_test(NAME present_shaders COMMAND PresentShaderTest WORKING_DIRECTORY "$<TAR
 add_executable(MaterialOverridesTest gpu/material_overrides_test.cpp)
 target_link_libraries(MaterialOverridesTest PRIVATE CondemnedGpu)
 add_test(NAME material_overrides COMMAND MaterialOverridesTest)
+# PlayStation button prompts (gpu/button_glyphs.h): PNG and package reading, the drawn symbols.
+add_executable(ButtonGlyphsTest gpu/button_glyphs_test.cpp)
+target_link_libraries(ButtonGlyphsTest PRIVATE CondemnedGpu CondemnedZlib)
+target_include_directories(ButtonGlyphsTest SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
+add_test(NAME button_glyphs COMMAND ButtonGlyphsTest)
 
 # The PC Settings page in the game's Options (patches/xui_pc_settings.cpp) is a menu scene
 # added to the player's own copy of the menu package: tools/xui_mod.py reads it from

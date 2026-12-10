@@ -229,6 +229,16 @@ namespace Port
     void SetHdrCalibrating(bool on);
     bool HdrCalibrating();
 
+    // The controller prompts the renderer shows (runtime/gpu/button_glyphs.h): chosen by the
+    // input layer from bindings.ini ButtonPrompts and the gamepad last used.
+    enum class PromptSet
+    {
+        Xbox,
+        PlayStation
+    };
+    void SetPromptSet(PromptSet set);
+    PromptSet GetPromptSet();
+
     // Back-buffer width for `aspect` (or, when it is 0, for display_width : display_height),
     // rounded to a multiple of 32 pixels: from 1280 (16:9) to 2560 (32:9). Call after
     // LoadConfig and before the title starts; the headless runner keeps 1280.

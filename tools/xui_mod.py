@@ -675,6 +675,7 @@ IN_ROWS = [
     ('IN_GyroAim', 'check', 'Gyro aim'),
     ('IN_GyroSens', 'list', 'Gyro sensitivity'),
     ('IN_AdaptiveTriggers', 'check', 'Adaptive triggers'),
+    ('IN_Prompts', 'list', 'Button prompts'),
     ('IN_Volume', 'list', 'Volume'),
     ('IN_DynamicRange', 'list', 'Dynamic range'),
     ('IN_MuteUnfocused', 'check', 'Mute in background'),

@@ -11,6 +11,8 @@
 
 #include "kernel_video.h"
 #include "log.h"
+#include "button_glyphs.h"
+#include "port_config.h"
 #include "material_overrides.h"
 #include "rhi.h"
 #include "scene_buffers.h"
@@ -54,6 +56,10 @@ public:
     void ConfigureMaterials(const std::filesystem::path& mods_dir, const std::filesystem::path& dump_dir, bool direct_storage)
     {
         m_materials.Configure(mods_dir, dump_dir);
+        // The PlayStation prompts are drawn from the menu package the build puts in the mods
+        // folder (tools/xui_mod.py).
+        if (!mods_dir.empty())
+            m_glyphs.Load(mods_dir / "global" / "ui" / "XUI" / "assets.xzp");
         if (direct_storage && m_materials.HasOverrides() && m_device != nullptr)
             m_materials.SetStreamer(m_device->CreateFileStreamer());
         if (m_materials.HasOverrides())
@@ -221,6 +227,7 @@ private:
         MaterialOverrides::Material material;
         uint64_t identity = 0; // its top level's
         bool waiting = false;  // for its replacement's read (DirectStorage)
+        bool glyph = false;    // one of the title's controller prompts (button_glyphs.h)
     };
     struct ResolvedTexture
     {
@@ -293,6 +300,8 @@ private:
     };
     std::unordered_map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, GuestTexture, KeyHash> m_guest_textures; // by base + fetch constant
     MaterialOverrides m_materials;
+    ButtonGlyphs m_glyphs;
+    Port::PromptSet m_prompt_set = Port::PromptSet::Xbox; // the set uploaded
     bool m_materials_on = false; // overrides applied (graphics.ini MaterialOverrides and a materials folder)
     // Bindless texture index -> its material, for textures whose material an .ini set (CaptureDraw).
     std::unordered_map<uint32_t, MaterialOverrides::Material> m_texture_materials;

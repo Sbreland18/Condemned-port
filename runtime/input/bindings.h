@@ -40,6 +40,16 @@ struct Bindings
     // DualSense adaptive triggers (AdaptiveTriggers = on, the default): resistance on both
     // triggers, a vibrating trigger while the title rumbles the controller.
     bool adaptive_triggers = true;
+    // Controller prompts (ButtonPrompts): Auto follows the gamepad last used (a DualShock 4 or
+    // DualSense shows the PlayStation symbols, any other the Xbox letters; the keyboard and
+    // mouse change nothing); Xbox or PlayStation always shows that set.
+    enum class Prompts
+    {
+        Auto,
+        Xbox,
+        PlayStation
+    };
+    Prompts prompts = Prompts::Auto;
 };
 
 // The defaults, then `path` applied over them (a control named in the file replaces its

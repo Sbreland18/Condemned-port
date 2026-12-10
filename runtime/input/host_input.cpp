@@ -5,6 +5,8 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <utility>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -195,6 +197,7 @@ void HostInput::HandleEvent(const SDL_Event& e)
             const bool ps5 = SDL_GetGamepadType(m_pads[user]) == SDL_GAMEPAD_TYPE_PS5;
             m_gyro_ns[user] = 0;
             m_trigger_effect[user] = 0;
+            m_just_connected = int(user);
             LOG_INPUT(INFO, "Gamepad \"%s\" connected as user %u (gyro aim %s%s)", SDL_GetGamepadName(m_pads[user]), user,
                       gyro ? "on" : "off", ps5 ? (m_bindings.adaptive_triggers ? ", adaptive triggers on" : ", adaptive triggers off") : "");
             return;
@@ -501,6 +504,7 @@ void HostInput::Update()
             gamepads[user] = ReadGamepad(m_pads[user]);
     UpdatePhotoMode(gamepads, seconds);
     UpdateAchievementList(gamepads, now_ns);
+    UpdatePrompts(gamepads, std::exchange(m_just_connected, -1));
     // In Photo Mode and while the achievement list is open the title sees idle pads (held
     // buttons are released as keystrokes).
     const bool active = Port::Photo::Active() || Port::AchievementList::IsOpen();
@@ -664,6 +668,44 @@ void HostInput::UpdatePhotoMode(const std::array<Kernel::PadState, kUsers>& pads
     Port::Photo::Steer(c, seconds);
 }
 
+void HostInput::UpdatePrompts(const std::array<Kernel::PadState, kUsers>& pads, int connected)
+{
+    auto playstation = [](SDL_Gamepad* pad) {
+        switch (SDL_GetGamepadType(pad))
+        {
+        case SDL_GAMEPAD_TYPE_PS3:
+        case SDL_GAMEPAD_TYPE_PS4:
+        case SDL_GAMEPAD_TYPE_PS5: return true;
+        default: return false;
+        }
+    };
+    // Used: a button, a trigger past a third, or a stick past half way (not drift).
+    constexpr int kStick = 16384, kTrigger = 85;
+    for (uint32_t user = 0; user < kUsers; user++)
+    {
+        const Kernel::PadState& p = pads[user];
+        if (m_pads[user] == nullptr)
+            continue;
+        const bool used = p.buttons != 0 || p.left_trigger > kTrigger || p.right_trigger > kTrigger ||
+                          std::abs(int(p.thumb_lx)) > kStick || std::abs(int(p.thumb_ly)) > kStick ||
+                          std::abs(int(p.thumb_rx)) > kStick || std::abs(int(p.thumb_ry)) > kStick;
+        if (used || (int(user) == connected && !m_pad_used))
+        {
+            m_last_pad_playstation = playstation(m_pads[user]);
+            m_pad_used |= used;
+        }
+    }
+    const Bindings::Prompts setting = m_bindings.prompts;
+    const bool ps = setting == Bindings::Prompts::PlayStation || (setting == Bindings::Prompts::Auto && m_last_pad_playstation);
+    const int set = int(ps ? Port::PromptSet::PlayStation : Port::PromptSet::Xbox);
+    if (set == m_prompts_shown)
+        return;
+    m_prompts_shown = set;
+    Port::SetPromptSet(Port::PromptSet(set));
+    LOG_INPUT(INFO, "Button prompts: %s (%s)", ps ? "PlayStation" : "Xbox",
+              setting == Bindings::Prompts::Auto ? "ButtonPrompts = auto, the gamepad last used" : "ButtonPrompts");
+}
+
 void HostInput::ApplyBindings(Bindings bindings)
 {
     const bool gyro_was = m_bindings.gyro_aim;
@@ -706,6 +748,8 @@ namespace
             return b.gyro_aim ? "on" : "off";
         else if (_stricmp(name, "AdaptiveTriggers") == 0)
             return b.adaptive_triggers ? "on" : "off";
+        else if (_stricmp(name, "ButtonPrompts") == 0)
+            return b.prompts == Bindings::Prompts::Auto ? "auto" : b.prompts == Bindings::Prompts::Xbox ? "xbox" : "playstation";
         return s;
     }
 }

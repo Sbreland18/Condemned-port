@@ -1721,3 +1721,45 @@ Checked in the first level (scratch save and config):
   on the console.
 - **Not checked:** a physical gamepad. The button goes through the same XUI press as A. B,
   Back + L3 and the d-pad use the code checked with keys.
+
+## Button prompts: Xbox or PlayStation (`ButtonPrompts`)
+
+The game draws its controller prompts ("A Select", "B Back" and so on) from images in its
+menu package: `A.png`, `B.png`, `X.png`, `Y.png` (40 x 40 glossy balls), `B_Bright_Halo.png`
+and `X_Bright_Halo.png` (64 x 64, focused), and `RT_in.png` / `RT_out.png` (the trigger, "RT").
+With a DualShock 4 or DualSense, the renderer shows PlayStation versions of them instead:
+
+- **The look stays the game's.** Each one is drawn from the game's own image when it is
+  uploaded (`runtime/gpu/button_glyphs.h`):
+  - the ball keeps its shading and gloss, in graphite;
+  - the letter is painted out, and a cross, circle, square or triangle is drawn in its place
+    with the same black outline as the letters, each in its usual colour;
+  - the focused ball's glow takes the symbol's colour;
+  - the trigger keeps its "R", and the "T" becomes a "2".
+
+  The symbols are plain shapes drawn in code. None of the game's images are in the
+  repository: they are read from the player's own package in the mods folder at startup.
+- **Matching.** XUI uploads each image as an R8G8B8A8 texture whose texels are the PNG's
+  pixels with red and blue swapped. This was checked byte for byte against
+  `--dump-textures` for A and B. The renderer hashes each 40 x 40 / 64 x 64 texture it
+  uploads (XXH3). A texture whose hash is one of the eight images' is a prompt, and is
+  uploaded as its PlayStation version while that set is shown. A mod's own replacement
+  texture still wins.
+- **Switching.** bindings.ini `ButtonPrompts`, also on PC Settings > Controls & Audio >
+  "Button prompts" (Automatic / Xbox / PlayStation, applied at once):
+  - `auto` (the default) follows the gamepad last used: a button, a trigger past a third, or a
+    stick past halfway. A just-connected pad counts until one is used. PS3, PS4 and PS5 types
+    from SDL show PlayStation symbols; others show Xbox ones;
+  - the keyboard and mouse change nothing, so using the mouse alongside a pad doesn't flicker;
+  - on a change, only the prompt textures are uploaded again, at the next frame.
+
+Verified (2026-12-10, scratch config, RTX 3080 Ti):
+- `ButtonPrompts = playstation`: the log shows "8 of 8 images found", and the Options page
+  shows a cross for Select and a circle for Back; `xbox` shows the game's A and B;
+- live from Controls & Audio: Automatic → Xbox → PlayStation logged "2 prompt textures
+  uploaded again" and the page's prompts changed in the same frame; back to Xbox restored them;
+- `button_glyphs` (ctest): PNG and package reading, and the symbols drawn on a stand-in ball.
+
+Not yet seen: the automatic switch with a real DualSense in the hand (no PlayStation pad was
+connected to the test PC), and the X / Y / focused / trigger prompts on screen. Those were
+drawn and checked from the package, not in game.

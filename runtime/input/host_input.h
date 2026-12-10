@@ -73,6 +73,10 @@ private:
     // users' gamepad states this update.
     void UpdatePhotoMode(const std::array<Kernel::PadState, kUsers>& pads, float seconds);
     void UpdateAchievementList(const std::array<Kernel::PadState, kUsers>& pads, uint64_t now_ns);
+    // Main thread, in Update: the controller prompts (bindings.ini ButtonPrompts) from the
+    // gamepad last used: one whose buttons, triggers or sticks moved this update. `connected`:
+    // a gamepad that was just connected (-1: none), which counts as used until one is.
+    void UpdatePrompts(const std::array<Kernel::PadState, kUsers>& pads, int connected);
 
     SDL_Window* m_window = nullptr;
     std::string m_bindings_path;
@@ -98,6 +102,9 @@ private:
     // the key that left (Escape, B) does not reach the game as a press.
     bool m_photo_release = false;
     bool m_photo_was_active = false;
+    bool m_last_pad_playstation = false, m_pad_used = false; // UpdatePrompts
+    int m_prompts_shown = -1;                                // Port::PromptSet set last, -1 none
+    int m_just_connected = -1;
 
     std::mutex m_mutex; // guards everything below
     float m_look_dx = 0, m_look_dy = 0; // direct mouse aim: counts not yet taken by the title

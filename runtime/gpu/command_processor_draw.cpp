@@ -1399,6 +1399,15 @@ uint32_t CommandProcessor::BindTexture(uint32_t n, uint32_t& sampler, uint32_t& 
                     gt.waiting = e.pending;
                 }
             }
+            // The controller prompts: the PlayStation version while that set is shown (a mod's
+            // replacement wins). Matched by the hash of the texels XUI uploads for the images.
+            if (z == 0 && dimension == 1 && image == nullptr && bpp == 4 && m_glyphs.Loaded())
+            {
+                ButtonGlyphs::Kind kind;
+                gt.glyph = m_glyphs.Match(blocks_w, blocks_h, XXH3_64bits(texels.data(), texels.size()), kind);
+                if (gt.glyph && m_prompt_set == Port::PromptSet::PlayStation)
+                    image = &m_glyphs.PlayStation(kind, host_format, blocks_w, blocks_h, texels.data());
+            }
             if (z == 0 && image != gt.replacement && !create(image))
                 return 0;
             if (image != nullptr)

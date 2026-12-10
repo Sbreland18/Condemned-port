@@ -73,6 +73,9 @@ GyroSensitivity = 1.0
 # DualSense adaptive triggers: resistance on both triggers, and a vibrating trigger while the
 # game rumbles the controller.
 AdaptiveTriggers = on
+# Button prompts in the menus and on screen: auto (the symbols of the gamepad last used:
+# PlayStation for a DualShock 4 or DualSense, Xbox for others), xbox or playstation.
+ButtonPrompts = auto
 )";
 
     std::string Trim(const std::string& s)
@@ -127,6 +130,18 @@ AdaptiveTriggers = on
                     b.gyro_sensitivity = s;
                 else
                     LOG_INPUT(WARN, "%s:%d: GyroSensitivity must be above 0", source, number);
+                continue;
+            }
+            if (_stricmp(name.c_str(), "ButtonPrompts") == 0)
+            {
+                if (_stricmp(value.c_str(), "auto") == 0)
+                    b.prompts = Bindings::Prompts::Auto;
+                else if (_stricmp(value.c_str(), "xbox") == 0)
+                    b.prompts = Bindings::Prompts::Xbox;
+                else if (_stricmp(value.c_str(), "playstation") == 0)
+                    b.prompts = Bindings::Prompts::PlayStation;
+                else
+                    LOG_INPUT(WARN, "%s:%d: ButtonPrompts must be auto, xbox or playstation", source, number);
                 continue;
             }
             if (_stricmp(name.c_str(), "GyroAim") == 0 || _stricmp(name.c_str(), "AdaptiveTriggers") == 0 ||
@@ -195,9 +210,11 @@ Bindings LoadBindings(const std::string& path)
         return b;
     }
     Apply(file, path.c_str(), b);
-    LOG_INPUT(INFO, "Key bindings: %s (%zu inputs, mouse aim %s, sensitivity %.2f%s; gyro aim %s x%.2f, adaptive triggers %s)",
+    LOG_INPUT(INFO, "Key bindings: %s (%zu inputs, mouse aim %s, sensitivity %.2f%s; gyro aim %s x%.2f, adaptive triggers %s, "
+              "button prompts %s)",
               path.c_str(), b.list.size(), b.mouse_aim_direct ? "direct" : "stick", b.mouse_sensitivity,
               b.invert_y ? ", Y inverted" : "", b.gyro_aim ? "on" : "off", b.gyro_sensitivity,
-              b.adaptive_triggers ? "on" : "off");
+              b.adaptive_triggers ? "on" : "off",
+              b.prompts == Bindings::Prompts::Auto ? "auto" : b.prompts == Bindings::Prompts::Xbox ? "xbox" : "playstation");
     return b;
 }
