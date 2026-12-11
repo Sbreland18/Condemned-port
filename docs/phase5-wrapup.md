@@ -1,9 +1,13 @@
 # Phase 5 wrap-up: ray tracing and path tracing
 
 This page checks Phase 5 against CLAUDE.md §5.4 and §10. The details, measurements and
-verification logs for each item are in `docs/phase5-rt.md`, under the section named in the
-table. Every commit was built with clang-cl (RelWithDebInfo) with no new warnings, and all 9
-ctest tests passed.
+verification logs for each item are in `docs/phase5-rt.md` (or `docs/phase5-notes.md`, marked
+"notes"), under the section named in the table. Every commit was built with clang-cl
+(RelWithDebInfo) with no new warnings, and ctest passed (9 tests at the first wrap-up, 14 now).
+
+The first version of this page covered the first CLAUDE.md. The updated CLAUDE.md (f652f18)
+added DXR 1.2, SM 6.10 neural rendering, a DLSS 5 scaffold and the capability tiers. Those are
+the second table, "Additions from the updated CLAUDE.md".
 
 ## Checklist against CLAUDE.md
 
@@ -25,6 +29,21 @@ ctest tests passed.
 | Photo Mode | Done: free camera, frozen world, FOV, depth of field, HUD toggle | Photo Mode |
 | PIX markers on every pass | Done: BLAS/TLAS builds, each trace pass, each NRD dispatch, composites, upscaler | each section |
 | Raster fallback (CLAUDE.md §2) | Done: every RT feature is off by default and behind its own flag; checked below | — |
+
+## Additions from the updated CLAUDE.md
+
+| CLAUDE.md item | State | Where |
+|---|---|---|
+| Agility SDK 1.621+, capability check at start (SM 6.10, LinAlg, DXR 1.2, Streamline) | Done: Agility SDK 1.621 runtime beside the exe; every capability logged once at start and shown on the Advanced page | notes: Capability tiers and the Agility SDK |
+| Graceful fallback tiers (RTX 50 / other RT / older) | Done: tier chosen from the checks; Auto preset picks settings from it | notes: Capability tiers; Graphics presets |
+| DXR 1.2 Shader Execution Reordering | Done (`RtSer`): ReSTIR GI sample pass as a ray generation shader with reorder calls. The 3080 Ti accepts them but does not reorder; the speed-up needs RTX 40/50 | DXR 1.2 |
+| DXR 1.2 Opacity Micromaps | Done (`OpacityMicromaps`): whole-triangle states for alpha-tested geometry. Subdivided micromaps not done | DXR 1.2 |
+| SM 6.10 LinAlg | Done: compiled with DXC 1.10 on every GPU, run and self-tested where the GPU has a LinAlg tier. The 3080 Ti has none (SM 6.9) | SM 6.10 LinAlg |
+| Neural Radiance Caching | Done (`RtNrc`) with NVIDIA's NRC 0.16 SDK. It runs on CUDA, not LinAlg, so it works on the 3080 Ti; NVIDIA GPUs only | Neural Radiance Cache |
+| Neural Texture Compression | **In progress**: next, with NTC 0.10.1 and CUDA's no-install zips (you approved) | — |
+| DLSS 5 scaffold, gated on RTX 50 and your own files | Done (`Dlss5`): the `dlss5\` slot is checked and logged. Streamline 2.14.16 has no DLSS 5 interface, so nothing more is called; no leaked files, no guessed API | notes: DLSS 5 |
+| Element / exclusion masks (HUD, viewmodel) | Done (`MaskBuffers`): HUD-less colour, HUD and arms masks; `--scene-view masks` | notes: Element masks |
+| Developer controls for DLSS 5 intensity and grading | **Not done**: no interface to pass them to | — |
 
 Every RT feature has a `graphics.ini` key and, apart from `RtLightRadius` and `RtBounces`, a
 PC Settings row on the Ray tracing page.
@@ -48,10 +67,34 @@ material pack, DirectStorage):
 
 **ctest:** 9/9 passed.
 
+## Final checks for the additions
+
+Level 1 alley, RTX 3080 Ti, scratch config folders, 160 s into the scripted run.
+
+**Everything on** (`--gpu-validation`; soft shadows, AO, reflections, GI, path tracing,
+Neural Radiance Cache, SER, opacity micromaps, element masks, DLSS Ray Reconstruction):
+- No D3D12 errors or corruption messages. Warnings: ID 820 and ID 989 (both known), and ID
+  1328, which comes from the NRC SDK creating buffers with an initial state D3D12 ignores.
+- The log shows each feature at work: SER's ray generation pass, the micromap array (1515
+  alpha-tested triangles, 88 opaque), the cache training, the masks copied, Ray
+  Reconstruction upscaling.
+- 36.9 fps with the debug layer on; the picture is the path-traced alley.
+
+**Raster only** (`--gpu-validation`, every Rt key off): only ID 820 and ID 989. No BLAS,
+TLAS, NRD or cache work in the log.
+
+**ctest:** 14/14 passed.
+
 ## Not done in Phase 5
 
 - **FSR Radiance Caching.** Left out on the coordinator's plan. (FSR Ray Regeneration, listed
   here at first, has since been added from the FSR SDK release already pinned.)
+- **Neural Texture Compression.** Next (see above).
+- **DLSS 5 itself.** Waits for NVIDIA to publish a DLSS 5 interface in Streamline. The
+  slot and masks are ready.
+- **LinAlg on this GPU.** The 3080 Ti reports no LinAlg tier, so the self-test has only
+  compiled here, not run. It needs an RTX 50, RX 9000 or Battlemage card with a driver that
+  reports SM 6.10.
 - **ReSTIR DI.** Direct light comes from the engine's own raster lighting (or the traced
   shadows). With a handful of lights a scene there is nothing to resample yet.
 - **The engine's culling is not widened.** Geometry the camera has never seen is not in the
@@ -76,11 +119,12 @@ material pack, DirectStorage):
 
 ## Open questions for you
 
-1. **Push:** main is ahead of origin by the Phase 5 commits, this page included. They are
+1. **Push:** main is ahead of origin by the Phase 5 additions (d32812e to this page). They are
    ready for you to push.
-2. **FSR Ray Regeneration:** added since (you chose it). It still needs a look on a Radeon RX
-   9000 series card, which this machine does not have.
+2. **Hardware checks I can't do here:** SER's speed-up (RTX 40/50), the LinAlg self-test
+   running (RTX 50 / RX 9000 / Battlemage), FSR Ray Regeneration (RX 9000). Your 5090 can
+   cover the first two.
 
 ## Next
 
-Phase 6 (the Vulkan backend) starts only on your go-ahead.
+Neural Texture Compression, then this page again, then Phase 7 (the launcher).
