@@ -251,6 +251,91 @@ The cache's two scene-dependent settings are now `RtNrcRadiance` and `RtNrcFeatu
 only). A sweep in level 1 found no measurable difference in picture or speed, so the defaults
 stay. See docs/phase5-rt.md, "Neural Radiance Cache: tuning".
 
+## RTX 5090 results
+
+Run on a second PC: GeForce RTX 5090, driver 621.24, Streamline 2.14.16 (DLSS 310.9.16).
+Level 1, the path-traced alley, Ultra preset (DLSS Quality, every RT option on), fresh
+scratch save and config each run, 10-second statistics windows. The output was the 4K LG
+screen on the 5090 (3840x2160 borderless, 60 Hz, SDR: Windows HDR is off on it), unless the
+table says 2560x720 (the PC's other screen, driven by its Intel iGPU, with the 5090
+rendering). The game renders 2560x720 at most (the 32:9 logical size), so 4K output is
+letterboxed. "GPU" is the frame command list's own time (the new "GPU ... ms a frame" in the
+statistics line). Commits: e5309f6, 486d451, 7e74de1, dfca99d, a38e6de on `rtx50-tests`.
+
+**The alley is CPU-bound** at about 72 rendered fps whatever the GPU work: the GPU is busy
+about 5-9 ms of each ~14 ms frame.
+
+**SER and OMM** (DXR 1.2, both `in use` in the log), 3840x2160, 114-174 s:
+
+| Render (mean of 7 windows) | SER + OMM off | SER + OMM on |
+|---|---|---|
+| DLSS Quality (1707x480) | 70.3 fps | 66.7 fps |
+| DLAA (2560x720) | 70.7 fps, GPU 8.74 ms | 69.9 fps, GPU 8.74 ms |
+
+No gain: with DLAA the GPU's time a frame is the same to 0.01 ms. The DLSS Quality pair's
+3.6 fps difference is within run-to-run noise here: that pair had no GPU timing, and fps
+follows the CPU. At 2560x720 the result was the same: 63.9 fps off, 64.8 on.
+
+**Frame generation**, gameplay windows 114-174 s with the camera turning (`--press
+RSRIGHT@148:20`), rendered / displayed fps:
+
+| Mode | 2560x720 (iGPU screen) | 3840x2160, VSync off | 3840x2160, VSync on (60 Hz) |
+|---|---|---|---|
+| Off | 66-68 | 62-73 | — |
+| DLSS 2x | 136 | 63-77 / 126-154 | 29.5 / 59.0 |
+| DLSS 3x | 191-210 | — | — |
+| DLSS 4x | 250-272 | 73-84 / 292-335 | 14.8 / 59.0 |
+| DLSS 6x | 384-412 | 63-76 / 377-456 | — |
+| FSR 2x | 132-145 | 61-74 / 121-149 | 30.0 / 60.0 |
+| XeSS 2x | 118-134 | 57-66 / 114-133 | 29.5 / 59.0 |
+
+* The multiples hold: displayed is the factor times rendered. During the intro (rendering
+  about 150 fps), DLSS 4x showed 601 fps.
+* With VSync on, every SDK holds the displayed rate at the refresh rate, steady to 0.1 fps in
+  every window. The game then renders refresh / factor. The cost is latency (simulation start
+  to present): DLSS 2x 35 ms, 4x 69 ms; XeSS 2x 68 ms; FSR 2x 99 ms. FSR's and XeSS's Present
+  blocks for 16-20 ms. With VSync off: DLSS 40-41 ms, FSR 40-42 ms, XeSS 30-32 ms.
+* Changing the multiple from the menu (2x, 3x, 4x, 6x, back to 2x) works without a restart,
+  as do DLSS to XeSS, FSR and off. Resizing after a change holds the new rate (5d1cf69).
+* Once, in a DLSS 2x run, displayed fell to the rendered rate for the last 10 s, after
+  Streamline's "flipMetering ... FC feedback: 1". A screen capture (GDI) had just been taken.
+  A rerun without captures held 142-154 fps for 230 s.
+* **UI colour and alpha** (dfca99d): DLSS now gets `kBufferTypeUIColorAndAlpha` (RGBA16F,
+  the HUD from the element masks plus the port's overlay) and lays it over generated frames.
+  At 4x and 6x with the camera turning, the health bar, subtitles and overlay text are sharp
+  in every capture. Desktop captures cannot pick out generated frames, so this is "no
+  smearing seen", not frame-by-frame proof. With `--gpu-validation` the debug layer reports no
+  errors: ID 989 (from NVIDIA's DLLs) and ID 820. ID 820 here is the letterbox clear of the
+  back buffer: swap-chain buffers cannot have an optimized clear colour, so it appears whenever
+  bars are drawn, with or without frame generation.
+
+**Not tested, as they need Windows settings changed on that PC** (left to Spencer):
+* HDR10 output on the 4K screen: Windows HDR is off for it. Also, the port picks SDR or HDR10
+  once, at start, for the screen the window opens on. Moving the window to another screen does
+  not re-check it.
+* 120 Hz: the screen runs at 60 Hz; its 120 Hz modes are listed.
+* G-Sync (VRR): its state is set in the NVIDIA Control Panel, not checked.
+
+**Others on the RTX 5090**: NRC (v0.16, CUDA) trains and runs, 63.1 fps. The DLSS 5 slot
+logs that its files are absent. The automatic preset picks Ultra, tier 1. The DLSS Frame
+Generation 2x-6x paths are no longer untested.
+
+## Streamline "presentCommon() was not observed" with FSR or XeSS frame generation
+
+With DLSS (or DLAA, or Ray Reconstruction) as the upscaler and FSR or XeSS as frame
+generation, Streamline logs this error once per run. It appears both when the game starts
+that way and on a switch from DLSS frame generation. FSR and XeSS make and present their own
+swap chain from a native DXGI factory and queue. They must: DXGI cannot present from
+Streamline's proxy queue. So Streamline's Present hook, which runs `presentCommon()`, never
+sees a present, while its DLSS upscaler is still evaluated every frame. Streamline says its
+"bookkeeping and garbage collection will not run" then.
+
+The shipped headers (`runtime/thirdparty/streamline/include`) offer no call to run
+`presentCommon()` without a proxied Present. So it is left as is and documented. In 3-minute
+runs the frame rates held steady (table above). Memory over a long session with this pairing
+has not been measured. To avoid the error, pair DLSS frame generation with DLSS upscaling, or
+FSR or XeSS frame generation with their own upscalers.
+
 ## What needs hardware or downloads this PC does not have
 
 These are left undone or unchecked because they need something absent here. That means a GPU
@@ -263,14 +348,12 @@ pinned. Nothing below was attempted.
 |---|---|---|
 | AMD Anti-Lag 2 (D3D12 and `VK_AMD_anti_lag`) | An AMD GPU | Written, never run |
 | FSR 4 upscaling and FSR Ray Regeneration | An AMD GPU with FSR 4 (RX 9000) | The FSR SDK picks FSR 4 on those GPUs and FSR 3.1 elsewhere: only 3.1 has run here. Ray Regeneration has not run. |
-| SM 6.10 LinAlg self-test (the cross-vendor neural path) | RTX 50, RX 9000 or Battlemage, with a driver that reports SM 6.10 | Compiles; never run, as the 3080 Ti has no LinAlg tier |
-| SER speed-up (DXR 1.2) | RTX 40 or 50 | Runs; on the 3080 Ti SER reorders nothing, so its gain is unmeasured |
+| SM 6.10 LinAlg self-test (the cross-vendor neural path) | RTX 50, RX 9000 or Battlemage, with a driver that reports SM 6.10 | Compiles; never run. The RTX 5090's driver 621.24 reports SM 6.9 and LinAlg tier 0 too: it needs NVIDIA's SM 6.10 (developer) driver |
+| SER speed-up (DXR 1.2) | RTX 40 or 50 | Measured on the RTX 5090: no gain in level 1 (see "RTX 5090 results") |
 | XeSS on XMX | An Intel Arc GPU | Only XeSS's DP4a path has run |
 | DLSS 5 | NVIDIA's DLSS 5 interface in Streamline, and an RTX 50 | Slot and masks ready. No public interface, so nothing is guessed. |
 | Neural textures, NRC on non-NVIDIA GPUs | An AMD or Intel GPU | NTC decoding (and the BC7 encode) should run on any D3D12 GPU; unchecked. NRC is NVIDIA-only (CUDA). |
 | Neural textures with a cold driver cache | Clearing the driver's shader cache (outside the repository) | The BC7 warm-up's 3 s first compile is moved to start-up, but that was not re-measured cold |
-| DLSS Frame Generation, and Multi Frame Generation (3x/4x/6x) | A GeForce RTX 40 (2x) or RTX 50 (more) | Added, untested: unavailable on the RTX 3080 Ti (docs/phase4-modern.md "Frame generation") |
-| DLSS Frame Generation UI alpha | A UI alpha image from the element masks | Not added: DLSS gets the HUD-less colour only |
 | Anti-Lag 2 frame types with FSR frame generation | An AMD GPU | Not added: `SetFrameGenFrameType` / `MarkEndOfFrameRendering` are not called |
 | XeSS Low Latency without frame generation | An Intel GPU to check it | Not added: XeLL runs only with XeSS frame generation |
 
@@ -286,7 +369,7 @@ pinned. Nothing below was attempted.
 |---|---|---|
 | The game on Linux and on a Steam Deck | A Linux PC or a Deck, with the game data and recompiled code built there | Linux build of the host layer compiles and links; never run |
 | Launcher on Linux | A Linux machine | Cross-checked with `cargo check` for Linux; never run |
-| AppImage | `appimagetool` (not downloaded, as asked) | `launcher/packaging/linux/make-appimage.sh` is ready |
+| AppImage | — | Built and tested, as reported by the cloud session that did it: `appimagetool` and its runtime built from source there, the AppImage mounted through FUSE, and Install and Run Portable worked (fix in 7874c6a). Not re-checked on a Linux PC here |
 | Upscalers and NRD on Linux | Linux builds of the FSR, XeSS and Streamline SDKs; NRD built without `dxc.exe` | Not available; Linux runs without them, and logs it |
 | HDR on Linux | A Linux HDR display path | The display query is a stub; SDR is presented |
 | macOS | A Mac, MoltenVK, and a macOS guest-memory mapping | Not started |
