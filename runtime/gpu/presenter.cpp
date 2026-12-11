@@ -379,14 +379,25 @@ void Presenter::ApplyFrameGeneration()
         m_frame_gen_stats_ns = SDL_GetTicksNS();
     }
     const uint64_t now = SDL_GetTicksNS();
+    // The GPU's time for each frame (its command list's timestamps), averaged for the line below:
+    // apart from the frame rate, which the game's own work can hold down, it shows what the GPU
+    // features cost (ray tracing, SER, frame generation).
+    if (const float gpu_ms = m_device->GpuFrameMs(); gpu_ms > 0.0f)
+    {
+        m_gpu_ms_sum += gpu_ms;
+        m_gpu_ms_n++;
+    }
     if (now - m_frame_gen_stats_ns >= 10 * SDL_NS_PER_SECOND)
     {
         Rhi::FrameGenStats stats;
         const double seconds = double(now - m_frame_gen_stats_ns) / double(SDL_NS_PER_SECOND);
         m_frame_gen_stats_ns = now;
+        const double gpu_ms = m_gpu_ms_n != 0 ? m_gpu_ms_sum / m_gpu_ms_n : 0.0;
+        m_gpu_ms_sum = 0.0;
+        m_gpu_ms_n = 0;
         if (m_device->TakeFrameGenerationStats(stats))
-            LOG_GPU(INFO, "Frame generation %s: %.1f rendered fps, %.1f displayed fps, %.1f ms simulation start to present, Present %.2f ms",
+            LOG_GPU(INFO, "Frame generation %s: %.1f rendered fps, %.1f displayed fps, %.1f ms simulation start to present, Present %.2f ms, GPU %.2f ms a frame",
                     m_device->FrameGeneration() == Rhi::FrameGenKind::Off ? "off" : "on", double(stats.rendered) / seconds,
-                    double(stats.displayed) / seconds, stats.latency_ms, stats.present_ms);
+                    double(stats.displayed) / seconds, stats.latency_ms, stats.present_ms, gpu_ms);
     }
 }

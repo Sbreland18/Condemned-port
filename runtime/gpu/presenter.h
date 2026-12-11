@@ -78,6 +78,8 @@ private:
     Port::Config::FrameGen m_frame_gen = Port::Config::FrameGen::Off;
     uint32_t m_frame_gen_factor = 0;
     uint64_t m_frame_gen_stats_ns = 0;
+    double m_gpu_ms_sum = 0.0; // GPU frame times (Rhi::Device::GpuFrameMs) since the statistics line
+    uint32_t m_gpu_ms_n = 0;
     Rhi::FrameGenStats m_frame_gen_stats_scratch;
     uint64_t m_title_presented = 0;     // main thread: frames at the last title update
     uint64_t m_title_time_ns = 0;
