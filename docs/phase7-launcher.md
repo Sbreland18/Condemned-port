@@ -498,3 +498,45 @@ rim and crosshair, and faint scanlines. It is drawn from geometry in `tools/icon
   title bars show the badge.
 * The SVG renders in a browser.
 * Game build clean; ctest passes 14 of 14. The launcher builds with no warnings.
+
+## Follow-up: the launcher's loose ends
+
+* **UI sounds** (`launcher/src/sounds.rs`). There are two short sounds, synthesised at start,
+  with no audio files.
+  * A relay click: a 3 ms bright-noise burst over a fast-decaying 2.3 kHz ping, 35 ms long.
+    It plays for each left-button press, and for A/B/X/Y on a controller.
+  * A case-file-drawer thud, 160 ms: a 90 to 55 Hz body with a short rattle. It plays when
+    the page changes.
+  * Both peak below 0.35 of full scale and fade at their ends.
+  * They play from memory through `PlaySoundW`. **UI sounds** in the sidebar turns them off
+    (launcher.ini `UiSounds = off`). They are silent outside Windows for now.
+* **Uninstall, for real.** On a scratch install (`--local-appdata`, `--shortcut-dir`, then
+  `--uninstall MS` from the installed copy):
+  * Profiles kept: the shortcuts, builds, logs and source were removed, saves and settings
+    stayed, and the exe deleted itself after the launcher closed.
+  * `--remove-profiles`: everything went, including the install folder.
+  * The first run found a bug: the exe stayed behind. The cleanup was a timed `cmd` started
+    with DETACHED_PROCESS, and it never removed the file.
+    * It is now a hidden PowerShell that waits for the launcher's process id and then
+      deletes the exe.
+    * A failure to schedule it is shown to the player, with the folder to delete.
+  * Off Windows, the running file is unlinked directly.
+* **Update against GitHub, for real** (ignored test `real_remote`, scratch folder, no SDK
+  downloads):
+  * Get source cloned this repository with all its submodules in 65 s (785 MB).
+  * Two commits back, Check found the two newest commits on Nightly. Stable has no `v*` tag
+    yet.
+  * Update returned to `origin/main`, submodules included, in 3 s.
+* **Linux.** The launcher's own code is now OS-aware.
+  * Data goes in `$XDG_DATA_HOME` (else `~/.local/share`) in place of `%LOCALAPPDATA%`.
+  * Executable names have no `.exe`.
+  * Pre-flight says the one-click build runs on Windows for now, because XexTool is
+    Windows-only. The Linux launcher manages profiles and mods and launches a build.
+  * Shortcut and diagnostic code already had non-Windows halves. The shortcut test runs on
+    Windows only.
+  * Type-checked here with `cargo check --target x86_64-unknown-linux-gnu --all-targets`: no
+    errors or warnings. A stand-in `pkg-config` (`PKG_CONFIG`) let the system-library crates
+    configure without linking.
+  * The real compile, link and AppImage are for a Linux machine. It needs fontconfig and
+    the usual X11/Wayland development packages.
+  * No `.desktop` shortcut yet.

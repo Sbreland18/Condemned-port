@@ -158,6 +158,33 @@ mod tests {
         git(repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", message]).unwrap();
     }
 
+    /// The real thing against the real remote (network; by hand): CONDEMNED_UPDATE_TEST_DIR is
+    /// an empty scratch folder. Clones with submodules, steps back two commits, checks
+    /// Nightly and updates to it. No SDK downloads.
+    #[test]
+    #[ignore]
+    fn real_remote() {
+        let Some(dir) = std::env::var_os("CONDEMNED_UPDATE_TEST_DIR") else { return };
+        let root = PathBuf::from(dir);
+        let started = std::time::Instant::now();
+        get_source(&root, DEFAULT_REMOTE).unwrap();
+        println!("clone with submodules: {:.0} s", started.elapsed().as_secs_f32());
+        let source = managed_source(&root);
+        for sub in ["tools/XenonRecomp", "tools/XenosRecomp", "runtime/thirdparty/SDL"] {
+            assert!(source.join(sub).join(".git").exists(), "{sub} not checked out");
+        }
+        git(&source, &["checkout", "--quiet", "--detach", "HEAD~2"]).unwrap();
+        let c = check(&source, Channel::Nightly).unwrap();
+        println!("{c:?}");
+        assert_eq!(c.changelog.len(), 2);
+        let stable = check(&source, Channel::Stable).unwrap();
+        println!("stable: {:?}", stable.target);
+        let started = std::time::Instant::now();
+        apply(&root, &source, "origin/main").unwrap();
+        println!("apply with submodules: {:.0} s", started.elapsed().as_secs_f32());
+        assert!(check(&source, Channel::Nightly).unwrap().up_to_date());
+    }
+
     #[test]
     fn channels_changelog_and_apply() {
         let t = std::env::temp_dir().join("condemned_launcher_updates");

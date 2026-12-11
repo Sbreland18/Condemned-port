@@ -90,10 +90,10 @@ impl Paths {
         self.work.join("port")
     }
     pub fn game_exe(&self) -> PathBuf {
-        self.port().join("runtime").join("Condemned.exe")
+        self.port().join("runtime").join(format!("Condemned{}", std::env::consts::EXE_SUFFIX))
     }
     pub fn xenonrecomp_exe(&self) -> PathBuf {
-        self.work.join("xenonrecomp").join("XenonRecomp").join("XenonRecomp.exe")
+        self.work.join("xenonrecomp").join("XenonRecomp").join(format!("XenonRecomp{}", std::env::consts::EXE_SUFFIX))
     }
     pub fn xextool(&self) -> PathBuf {
         self.source.join("tools").join("xextool").join("XexTool-windows-x64").join("XexTool.exe")
@@ -126,6 +126,13 @@ fn find_on_path(env: &HashMap<String, String>, exe: &str) -> Option<PathBuf> {
 /// for LLVM's clang-cl, CMake, Ninja and Python. Nothing is installed.
 pub fn find_tools(source: &Path) -> Tools {
     let mut tools = Tools::default();
+    if !cfg!(windows) {
+        // XexTool (step 3) and the port's recompiled build are Windows-only so far; the Linux
+        // launcher manages profiles and mods and launches a build (docs/phase7-launcher.md).
+        tools.problems.push("the one-click build runs on Windows for now (XexTool is Windows-only)".into());
+        tools.env = std::env::vars().collect();
+        return tools;
+    }
     let vswhere = PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
     let install = Command::new(&vswhere)
         .args(["-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"])

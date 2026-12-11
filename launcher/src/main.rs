@@ -14,6 +14,7 @@
 //!   --start-build MS  press Reconstruct MS milliseconds after start (tests)
 //!   --steam-vdf FILE  Add to Steam writes FILE in place of Steam's own lists (tests)
 //!   --launch          start the game with the active profile and exit (the Steam shortcut)
+//!   --uninstall MS [--remove-profiles]  press Uninstall twice MS milliseconds after start (tests)
 //!   --check-updates MS  press Check (updates) MS milliseconds after start (tests)
 //!   --build-headless COPY   build from COPY with no window into the data folder, then exit
 //!                     (0 built, 1 a step failed: logs\headless-failure.txt, 2 not a copy)
@@ -33,6 +34,7 @@ mod modules;
 mod steam;
 mod tools_ui;
 mod updates;
+mod sounds;
 mod step2;
 
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
@@ -87,12 +89,26 @@ fn write_bmp(path: &str, width: u32, height: u32, rgba: &[u8]) -> std::io::Resul
     std::fs::write(path, out)
 }
 
+/// %LOCALAPPDATA% on Windows; elsewhere $XDG_DATA_HOME, else ~/.local/share.
+fn local_app_data(given: Option<String>) -> std::path::PathBuf {
+    if let Some(dir) = given {
+        return dir.into();
+    }
+    if cfg!(windows) {
+        return std::env::var_os("LOCALAPPDATA").map(Into::into).unwrap_or_default();
+    }
+    std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local").join("share")))
+        .unwrap_or_default()
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let arg_value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
 
     if args.iter().any(|a| a == "--launch") {
-        let local_app_data = arg_value("--local-appdata").map(std::path::PathBuf::from).or_else(|| std::env::var_os("LOCALAPPDATA").map(Into::into)).unwrap_or_default();
+        let local_app_data = local_app_data(arg_value("--local-appdata"));
         let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
         let layout = setup::detect(&exe_dir, &local_app_data);
         if step3::launch(&layout.root).is_ok() {
@@ -101,7 +117,7 @@ fn main() -> Result<(), slint::PlatformError> {
         // Nothing built yet: open the launcher instead.
     }
     if let Some(copy) = arg_value("--build-headless") {
-        let local_app_data = arg_value("--local-appdata").map(std::path::PathBuf::from).or_else(|| std::env::var_os("LOCALAPPDATA").map(Into::into)).unwrap_or_default();
+        let local_app_data = local_app_data(arg_value("--local-appdata"));
         let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
         let layout = setup::detect(&exe_dir, &local_app_data);
         let _ = setup::prepare(&layout);
@@ -117,10 +133,7 @@ fn main() -> Result<(), slint::PlatformError> {
     app.set_about_open(args.iter().any(|a| a == "--about"));
     app.global::<Theme>().set_high_contrast(args.iter().any(|a| a == "--high-contrast"));
 
-    let local_app_data = arg_value("--local-appdata")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from))
-        .unwrap_or_default();
+    let local_app_data = local_app_data(arg_value("--local-appdata"));
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
     let mut shortcut_dirs: Vec<std::path::PathBuf> =
         args.windows(2).filter(|w| w[0] == "--shortcut-dir").map(|w| w[1].clone().into()).collect();
@@ -148,6 +161,19 @@ fn main() -> Result<(), slint::PlatformError> {
             shortcut_dirs,
         },
     );
+    // UI sounds: on unless launcher.ini says UiSounds = off.
+    let sounds_on = setup::read_setting(&layout.root, "UiSounds").is_none_or(|v| !v.eq_ignore_ascii_case("off"));
+    sounds::set_enabled(sounds_on);
+    app.set_ui_sounds(sounds_on);
+    let root = layout.root.clone();
+    app.on_ui_sounds_changed(move |on| {
+        sounds::set_enabled(on);
+        let _ = setup::write_setting(&root, "UiSounds", if on { "on" } else { "off" });
+        if on {
+            sounds::play(sounds::Sound::Click);
+        }
+    });
+    app.on_play_sound(|which| sounds::play(if which == 1 { sounds::Sound::Page } else { sounds::Sound::Click }));
     let step2 = step2::install(&app, layout.root.clone());
     if let Some(path) = arg_value("--verify-path") {
         step2::pick(&app, &step2, path.into());
@@ -188,6 +214,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let buttons = pads.iter().fold(0u16, |b, p| b | p.buttons);
         let pressed = buttons & !last.get();
         last.set(buttons);
+        if pressed & 0xF000 != 0 {
+            sounds::play(sounds::Sound::Click);
+        }
         if pressed & 0x0008 != 0 {
             app.invoke_next_step();
         }
@@ -211,6 +240,18 @@ fn main() -> Result<(), slint::PlatformError> {
         build_timer.start(TimerMode::SingleShot, Duration::from_millis(ms), move || {
             if let Some(app) = weak.upgrade() {
                 app.invoke_start_build();
+            }
+        });
+    }
+
+    let uninstall_timer = Timer::default();
+    if let Some(ms) = arg_value("--uninstall").and_then(|v| v.parse::<u64>().ok()) {
+        let weak = app.as_weak();
+        let keep = !args.iter().any(|a| a == "--remove-profiles");
+        uninstall_timer.start(TimerMode::SingleShot, Duration::from_millis(ms), move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_keep_profiles(keep);
+                app.invoke_uninstall();
             }
         });
     }

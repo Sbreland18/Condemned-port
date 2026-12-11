@@ -222,6 +222,12 @@ export component AppWindow inherits Window {
     callback launch-game();
     callback refresh-build();
 
+    // UI sounds (sounds.rs): a click on presses, a thud when the page changes.
+    in-out property <bool> ui-sounds: true;
+    callback ui-sounds-changed(bool);
+    callback play-sound(int);
+    changed step => { root.play-sound(1); }
+
     // Tools page
     in property <[ModuleRow]> module-rows;
     in property <string> dlss5-text;
@@ -337,6 +343,7 @@ export component AppWindow inherits Window {
                         Text { text: root.mode-text; font-family: Theme.mono; font-size: 11px; color: Theme.dim; wrap: word-wrap; }
                         CheckBox { text: "Reduced motion"; checked <=> Theme.reduced-motion; }
                         CheckBox { text: "High contrast"; checked <=> Theme.high-contrast; }
+                        CheckBox { text: "UI sounds"; checked <=> root.ui-sounds; toggled => { root.ui-sounds-changed(self.checked); } }
                         Text {
                             text: "← → or 1-4: pages   F1: about   F5: re-check";
                             font-family: Theme.mono; font-size: 11px; color: Theme.dim; wrap: word-wrap;

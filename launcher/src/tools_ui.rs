@@ -229,10 +229,14 @@ pub fn install(app: &AppWindow, root: PathBuf, options: Options) {
         app.set_uninstall_armed(false);
         match setup::uninstall(&layout, &dirs, app.get_keep_profiles()) {
             Ok(done) => {
-                let _ = setup::remove_after_exit(&layout);
-                app.set_tools_status(format!("Uninstalled ({}). The launcher closes now and removes itself.", done.join("; ")).into());
+                let tail = match setup::remove_after_exit(&layout) {
+                    Ok(()) => "The launcher closes now and removes itself.".to_string(),
+                    Err(e) => format!("The launcher could not schedule its own removal ({e}); delete {} by hand.", layout.install_dir.display()),
+                };
+                eprintln!("uninstall: {}; {tail}", done.join("; "));
+                app.set_tools_status(format!("Uninstalled ({}). {tail}", done.join("; ")).into());
                 let weak = app.as_weak();
-                slint::Timer::single_shot(std::time::Duration::from_secs(3), move || {
+                slint::Timer::single_shot(std::time::Duration::from_millis(2500), move || {
                     if let Some(app) = weak.upgrade() {
                         let _ = app.hide();
                     }
@@ -338,6 +342,10 @@ pub fn install(app: &AppWindow, root: PathBuf, options: Options) {
         use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
         let (weak, r) = (app.as_weak(), root.clone());
         app.window().on_winit_window_event(move |_, event| {
+            // A soft click for each left-button press (silent when UI sounds are off).
+            if let WindowEvent::MouseInput { state: slint::winit_030::winit::event::ElementState::Pressed, button: slint::winit_030::winit::event::MouseButton::Left, .. } = event {
+                crate::sounds::play(crate::sounds::Sound::Click);
+            }
             if let WindowEvent::DroppedFile(path) = event {
                 if let Some(app) = weak.upgrade() {
                     app.set_step(3);

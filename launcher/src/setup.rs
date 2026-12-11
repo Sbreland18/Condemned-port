@@ -16,7 +16,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const APP_DIR: &str = "CondemnedLauncher";
+#[cfg(windows)]
 pub const EXE_NAME: &str = "CondemnedLauncher.exe";
+#[cfg(not(windows))]
+pub const EXE_NAME: &str = "CondemnedLauncher";
 pub const PORTABLE_MARK: &str = "CondemnedLauncher.portable";
 pub const SHORTCUT_NAME: &str = "Condemned Launcher.lnk";
 const SETTINGS: &str = "launcher.ini";
@@ -141,20 +144,33 @@ pub fn uninstall(layout: &Layout, shortcut_dirs: &[PathBuf], keep_profiles: bool
     Ok(done)
 }
 
-/// Removes the installed launcher exe (and its folder, if then empty) a few seconds after
-/// this process exits: a running exe cannot delete itself.
+/// Removes the installed launcher exe (and its folder, if then empty) once this process has
+/// exited: a running exe cannot delete itself. A hidden PowerShell waits for this process id.
 pub fn remove_after_exit(layout: &Layout) -> io::Result<()> {
     let exe = layout.install_dir.join(EXE_NAME);
+    if !cfg!(windows) {
+        // Elsewhere a running program's file can be unlinked straight away.
+        fs::remove_file(&exe)?;
+        let _ = fs::remove_dir(&layout.install_dir);
+        return Ok(());
+    }
+    let quote = |p: &Path| p.display().to_string().replace('\'', "''");
     let script = format!(
-        "ping -n 4 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\" 2>nul",
-        exe.display(),
-        layout.install_dir.display()
+        "Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue; \
+         for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath '{exe}'); $i++) {{ \
+           Remove-Item -LiteralPath '{exe}' -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 250 }}; \
+         if (-not (Get-ChildItem -LiteralPath '{dir}' -Force -ErrorAction SilentlyContinue)) {{ \
+           Remove-Item -LiteralPath '{dir}' -Force -ErrorAction SilentlyContinue }}",
+        pid = std::process::id(),
+        exe = quote(&exe),
+        dir = quote(&layout.install_dir),
     );
-    let mut cmd = std::process::Command::new("cmd");
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.raw_arg(format!("/d /c \"{script}\"")).creation_flags(0x0800_0000);
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     cmd.spawn().map(|_| ())
 }
@@ -356,6 +372,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)] // shortcuts are Windows-only
     fn uninstall_keeps_or_removes_profiles() {
         let t = std::env::temp_dir().join("condemned_launcher_uninstall");
         let _ = fs::remove_dir_all(&t);
