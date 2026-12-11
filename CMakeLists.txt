@@ -27,6 +27,12 @@ endif()
 # code (recomp/generated is local, translated game code, never committed). On when that code is
 # not there; can be forced on to check the path where it is.
 option(CONDEMNED_HOST_ONLY "Build without the recompiled game code (runtime libraries and unit tests only)" OFF)
+# Where the local game data and the recompiled code are (never committed). The defaults are the
+# repository's own git-ignored folders; the launcher (Phase 7) points them at its build folder.
+set(CONDEMNED_DATA_DIR "${PROJECT_SOURCE_DIR}/source" CACHE PATH
+    "Local game data: default_unpacked.xex and extracted/ (never committed)")
+set(CONDEMNED_RECOMP_DIR "${PROJECT_SOURCE_DIR}/recomp/generated" CACHE PATH
+    "XenonRecomp's output (never committed)")
 
 if(CONDEMNED_BUILD_TOOLS)
     add_subdirectory(tools/XenonRecomp)

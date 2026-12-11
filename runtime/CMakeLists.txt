@@ -704,7 +704,7 @@ add_test(NAME graphics_preset COMMAND GraphicsPresetTest)
 # the executable (build output, never committed). Without the game data or Python the
 # game runs with its original Options page.
 find_package(Python3 COMPONENTS Interpreter)
-set(CONDEMNED_LAYER0 "${PROJECT_SOURCE_DIR}/source/extracted/Layer0.Arch00")
+set(CONDEMNED_LAYER0 "${CONDEMNED_DATA_DIR}/extracted/Layer0.Arch00")
 if(Python3_Interpreter_FOUND AND EXISTS "${CONDEMNED_LAYER0}")
     set(CONDEMNED_MENU_PACKAGE "${CMAKE_CURRENT_BINARY_DIR}/mods/global/ui/XUI/assets.xzp")
     add_custom_command(OUTPUT "${CONDEMNED_MENU_PACKAGE}"
@@ -724,8 +724,8 @@ endif()
 # Boot tests (Phase 1 definition of done). They run the real title, so they need the local
 # game data (source/default_unpacked.xex and source/extracted, never committed); without it
 # the runner exits with 77 and ctest reports the tests as skipped.
-set(CONDEMNED_XEX "${PROJECT_SOURCE_DIR}/source/default_unpacked.xex")
-set(CONDEMNED_GAME_DIR "${PROJECT_SOURCE_DIR}/source/extracted")
+set(CONDEMNED_XEX "${CONDEMNED_DATA_DIR}/default_unpacked.xex")
+set(CONDEMNED_GAME_DIR "${CONDEMNED_DATA_DIR}/extracted")
 set(CONDEMNED_TEST_SAVE_DIR "${CMAKE_CURRENT_BINARY_DIR}/test_save")
 
 if(CONDEMNED_GAME_CODE)

@@ -10,7 +10,10 @@
 //!   --local-appdata DIR   use DIR in place of %LOCALAPPDATA% (tests: scratch install folders)
 //!   --shortcut-dir DIR    make shortcuts in DIR in place of the Start Menu and Desktop (repeatable)
 //!   --no-relaunch     after Install, stay in this copy instead of starting the installed one
-//!   --choose install|portable   press that choice at start (tests)
+//!   --choose install|portable|later   press that choice at start (tests)
+//!   --start-build MS  press Reconstruct MS milliseconds after start (tests)
+//!   --build-headless COPY   build from COPY with no window into the data folder, then exit
+//!                     (0 built, 1 a step failed: logs\headless-failure.txt, 2 not a copy)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -19,6 +22,8 @@ mod evidence;
 mod manifest;
 mod setup;
 mod setup_ui;
+mod pipeline;
+mod step3;
 mod step2;
 
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
@@ -77,6 +82,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let arg_value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
 
+    if let Some(copy) = arg_value("--build-headless") {
+        let local_app_data = arg_value("--local-appdata").map(std::path::PathBuf::from).or_else(|| std::env::var_os("LOCALAPPDATA").map(Into::into)).unwrap_or_default();
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+        let layout = setup::detect(&exe_dir, &local_app_data);
+        let _ = setup::prepare(&layout);
+        std::process::exit(step3::headless(&layout.root, std::path::Path::new(&copy)));
+    }
     let app = AppWindow::new()?;
     app.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     app.set_grain(grain_tile());
@@ -105,8 +117,10 @@ fn main() -> Result<(), slint::PlatformError> {
     match arg_value("--choose").as_deref() {
         Some("install") => app.invoke_do_install(),
         Some("portable") => app.invoke_do_portable(),
+        Some("later") => app.invoke_setup_later(),
         _ => {}
     }
+    step3::install(&app, layout.root.clone());
     let step2 = step2::install(&app, layout.root.clone());
     if let Some(path) = arg_value("--verify-path") {
         step2::pick(&app, &step2, path.into());
@@ -163,6 +177,16 @@ fn main() -> Result<(), slint::PlatformError> {
             apply_diagnostic(&app);
         }
     });
+
+    let build_timer = Timer::default();
+    if let Some(ms) = arg_value("--start-build").and_then(|v| v.parse::<u64>().ok()) {
+        let weak = app.as_weak();
+        build_timer.start(TimerMode::SingleShot, Duration::from_millis(ms), move || {
+            if let Some(app) = weak.upgrade() {
+                app.invoke_start_build();
+            }
+        });
+    }
 
     let snapshot_timer = Timer::default();
     if let Some(path) = arg_value("--snapshot") {

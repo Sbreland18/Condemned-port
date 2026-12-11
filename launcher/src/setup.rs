@@ -170,7 +170,7 @@ pub fn delete_profile(root: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(to)
 }
 
-fn read_setting(root: &Path, key: &str) -> Option<String> {
+pub fn read_setting(root: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(root.join(SETTINGS)).ok()?;
     text.lines().find_map(|line| {
         let (k, v) = line.split_once('=')?;

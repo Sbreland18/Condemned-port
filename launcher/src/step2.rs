@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Room a build needs: the game's files (3.4 GB), the generated code and the build itself
-/// (measured in M4).
-pub const BUILD_SPACE: u64 = 12 << 30;
+/// Room a build needs. Measured (M4): 5.4 GB (game files 3.4, the port's build 1.7,
+/// generated code 0.2, XenonRecomp 0.06), plus room for the shader cache and logs.
+pub const BUILD_SPACE: u64 = 8 << 30;
 
 thread_local! {
     /// Step 2's state, on the UI thread; worker threads reach it through invoke_from_event_loop.
@@ -171,6 +171,10 @@ fn start_verify(app: &AppWindow, state: &Rc<RefCell<State>>, index: usize) {
             app.set_verify_rows(ModelRc::new(VecModel::from(file_rows(&verdict))));
             let (status, level) = if verdict.ok() {
                 state.borrow_mut().verified = Some(candidate.clone());
+                // Remembered for step 3 (and the next start).
+                let root = state.borrow().data_dir.clone();
+                let _ = crate::setup::write_setting(&root, "Evidence", &candidate.path.display().to_string());
+                crate::step3::refresh(&app, &root);
                 let via = if candidate.kind == Kind::Folder { "" } else { ", read in place" };
                 (format!("Condemned (534507D2): all 27 files match, {:.1} s{via}. Ready for step 3.", seconds), 0)
             } else if verdict.cancelled {

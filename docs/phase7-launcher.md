@@ -214,3 +214,88 @@ and Delete:
     "Portable";
   * nothing in the real Start Menu, Desktop or `%LOCALAPPDATA%` was touched.
 * `cargo build --release` gives no warnings.
+
+## M4: Reconstruct & Launch (done)
+
+The steps are in `launcher/src/pipeline.rs` and the page's wiring in `launcher/src/step3.rs`.
+The game gained `--prebuild-shaders` for the last step (commit b29ee8e).
+
+| # | Step | What it runs | Skipped when |
+|---|---|---|---|
+| 1 | Pre-flight checks | See below | Never |
+| 2 | Game files | The 27 manifest files, read from the GOD package or image with the step 2 reader (no ISO on disk), or copied from the folder, into `builds\current\data\extracted` | Every file is there at its size |
+| 3 | Unpack default.xex | `XexTool -e u -c u`, then the SHA-256 of `default_unpacked.xex` against docs/phase0.md | The hash already matches |
+| 4 | Build XenonRecomp | CMake + Ninja + clang-cl (Release) on the submodule | Its exe exists |
+| 5 | Recompile the PowerPC code | XenonRecomp, with a copy of `tools\config.toml` in the build folder | Its output is newer than the config, the switch tables and the xex |
+| 6 | Configure the port | CMake: Ninja, clang-cl, RelWithDebInfo, `-DCONDEMNED_DATA_DIR` and `-DCONDEMNED_RECOMP_DIR` pointing into the build folder | Never (fast) |
+| 7 | Compile the port | `cmake --build`; the bar follows Ninja's `[n/m]` | Ninja skips what is up to date |
+| 8 | Shader prep | `Condemned --prebuild-shaders` with the profile's folders; the bar follows "Shader prebuild progress: N of M" | The game skips cached shaders |
+
+**Pre-flight checks:**
+
+* It finds Visual Studio's C++ tools with `vswhere` and takes their environment from
+  `vcvars64.bat`. LLVM's clang-cl goes first on PATH, as in the README.
+* It looks for CMake, Ninja, Python (a warning only: without it the PC Settings page is
+  missing), XexTool, the submodules, and `tools\config.toml`.
+* It checks the free space on the build drive and the build folder's path length (under 110
+  characters).
+* Nothing is installed. A missing tool is named.
+
+**Changes to the port's own build:**
+
+* `CONDEMNED_DATA_DIR` and `CONDEMNED_RECOMP_DIR` are now CMake cache settings. Their defaults
+  are the repository's own `source\` and `recomp\generated`, so the existing build is
+  unchanged.
+
+**Two things found by running it:**
+
+* XenonRecomp joins every path in its config to the config's folder as text
+  (`directoryPath + path`), so absolute paths fail.
+  * The config copy uses relative paths: `data/default_unpacked.xex`, `recomp` and
+    `switch_tables.toml`, which is copied in beside it.
+  * The first attempt stopped with 0xC0000409 and printed nothing.
+* Deep build folders break the build: at 150 characters, CMake warned that XenonRecomp's
+  object paths would pass 250. Pre-flight now refuses paths over 110 characters. The
+  installed launcher's folder, `%LOCALAPPDATA%\CondemnedLauncher\builds\current`, is about 60.
+
+**The page:**
+
+* It shows the copy (the one step 2 verified, remembered in `launcher.ini`) and the source
+  tree (launcher.ini `Source`; the default is the checkout the launcher was built from).
+* The overall bar, then the eight steps, each with a mark, a bar, and its note ("skipped:
+  already there", or why it failed).
+* The last 14 log lines, and Reconstruct / Rebuild, Cancel (stops the running tool) and
+  LAUNCH.
+* Launch starts the game with the profile's `--config-dir`, `--save-dir` and `--mods-dir`.
+  The profile's `active-mods` folder first gets the build's own mods folder (the PC Settings
+  menu package).
+* The full log is `<data>\logs\build-<time>.log`.
+
+**Verified** with a full build from the owner's GOD package, in a scratch folder
+(`%TEMP%\cm4`, short for the path-length reason above), using `--build-headless`:
+
+* Steps 1 to 3 ran on the first attempts, then stopped at step 3 on a mistyped hash
+  constant in the launcher. The check worked: it refused a hash that differed from
+  phase0's. The constant is fixed and a test now checks the hash lengths.
+* Then the two problems above, and the `\\?\` path prefix that canonicalize adds, which
+  broke include searches.
+* The final run, from step 4 on: XenonRecomp, recompilation, configure, 983 build steps
+  and shader prep, done in 184 s on this PC.
+  * Shader prep compiled 412 shaders cold, with the 12 known failures.
+  * The build folder is 5.4 GB: game files 3.4, port 1.7, generated code 0.2. The disk
+    check now asks for 8 GB.
+  * The menu package was built.
+* The built game, booted with the scratch profile's folders, presented 600 swaps and exited
+  with 0.
+* With the DLSS, FSR and XeSS files removed, it booted too. It logged that each was missing
+  and drew the scene without an upscaler; this is the M5 module switch.
+* From the window (`--verify-path`, then `--start-build`): steps 2 to 5 showed "skipped",
+  configure, compile and shader prep ran, and the bars, notes and log tail updated.
+* `cargo test --release` passes 15 tests, `cargo build` gives no warnings, and ctest
+  passes 14 of 14.
+
+**Not done:**
+
+* The source tree has to be a checkout with its submodules and SDK downloads. M6's update
+  channels will fetch it.
+* The headless build does not record the copy as checked; only step 2 does.

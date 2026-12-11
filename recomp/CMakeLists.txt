@@ -2,7 +2,7 @@
 # The generated sources are git-ignored (translated game code). Produce them locally with
 # tools/recomp.ps1 before configuring. Flags follow UnleashedRecompLib.
 
-set(CONDEMNED_PPC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/generated")
+set(CONDEMNED_PPC_DIR "${CONDEMNED_RECOMP_DIR}")
 
 file(GLOB CONDEMNED_PPC_SOURCES CONFIGURE_DEPENDS "${CONDEMNED_PPC_DIR}/ppc_recomp.*.cpp")
 
