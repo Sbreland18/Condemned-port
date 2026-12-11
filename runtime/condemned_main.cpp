@@ -135,6 +135,7 @@ int main(int argc, char** argv)
     std::string capture_prefix;
     std::vector<double> capture_seconds;
     bool mute = false;
+    bool prebuild_shaders = false; // --prebuild-shaders: build the shader cache, then exit (the launcher's shader step)
     std::string config_dir; // empty: next to the executable
     std::string texture_dump_dir;
     std::vector<std::pair<uint16_t, double>> test_achievements; // --test-achievement
@@ -188,6 +189,8 @@ int main(int argc, char** argv)
         }
         else if (strcmp(argv[i], "--mute") == 0)
             mute = true, consumed = 1;
+        else if (strcmp(argv[i], "--prebuild-shaders") == 0)
+            prebuild_shaders = true, consumed = 1;
         else if (strcmp(argv[i], "--test-achievement") == 0 && i + 1 < argc)
         {
             for (const char* p = argv[i + 1]; *p != 0;)
@@ -366,6 +369,15 @@ int main(int argc, char** argv)
     command_processor.SetJitter(jitter);
     command_processor.SetObjectMotion(object_motion);
     command_processor.IndexImageShaders();
+    if (prebuild_shaders)
+    {
+        // The launcher's "shader prep": fill the DXIL cache now, with progress, and stop
+        // before the title starts.
+        ShaderPrebuild now;
+        now.RunNow(presenter.GetDevice());
+        LOG_GPU(INFO, "Shader prebuild done (--prebuild-shaders): exiting before the title starts");
+        return 0;
+    }
     ShaderPrebuild shader_prebuild; // the title's pixel shaders, compiled in the background
     shader_prebuild.Start(presenter.GetDevice());
     Video::SetCommandSink(&command_processor);

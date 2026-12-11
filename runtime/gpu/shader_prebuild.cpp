@@ -76,6 +76,12 @@ void ShaderPrebuild::Start(Rhi::Device& device)
     });
 }
 
+void ShaderPrebuild::RunNow(Rhi::Device& device)
+{
+    m_now = true;
+    Run(device);
+}
+
 void ShaderPrebuild::Run(Rhi::Device& device)
 {
     const auto start = std::chrono::steady_clock::now();
@@ -134,10 +140,27 @@ void ShaderPrebuild::Run(Rhi::Device& device)
             jobs.push_back({&microcode, n});
     std::atomic<size_t> next{0};
     std::atomic<uint32_t> compiled{0}, failed{0};
+    std::atomic<size_t> done{0};
+    const size_t step = std::max<size_t>(1, jobs.size() / 20);
+    if (m_now)
+        LOG_GPU(INFO, "Shader prebuild progress: 0 of %zu", jobs.size());
     auto work = [&] {
-        HostOs::LowerCurrentThreadPriority();
+        if (!m_now)
+            HostOs::LowerCurrentThreadPriority();
         for (size_t i; !m_stop && (i = next.fetch_add(1)) < jobs.size();)
         {
+            struct Progress
+            {
+                const ShaderPrebuild& self;
+                std::atomic<size_t>& done;
+                size_t step, total;
+                ~Progress()
+                {
+                    const size_t n = ++done;
+                    if (self.m_now && (n % step == 0 || n == total))
+                        LOG_GPU(INFO, "Shader prebuild progress: %zu of %zu", n, total);
+                }
+            } progress{*this, done, step, jobs.size()};
             const Job& job = jobs[i];
             XenosShader::Translation translation;
             std::string error;
@@ -156,7 +179,7 @@ void ShaderPrebuild::Run(Rhi::Device& device)
     };
     // Leave cores for the title's threads and the render thread.
     const uint32_t cores = std::max(1u, std::thread::hardware_concurrency());
-    const uint32_t workers = std::clamp(cores / 2, 1u, 6u);
+    const uint32_t workers = m_now ? std::clamp(cores - 1, 1u, 16u) : std::clamp(cores / 2, 1u, 6u);
     std::vector<std::thread> threads;
     for (uint32_t i = 1; i < workers; i++)
         threads.emplace_back(work);

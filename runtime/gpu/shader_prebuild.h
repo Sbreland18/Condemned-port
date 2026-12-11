@@ -42,9 +42,15 @@ public:
     // `device` must outlive this object.
     void Start(Rhi::Device& device);
 
+    // Runs the build on this thread with every core but one, at normal priority, and logs
+    // "Shader prebuild progress: N of M" every 5% (the launcher's shader step, through
+    // Condemned --prebuild-shaders, follows these lines). Returns when it is done.
+    void RunNow(Rhi::Device& device);
+
 private:
     void Run(Rhi::Device& device);
 
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
+    bool m_now = false;
 };
