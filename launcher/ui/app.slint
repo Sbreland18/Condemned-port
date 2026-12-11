@@ -1,7 +1,7 @@
 // The launcher's window: an SCU case-file look (charcoal, cyan, amber, crimson), three intake
 // steps, the About screen. docs/phase7-launcher.md.
 
-import { Button, CheckBox, ScrollView, AboutSlint } from "std-widgets.slint";
+import { Button, CheckBox, ScrollView, AboutSlint, ComboBox, LineEdit } from "std-widgets.slint";
 
 export struct DiagRow {
     label: string,
@@ -178,11 +178,33 @@ export component AppWindow inherits Window {
     callback verify(int);
     callback cancel-verify();
 
+    // Install mode and profiles
+    in property <string> mode-text;
+    in-out property <bool> setup-open;
+    in property <string> install-path;
+    in property <string> portable-path;
+    in property <string> setup-status;
+    in property <[string]> profiles;
+    in-out property <string> profile;
+    in-out property <bool> adding-profile;
+    in-out property <bool> confirm-delete;
+    in property <string> profile-status;
+    callback do-install();
+    callback do-portable();
+    callback setup-later();
+    callback select-profile(string);
+    callback new-profile(string);
+    callback delete-profile(string);
+
     // Keyboard: Left/Right or 1-3 pick a step, F1 the About screen, Esc closes it, F5 re-checks.
     // A controller's D-pad and buttons reach the same functions from Rust (main.rs).
     public function next-step() { root.step = Math.min(2, root.step + 1); }
     public function previous-step() { root.step = Math.max(0, root.step - 1); }
-    public function back() { if (root.about-open) { root.about-open = false; } }
+    public function back() {
+        if (root.about-open) { root.about-open = false; }
+        else if (root.confirm-delete) { root.confirm-delete = false; }
+        else if (root.adding-profile) { root.adding-profile = false; }
+    }
 
     keys := FocusScope {
         key-pressed(event) => {
@@ -239,6 +261,24 @@ export component AppWindow inherits Window {
                         StepTab { index: 2; title: "LOCATE EVIDENCE"; active: root.step == 1; clicked => { root.step = 1; } }
                         StepTab { index: 3; title: "RECONSTRUCT & LAUNCH"; active: root.step == 2; clicked => { root.step = 2; } }
                         Rectangle { }
+                        Text { text: "PROFILE"; font-family: Theme.mono; font-size: 12px; letter-spacing: 2px; color: Theme.amber; }
+                        ComboBox {
+                            model: root.profiles;
+                            current-value <=> root.profile;
+                            selected(value) => { root.select-profile(value); }
+                        }
+                        if !root.adding-profile: HorizontalLayout {
+                            spacing: 8px;
+                            Button { text: "New profile"; clicked => { root.adding-profile = true; } }
+                            Button { text: "Delete"; enabled: root.profiles.length > 1; clicked => { root.confirm-delete = true; } }
+                        }
+                        if root.adding-profile: HorizontalLayout {
+                            spacing: 8px;
+                            name := LineEdit { placeholder-text: "name"; accepted(text) => { root.new-profile(text); } }
+                            Button { text: "Add"; clicked => { root.new-profile(name.text); } }
+                        }
+                        if root.profile-status != "": Text { text: root.profile-status; font-family: Theme.mono; font-size: 11px; color: Theme.amber; wrap: word-wrap; }
+                        Text { text: root.mode-text; font-family: Theme.mono; font-size: 11px; color: Theme.dim; wrap: word-wrap; }
                         CheckBox { text: "Reduced motion"; checked <=> Theme.reduced-motion; }
                         CheckBox { text: "High contrast"; checked <=> Theme.high-contrast; }
                         Text {
@@ -367,6 +407,86 @@ export component AppWindow inherits Window {
             height: 1px;
             background: #000000;
             opacity: 0.16;
+        }
+    }
+
+    if root.confirm-delete: Rectangle {
+        background: #000000c0;
+        Rectangle {
+            width: 460px;
+            height: 170px;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.crimson;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text { text: "DELETE PROFILE \"" + root.profile + "\"?"; font-size: 20px; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: "Its saves, achievements and settings move to the trash folder of the launcher's data; nothing is erased.";
+                    font-family: Theme.mono; font-size: 12px; color: Theme.dim; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button { text: "Keep it"; clicked => { root.confirm-delete = false; } }
+                    Button { text: "Move to trash"; clicked => { root.confirm-delete = false; root.delete-profile(root.profile); } }
+                }
+            }
+        }
+    }
+
+    if root.setup-open: Rectangle {
+        background: #000000d8;
+        VerticalLayout {
+            alignment: center;
+            padding: 60px;
+            spacing: 18px;
+            Text { text: "CASE FILE // INSTALLATION"; font-family: Theme.mono; font-size: 13px; letter-spacing: 2px; color: Theme.amber; horizontal-alignment: center; }
+            Text { text: "WHERE SHOULD THE LAUNCHER LIVE?"; font-size: 28px; font-weight: 800; letter-spacing: 2px; color: Theme.text; horizontal-alignment: center; }
+            HorizontalLayout {
+                spacing: 18px;
+                alignment: center;
+                install-card := Rectangle {
+                    width: 380px;
+                    height: 190px;
+                    background: Theme.panel;
+                    border-width: 1px;
+                    border-color: install-touch.has-hover ? Theme.cyan : Theme.line;
+                    install-touch := TouchArea { clicked => { root.do-install(); } }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 8px;
+                        Text { text: "INSTALL (RECOMMENDED)"; font-size: 18px; font-weight: 700; color: Theme.cyan; }
+                        Text {
+                            text: "Copies the launcher to " + root.install-path + " and adds Start Menu and Desktop shortcuts. Your user only: no admin rights, no UAC prompt.";
+                            font-family: Theme.mono; font-size: 12px; color: Theme.text; wrap: word-wrap;
+                        }
+                    }
+                }
+                Rectangle {
+                    width: 380px;
+                    height: 190px;
+                    background: Theme.panel;
+                    border-width: 1px;
+                    border-color: portable-touch.has-hover ? Theme.cyan : Theme.line;
+                    portable-touch := TouchArea { clicked => { root.do-portable(); } }
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 8px;
+                        Text { text: "RUN PORTABLE"; font-size: 18px; font-weight: 700; color: Theme.text; }
+                        Text {
+                            text: "Keeps profiles, builds, mods and shader caches in " + root.portable-path + ", beside the launcher. Nothing else on the PC is touched.";
+                            font-family: Theme.mono; font-size: 12px; color: Theme.text; wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            if root.setup-status != "": Text { text: root.setup-status; font-family: Theme.mono; font-size: 12px; color: Theme.crimson; horizontal-alignment: center; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: center;
+                Button { text: "Not now"; clicked => { root.setup-later(); } }
+            }
         }
     }
 

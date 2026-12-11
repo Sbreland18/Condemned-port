@@ -159,3 +159,58 @@ that figure from a measured build.
 
 M4 will read the game files straight from the GOD package or the image, so there is no ISO
 or extract step on disk unless the player wants one.
+
+## M3: install modes and profiles (done)
+
+The logic is in `launcher/src/setup.rs`. The window's part (the choice and the profile
+controls) is in `launcher/src/setup_ui.rs`.
+
+**Modes.** The mode follows from where the launcher runs:
+
+* **Installed:** it runs from `%LOCALAPPDATA%\CondemnedLauncher`.
+* **Portable:** its folder holds `CondemnedLauncher.portable`.
+* **Undecided:** anywhere else. A first start shows "CASE FILE // INSTALLATION" with two
+  choices:
+  * **Install (recommended)** copies the exe into `%LOCALAPPDATA%\CondemnedLauncher`. It adds
+    `Condemned Launcher.lnk` (an `IShellLinkW` shortcut) to the user's own Start Menu
+    Programs and Desktop folders, then starts the installed copy. This is per-user only:
+    no admin rights, no UAC, no registry.
+  * **Run Portable** marks the launcher's folder. Profiles, builds, mods and logs stay
+    beside the exe from the next start on.
+  * **Not now** keeps the data where Install would put it.
+
+**The data root** holds `profiles\`, `builds\`, `mods\` (the mod library, M5), `logs\` and
+`launcher.ini` (the active profile).
+
+**Profiles.** Each profile is `profiles\<name>\` with:
+
+* `config\`: graphics.ini, bindings.ini and audio.ini;
+* `saves\`: saves and achievement progress;
+* `mods.txt`: its mods, in load order.
+
+The game is started with `--config-dir`, `--save-dir` and `--mods-dir` pointing at that
+profile's folders (the launch itself is M4). The sidebar has a profile picker, New profile
+and Delete:
+
+* Names may use letters, digits, space, - and _, up to 32 characters.
+* Delete asks first. It moves the profile to `trash\`, so nothing is erased, and the last
+  profile is kept.
+
+**Not done.** Uninstall, which would remove the shortcuts and folder, is planned for M6.
+
+**Verified:**
+
+* `cargo test --release` passes 10 tests, 3 of them new:
+  * modes follow the launcher's folder;
+  * Install copies the exe and makes both shortcuts, whose targets are read back through
+    `IShellLinkW`, and installing again only refreshes the shortcuts;
+  * profiles keep apart: their config, saves and mods arguments differ, a bad name is
+    refused, a deleted profile's saves are found in trash, and the last profile stays.
+* In scratch folders, with `--local-appdata`, `--shortcut-dir` and `--choose`:
+  * the first start shows the choice;
+  * Install made the copy, both `.lnk` files and the data tree, and the installed copy
+    starts as "Installed";
+  * Portable wrote the marker and the tree beside the exe, and the next start is
+    "Portable";
+  * nothing in the real Start Menu, Desktop or `%LOCALAPPDATA%` was touched.
+* `cargo build --release` gives no warnings.

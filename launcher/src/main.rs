@@ -7,12 +7,18 @@
 //!   --verify-path P   pick the copy at P in step 2 and check it at start
 //!   --snapshot FILE   write the window to FILE (.bmp) after a moment, then quit
 //!   --snapshot-after MS   how long that moment is (1500 ms)
+//!   --local-appdata DIR   use DIR in place of %LOCALAPPDATA% (tests: scratch install folders)
+//!   --shortcut-dir DIR    make shortcuts in DIR in place of the Start Menu and Desktop (repeatable)
+//!   --no-relaunch     after Install, stay in this copy instead of starting the installed one
+//!   --choose install|portable   press that choice at start (tests)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod diag;
 mod evidence;
 mod manifest;
+mod setup;
+mod setup_ui;
 mod step2;
 
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
@@ -81,8 +87,27 @@ fn main() -> Result<(), slint::PlatformError> {
     app.set_about_open(args.iter().any(|a| a == "--about"));
     app.global::<Theme>().set_high_contrast(args.iter().any(|a| a == "--high-contrast"));
 
-    let data_dir = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("CondemnedLauncher");
-    let step2 = step2::install(&app, data_dir);
+    let local_app_data = arg_value("--local-appdata")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from))
+        .unwrap_or_default();
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+    let mut shortcut_dirs: Vec<std::path::PathBuf> =
+        args.windows(2).filter(|w| w[0] == "--shortcut-dir").map(|w| w[1].clone().into()).collect();
+    if shortcut_dirs.is_empty() {
+        shortcut_dirs = setup::shortcut_dirs();
+    }
+    let layout = setup_ui::install(
+        &app,
+        setup::detect(&exe_dir, &local_app_data),
+        setup_ui::Options { shortcut_dirs, relaunch: !args.iter().any(|a| a == "--no-relaunch") },
+    );
+    match arg_value("--choose").as_deref() {
+        Some("install") => app.invoke_do_install(),
+        Some("portable") => app.invoke_do_portable(),
+        _ => {}
+    }
+    let step2 = step2::install(&app, layout.root.clone());
     if let Some(path) = arg_value("--verify-path") {
         step2::pick(&app, &step2, path.into());
     }
