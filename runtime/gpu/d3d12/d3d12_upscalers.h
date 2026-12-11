@@ -125,8 +125,11 @@ namespace Rhi::D3D12
     public:
         virtual ~NeuralTextureDecoder() = default;
         virtual const std::string& Name() const = 0;
-        virtual bool Decode(const void* data, size_t size, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba,
-                            std::string& error) = 0;
+        // Makes the pipelines that do not depend on a file (the BC7 encoder and the difference
+        // pass, with bc7); false (error set) if LibNTC has no such shader.
+        virtual bool Prepare(bool bc7, std::string& error) = 0;
+        // Rhi::Device::DecodeNeuralTexture: the decode, and with bc7 its BC7 encoding.
+        virtual bool Decode(const void* data, size_t size, bool bc7, Rhi::NeuralTextureImage& out, std::string& error) = 0;
     };
     // nullptr (error set) without LibNTC in the build or its DLL next to the executable.
     std::unique_ptr<NeuralTextureDecoder> CreateNtcDecoder(ID3D12Device* device, ID3D12CommandQueue* queue, std::string& error);

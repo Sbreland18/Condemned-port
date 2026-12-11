@@ -657,6 +657,7 @@ ADV_ROWS = [
     ('ADV_Ser', 'check', 'Ray reordering (SER)'),
     ('ADV_Nrc', 'check', 'Neural radiance cache'),
     ('ADV_Ntc', 'check', 'Neural textures (mods)'),
+    ('ADV_NtcBc7', 'check', 'Neural textures as BC7'),
     ('ADV_Dlss5', 'list', 'DLSS 5 (your own files)'),
 ]
 ADV_NOTE = 'Masks: at once. Others: next start.'

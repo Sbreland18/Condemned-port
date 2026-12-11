@@ -1632,13 +1632,61 @@ ntc_pack [--bpp B] [--steps N] [--verify] IN.dds [OUT.ntc]   (or a folder of .dd
 
 **Limits:**
 
-* **VRAM.** The decoded texture is uploaded as RGBA8, so the saving is on disk and in
-  downloads, not in video memory. A BC7 transcode (LibNTC has the shader) would bring it to
-  BC7 size. Neural textures that stay compressed in memory need inference on sample, inside
-  the game's own pixel shaders. That is not done.
+* **VRAM.** With `NeuralTexturesBc7` (below) a decoded texture takes BC7's video memory, a
+  quarter of RGBA8. Neural textures that stay compressed in memory need inference on sample,
+  inside the game's own pixel shaders. That is not done.
 * One texture per file, top level only, as with `.dds` replacements.
 * Decoding waits for the GPU, a few milliseconds per texture, the first time the texture is
   used. `.ntc` files are not read through DirectStorage.
+
+### Neural textures kept as BC7 (`NeuralTexturesBc7`)
+
+`graphics.ini NeuralTexturesBc7 = on` (the default) keeps each decoded `.ntc` texture as BC7,
+encoded on the GPU at load, instead of RGBA8. That is 1 byte per texel instead of 4. There is
+a PC Settings row on the Advanced page, "Neural textures as BC7", applied at the next start.
+Textures whose sizes are not a multiple of 4 stay RGBA8, and the log says so.
+
+**How** (`d3d12_ntc.cpp`). The decode's command list goes on with two more passes, then reads
+back the blocks instead of the texels:
+
+* LibNTC's BC7 encoder (`MakeBlockCompressionComputePass`, PIX marker `NTC: encode BC7`)
+  reads the decoded RGBA8 texture and writes one `R32G32B32A32_UINT` texel per 4x4 block. The
+  BC7 mode buffer is not used: a null view.
+* The blocks are copied into a `BC7_UNORM` texture. D3D12 allows that copy, as the two formats
+  have the same 128 bits per element.
+* LibNTC's image difference pass (`NTC: BC7 against the decode`) compares that texture with
+  the decode. The log line reports the result, in dB over the colour channels, for every
+  texture.
+
+The blocks then take the path a BC7 `.dds` replacement takes.
+
+The BC7 encoder is a large shader, and the driver's first compile of it took 3.2 s on this
+PC; later runs take it from the driver's cache. So the decoder and the encoder's pipelines are
+made at start on a background thread (`Rhi::Device::PrepareNeuralTextures`), when the materials
+folder has any `.ntc` file. The decode pipeline still waits for the first file, as it comes
+from the file's network. Decodes take the decoder's lock, so they wait for the warm-up.
+
+**Verification** (RTX 3080 Ti, the 18 alley textures of the earlier test, level 1):
+
+* `ntc_pack --verify` on one of them gives three results, now with a BC7 line:
+  * LibNTC's CUDA decode: 48.22 dB against the original.
+  * The game's decode: 48.14 dB against the original.
+  * The game's BC7: 46.45 dB against its decode, and 64 KB in video memory against 256 KB.
+* In game with `--gpu-validation`, BC7 on:
+  * all 18 replaced, each "encoded to BC7 on the GPU", at 46.5 to 46.7 dB;
+  * no D3D12 errors or warnings other than the known ID 989.
+* In game with BC7 off: the same 18, as RGBA8.
+* The two screenshots at the same moment match: the walls, the board, the doorway. The
+  police light's blink phase differs.
+* Time per texture, decode plus encode, with the validation layer on:
+  * about 11 ms with BC7, against 2.6 ms without it;
+  * without the validation layer, about 5 ms with BC7.
+* The first texture, in the first run, took 3159 ms. In later runs it took 152 ms.
+* With the warm-up: "decoder and BC7 encoder ready in 94 ms" at 2.3 s into start-up. The
+  first texture then took 99 ms, against 81 ms before BC7, as its decode pipeline is still
+  made on use.
+* Not checked: a cold driver cache with the warm-up. The cache was not cleared, as it is
+  outside the repository.
 
 ## Ray tracing pipelines in the pipeline cache
 

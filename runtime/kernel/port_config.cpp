@@ -138,6 +138,9 @@ MaterialOverrides = on
 DirectStorage = on
 # Decode material overrides' .ntc files (NVIDIA Neural Texture Compression) on the GPU (next start).
 NeuralTextures = on
+# Keep the decoded neural textures as BC7 (encoded on the GPU at load): a quarter of the video
+# memory of RGBA8, at a small cost in quality (next start).
+NeuralTexturesBc7 = on
 # Path tracing: the ray-traced GI (turned on with it, with ReSTIR) follows each light path for
 # RtBounces bounces (1-8) and adds the specular reflection of glossy materials. Heavier than the
 # hybrid RT above, which stays the default.
@@ -403,6 +406,8 @@ Preset = auto
                     ok = ParseBool(value, c.direct_storage);
                 else if (Is(name, "NeuralTextures"))
                     ok = ParseBool(value, c.neural_textures);
+                else if (Is(name, "NeuralTexturesBc7"))
+                    ok = ParseBool(value, c.neural_textures_bc7);
                 else if (Is(name, "RtSoftShadows"))
                     ok = ParseBool(value, c.rt_soft_shadows);
                 else if (Is(name, "RtLightRadius"))

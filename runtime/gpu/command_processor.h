@@ -54,9 +54,10 @@ public:
     // PBR material overrides (material_overrides.h): from <mods_dir>\materials, used while
     // graphics.ini MaterialOverrides is on; dump_dir (--dump-textures) receives every texture.
     // direct_storage: read the replacements asynchronously (graphics.ini DirectStorage);
-    // neural_textures: decode <identity>.ntc replacements on the GPU (graphics.ini NeuralTextures).
+    // neural_textures: decode <identity>.ntc replacements on the GPU (graphics.ini NeuralTextures);
+    // neural_bc7: and keep them as BC7, encoded on the GPU (graphics.ini NeuralTexturesBc7).
     void ConfigureMaterials(const std::filesystem::path& mods_dir, const std::filesystem::path& dump_dir, bool direct_storage,
-                            bool neural_textures)
+                            bool neural_textures, bool neural_bc7)
     {
         m_materials.Configure(mods_dir, dump_dir);
         // The PlayStation prompts are drawn from the menu package the build puts in the mods
@@ -65,17 +66,31 @@ public:
             m_glyphs.Load(mods_dir / "global" / "ui" / "XUI" / "assets.xzp");
         if (direct_storage && m_materials.HasOverrides() && m_device != nullptr)
             m_materials.SetStreamer(m_device->CreateFileStreamer());
+        if (neural_textures && m_materials.NeuralFiles() > 0 && m_device != nullptr)
+            m_device->PrepareNeuralTextures(neural_bc7);
         if (neural_textures && m_materials.HasOverrides() && m_device != nullptr)
-            m_materials.SetNeuralDecoder([device = m_device](const std::vector<uint8_t>& file, MaterialOverrides::Image& out, std::string& error) {
-                out.format = Rhi::Format::R8G8B8A8_UNORM;
-                if (!device->DecodeNeuralTexture(file.data(), file.size(), out.width, out.height, out.data, error))
-                    return false;
-                out.row_pitch = out.width * 4;
-                return true;
-            });
+            m_materials.SetNeuralDecoder(
+                [device = m_device, neural_bc7](const std::vector<uint8_t>& file, MaterialOverrides::Image& out, std::string& error) {
+                    Rhi::NeuralTextureImage image;
+                    if (!device->DecodeNeuralTexture(file.data(), file.size(), neural_bc7, image, error))
+                        return false;
+                    out.width = image.width;
+                    out.height = image.height;
+                    out.format = image.bc7 ? Rhi::Format::BC7_UNORM : Rhi::Format::R8G8B8A8_UNORM;
+                    out.row_pitch = image.bc7 ? image.width / 4 * 16 : image.width * 4;
+                    out.data = std::move(image.texels);
+                    if (image.bc7)
+                        LOG_GPU(INFO, "Neural textures: %ux%u encoded to BC7 on the GPU (%.1f dB against the decode)", out.width,
+                                out.height, image.bc7_psnr);
+                    else if (neural_bc7)
+                        LOG_GPU(INFO, "Neural textures: %ux%u kept as RGBA8 (BC7 needs sizes that are a multiple of 4)", out.width,
+                                out.height);
+                    return true;
+                });
         if (m_materials.HasOverrides())
             LOG_GPU(INFO, "Material overrides: replacement textures read by %s%s", m_materials.StreamerName(),
-                    neural_textures ? "; .ntc files decoded on the GPU (NeuralTextures)" : "");
+                    !neural_textures ? "" : neural_bc7 ? "; .ntc files decoded on the GPU and kept as BC7 (NeuralTextures, NeuralTexturesBc7)"
+                                                       : "; .ntc files decoded on the GPU (NeuralTextures)");
     }
     // Debugging (--scene-view): present a scene buffer (scene_buffers.h) instead of the frame.
     void SetSceneDebugView(SceneBuffers::DebugView view) { m_scene.SetDebugView(view); }

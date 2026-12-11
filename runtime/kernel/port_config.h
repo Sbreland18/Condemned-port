@@ -117,6 +117,7 @@ namespace Port
         // overrides' <identity>.ntc files are decoded on the GPU when first used (NVIDIA LibNTC,
         // the Int8 / DP4a shader, any D3D12 GPU). Applied at the next start.
         bool neural_textures = true;
+        bool neural_textures_bc7 = true; // NeuralTexturesBc7: keep them as BC7 (encoded on the GPU)
         // Path tracing (docs/phase5-rt.md "Path tracing"): the ray-traced GI (ReSTIR, turned on
         // with it) follows each path for RtBounces diffuse bounces (1-8) and samples each
         // surface's specular lobe as well. Off: the hybrid RT of the other options.

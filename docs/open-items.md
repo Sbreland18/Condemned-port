@@ -232,3 +232,15 @@ in DXC at the start-up prebuild. Two causes in the translator, both fixed in Xen
 * Level 1 looks as before.
 * ctest passes 14 of 14.
 * No run has yet drawn these shaders, so their picture is not checked.
+
+## Neural textures as BC7
+
+Left open in docs/phase5-wrapup.md: `.ntc` replacements were decoded to RGBA8. They are now
+encoded to BC7 on the GPU right after the decode, which takes a quarter of the video memory.
+
+* It is `graphics.ini NeuralTexturesBc7 = on`, with a row on the Advanced page.
+* The log reports each texture's BC7 quality against its decode: 46.5 to 46.7 dB on the 18
+  test textures.
+* The encoder's pipelines are made at start, in the background.
+
+Details and verification are in docs/phase5-rt.md, "Neural textures kept as BC7".

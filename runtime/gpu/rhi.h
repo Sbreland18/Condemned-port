@@ -502,6 +502,15 @@ namespace Rhi
         uint32_t constants_size = 0;
     };
 
+    // A decoded neural texture (Device::DecodeNeuralTexture).
+    struct NeuralTextureImage
+    {
+        uint32_t width = 0, height = 0;
+        bool bc7 = false;           // texels: BC7 blocks (16 bytes, rows of width / 4), else RGBA8 rows
+        double bc7_psnr = 0.0;      // with bc7: the blocks against the decoded RGBA8 texels, colour channels (dB)
+        std::vector<uint8_t> texels;
+    };
+
     class Device
     {
     public:
@@ -661,13 +670,17 @@ namespace Rhi
             return nullptr;
         }
         // NVIDIA Neural Texture Compression (material overrides' <identity>.ntc): decodes an
-        // NTC texture set's first texture, top level, into RGBA8 texels on the GPU (inference on
-        // load) and waits for them. false (error set) without LibNTC or on a bad file. name: the
-        // decoder, once one is made.
-        virtual bool DecodeNeuralTexture(const void* data, size_t size, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba,
-                                         std::string& error)
+        // NTC texture set's first texture, top level, on the GPU (inference on load) and waits
+        // for it. With bc7 (and both sizes a multiple of 4) the decoded texels are then encoded
+        // to BC7 on the GPU too, which is what the texture keeps in video memory: out.bc7 says
+        // which it got. false (error set) without LibNTC or on a bad file.
+        // Makes the decoder and its pipelines ahead of the first .ntc file, in the background, so
+        // the first texture does not wait for them (a driver compiles the BC7 encoder once, in
+        // seconds). Backends without a decoder ignore it.
+        virtual void PrepareNeuralTextures(bool bc7) { (void)bc7; }
+        virtual bool DecodeNeuralTexture(const void* data, size_t size, bool bc7, NeuralTextureImage& out, std::string& error)
         {
-            (void)data, (void)size, (void)width, (void)height, (void)rgba;
+            (void)data, (void)size, (void)bc7, (void)out;
             error = "this backend has no Neural Texture Compression decoder";
             return false;
         }

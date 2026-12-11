@@ -94,9 +94,9 @@ TLAS, NRD or cache work in the log.
 
 - **FSR Radiance Caching.** Left out on the coordinator's plan. (FSR Ray Regeneration, listed
   here at first, has since been added from the FSR SDK release already pinned.)
-- **Neural textures in VRAM.** `.ntc` files are decoded to RGBA8 at load. A BC7 transcode would
-  bring them to BC7 size. Keeping them compressed in memory needs inference on sample, inside
-  the game's pixel shaders.
+- **Neural textures in VRAM.** `.ntc` files are now decoded and then encoded to BC7 on the GPU
+  at load (`NeuralTexturesBc7`, docs/phase5-rt.md). That is a quarter of RGBA8's memory. Keeping
+  them compressed in memory needs inference on sample, inside the game's pixel shaders.
 - **DLSS 5 itself.** Waits for NVIDIA to publish a DLSS 5 interface in Streamline. The
   slot and masks are ready.
 - **LinAlg on this GPU.** The 3080 Ti reports no LinAlg tier, so the self-test has only

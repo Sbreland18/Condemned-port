@@ -238,16 +238,17 @@ namespace
         std::printf("  verify: LibNTC on CUDA (Int8): %.2f dB against the original (largest difference %d of 255)\n", cuda_psnr, max_diff);
         if (d3d12 == nullptr)
             return true;
-        std::vector<uint8_t> ntc_file, game;
-        uint32_t w = 0, h = 0;
-        if (!ReadAll(out, ntc_file) || !d3d12->decoder->Decode(ntc_file.data(), ntc_file.size(), w, h, game, error))
+        std::vector<uint8_t> ntc_file;
+        Rhi::NeuralTextureImage decoded;
+        if (!ReadAll(out, ntc_file) || !d3d12->decoder->Decode(ntc_file.data(), ntc_file.size(), false, decoded, error))
         {
             std::fprintf(stderr, "%s: the game's D3D12 decoder: %s\n", out.string().c_str(), error.c_str());
             return false;
         }
-        if (w != image.width || h != image.height)
+        const std::vector<uint8_t>& game = decoded.texels;
+        if (decoded.width != image.width || decoded.height != image.height)
         {
-            std::fprintf(stderr, "%s: the game's decoder made %ux%u\n", out.string().c_str(), w, h);
+            std::fprintf(stderr, "%s: the game's decoder made %ux%u\n", out.string().c_str(), decoded.width, decoded.height);
             return false;
         }
         int game_diff = 0, between = 0;
@@ -256,6 +257,18 @@ namespace
         std::printf("  verify: game's D3D12 decoder: %.2f dB against the original (largest difference %d); "
                     "largest difference from the CUDA decode %d of 255\n",
                     game_psnr, game_diff, between);
+        // The game's BC7 encoding of the decode (graphics.ini NeuralTexturesBc7).
+        Rhi::NeuralTextureImage blocks;
+        if (!d3d12->decoder->Decode(ntc_file.data(), ntc_file.size(), true, blocks, error))
+        {
+            std::fprintf(stderr, "%s: the game's BC7 encoding: %s\n", out.string().c_str(), error.c_str());
+            return false;
+        }
+        if (blocks.bc7)
+            std::printf("  verify: game's BC7 encoding: %.2f dB against its decode (colour), %zu KB in video memory against %zu KB\n",
+                        blocks.bc7_psnr, blocks.texels.size() / 1024, game.size() / 1024);
+        else
+            std::printf("  verify: game's BC7 encoding: not used (%ux%u is not a multiple of 4)\n", blocks.width, blocks.height);
         return true;
     }
 }

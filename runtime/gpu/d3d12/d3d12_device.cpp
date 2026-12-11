@@ -344,6 +344,8 @@ namespace
             m_prebuild_stop = true;
             if (m_prebuild.joinable())
                 m_prebuild.join();
+            if (m_ntc_prepare.joinable())
+                m_ntc_prepare.join();
             WaitIdle();
             if (m_overlay_ready)
                 ImGui_ImplDX12_Shutdown();
@@ -846,8 +848,26 @@ namespace
             return std::make_unique<RadianceCache>(*this, std::move(backend));
         }
 
-        bool DecodeNeuralTexture(const void* data, size_t size, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba,
-                                 std::string& error) override
+        void PrepareNeuralTextures(bool bc7) override
+        {
+            if (m_ntc_prepare.joinable())
+                return;
+            m_ntc_prepare = std::thread([this, bc7] {
+                std::lock_guard<std::mutex> lock(m_ntc_mutex);
+                const auto start = std::chrono::steady_clock::now();
+                if (!MakeNtcDecoder())
+                    return;
+                std::string error;
+                if (!m_ntc->Prepare(bc7, error))
+                    LOG_GPU(WARN, "Neural textures: %s", error.c_str());
+                else
+                    LOG_GPU(INFO, "Neural textures: decoder%s ready in %.0f ms, ahead of the first .ntc file", bc7 ? " and BC7 encoder" : "",
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            });
+        }
+
+        // The decoder, made once (under m_ntc_mutex). false without one.
+        bool MakeNtcDecoder()
         {
             if (m_ntc == nullptr && !m_ntc_failed)
             {
@@ -858,13 +878,21 @@ namespace
                 else
                     LOG_GPU(WARN, "Neural textures: no decoder (%s); .ntc files are not used", m_ntc_error.c_str());
             }
-            if (m_ntc == nullptr)
+            return m_ntc != nullptr;
+        }
+
+        bool DecodeNeuralTexture(const void* data, size_t size, bool bc7, Rhi::NeuralTextureImage& out, std::string& error) override
+        {
+            std::lock_guard<std::mutex> lock(m_ntc_mutex);
+            if (!MakeNtcDecoder())
             {
                 error = m_ntc_error;
                 return false;
             }
-            return m_ntc->Decode(data, size, width, height, rgba, error);
+            return m_ntc->Decode(data, size, bc7, out, error);
         }
+        std::mutex m_ntc_mutex;   // the decoder: the warm-up thread and the decodes
+        std::thread m_ntc_prepare; // PrepareNeuralTextures (joined in ~D3D12Device)
         std::unique_ptr<Rhi::D3D12::NeuralTextureDecoder> m_ntc;
         bool m_ntc_failed = false;
         std::string m_ntc_error;

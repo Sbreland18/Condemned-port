@@ -83,7 +83,11 @@ void MaterialOverrides::Configure(const std::filesystem::path& mods_dir, const s
     size_t files = 0;
     if (m_have_dir)
         for (const auto& e : std::filesystem::directory_iterator(m_dir, ec))
-            files += e.is_regular_file() ? 1 : 0;
+            if (e.is_regular_file())
+            {
+                files++;
+                m_neural_files += e.path().extension() == ".ntc" ? 1 : 0;
+            }
     if (m_have_dir)
         LOG_GPU(INFO, "Material overrides: %zu files in %s", files, m_dir.string().c_str());
     else

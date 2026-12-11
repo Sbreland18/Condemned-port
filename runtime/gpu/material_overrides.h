@@ -71,6 +71,8 @@ public:
     // A materials folder or a dump: the renderer computes identities.
     bool Active() const { return m_have_dir || !m_dump_dir.empty(); }
     bool HasOverrides() const { return m_have_dir; }
+    // The .ntc files (Neural Texture Compression) in the materials folder.
+    size_t NeuralFiles() const { return m_neural_files; }
 
     static uint64_t Identity(Rhi::Format format, uint32_t width, uint32_t height, const uint8_t* texels, size_t bytes);
     static std::string IdentityText(uint64_t identity);
@@ -103,6 +105,7 @@ public:
 
 private:
     bool m_have_dir = false;
+    size_t m_neural_files = 0;
     std::filesystem::path m_dir, m_dump_dir;
     std::unordered_map<uint64_t, Entry> m_entries;
     std::unordered_map<uint64_t, bool> m_dumped;
