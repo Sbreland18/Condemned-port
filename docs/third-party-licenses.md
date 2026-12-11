@@ -247,6 +247,37 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - **Used by.** `runtime/gpu/d3d12/d3d12_radiance_cache.cpp`, `runtime/rt/rt_nrc.cpp` and
   `runtime/rt/rt_scene.cpp`; see `docs/phase5-rt.md`, "Neural Radiance Cache".
 
+## Launcher (Phase 7): Rust toolchain, Slint and the crates
+
+* **Rust 1.100.1.** Installed with rustup 1.29.3 for this user only, as Spencer approved for
+  Phase 7. It is pinned in `launcher/rust-toolchain.toml`. Rust is MIT OR Apache-2.0 and is a
+  build tool only.
+* **Slint 1.19.1** is offered under GPL-3.0-only, the Slint Royalty-free Desktop License 2.0,
+  or a commercial licence. The launcher uses the **Royalty-free License 2.0**. Its
+  attribution condition, §2(a), is met by the `AboutSlint` widget on the About screen (F1,
+  the header's About button, or Y on a controller). Under that licence:
+  * Slint may not be distributed on its own, outside the application.
+  * The application may not expose Slint's APIs.
+  * Licence notices in Slint's source may not be removed.
+* **Crates.** All are pinned by `launcher/Cargo.lock` (333 crates for Windows, with their
+  checksums). Licences, from `cargo metadata`:
+
+| Licence | Crates |
+|---|---|
+| MIT and/or Apache-2.0, in their various spellings | 222 |
+| MIT | 40 |
+| Unicode-3.0 (the ICU4X data crates) | 27 |
+| Slint's three licences (the `i-slint-*` crates), used under Royalty-free 2.0 | 13 |
+| Apache-2.0 | 11 |
+| Zlib, or Zlib among options | 13 |
+| BSD-3-Clause, or among options | 7 |
+| BSL-1.0 (`clipboard-win`, `error-code`) | 2 |
+| Unlicense OR MIT, ISC, BSD-2-Clause, CC0 OR Apache, 0BSD among options | 6 |
+
+* Apart from Slint's own option, there is nothing copyleft. `bindgen` and `clang-sys` are
+  build-time only.
+* A full per-crate list with licence texts will go next to the shipped launcher in M6.
+
 ## NVIDIA Neural Texture Compression (LibNTC) and the CUDA redistributable
 
 - **Source.** Everything is pinned in `tools/fetch_sdks.py` and unpacked into git-ignored

@@ -1,0 +1,150 @@
+//! The Condemned launcher, local builder and installer (CLAUDE.md §5.6; docs/phase7-launcher.md).
+//!
+//! Command line (for tests and screenshots):
+//!   --step N          open on intake step N (1-3)
+//!   --about           open with the About screen showing
+//!   --high-contrast   start in High Contrast
+//!   --snapshot FILE   write the window to FILE (.bmp) after a moment, then quit
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod diag;
+
+use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+slint::include_modules!();
+
+fn apply_diagnostic(app: &AppWindow) {
+    let report = diag::run();
+    let rows: Vec<DiagRow> = report
+        .rows
+        .into_iter()
+        .map(|r| DiagRow { label: r.label.into(), value: r.value.into(), level: r.level })
+        .collect();
+    app.set_diag_rows(ModelRc::new(VecModel::from(rows)));
+    app.set_tier_title(report.tier_title.into());
+    app.set_tier_body(report.tier_body.into());
+    app.set_tier_level(report.tier_level);
+}
+
+/// A 256x256 tile of grey noise for the film grain (a fixed seed: the same every run).
+fn grain_tile() -> Image {
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(256, 256);
+    let mut seed: u32 = 0x2545_F491;
+    for px in buffer.make_mut_slice() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let v = (seed >> 24) as u8;
+        *px = Rgba8Pixel { r: v, g: v, b: v, a: 255 };
+    }
+    Image::from_rgba8(buffer)
+}
+
+/// Writes a snapshot as a 32-bit BMP (no image crate needed).
+fn write_bmp(path: &str, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let size = 54 + rgba.len() as u32;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(-(height as i32)).to_le_bytes()); // top-down
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0u8; 24]);
+    for px in rgba.chunks_exact(4) {
+        out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    std::fs::write(path, out)
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let args: Vec<String> = std::env::args().collect();
+    let arg_value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+
+    let app = AppWindow::new()?;
+    app.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
+    app.set_grain(grain_tile());
+    apply_diagnostic(&app);
+    if let Some(step) = arg_value("--step").and_then(|s| s.parse::<i32>().ok()) {
+        app.set_step((step - 1).clamp(0, 2));
+    }
+    app.set_about_open(args.iter().any(|a| a == "--about"));
+    app.global::<Theme>().set_high_contrast(args.iter().any(|a| a == "--high-contrast"));
+
+    let weak = app.as_weak();
+    app.on_refresh_diagnostic(move || {
+        if let Some(app) = weak.upgrade() {
+            apply_diagnostic(&app);
+        }
+    });
+
+    // Film grain: the tile jumps to a new offset 12 times a second (still with Reduced Motion).
+    let grain_timer = Timer::default();
+    let weak = app.as_weak();
+    let frame = Cell::new(0u32);
+    grain_timer.start(TimerMode::Repeated, Duration::from_millis(83), move || {
+        if let Some(app) = weak.upgrade() {
+            let n = frame.get().wrapping_mul(2_654_435_761).wrapping_add(1);
+            frame.set(n);
+            app.set_grain_x(((n >> 8) % 256) as f32);
+            app.set_grain_y(((n >> 16) % 256) as f32);
+        }
+    });
+
+    // Controllers (XInput): D-pad left/right pick a step, Y the About screen, B back, X re-check.
+    let pad_timer = Timer::default();
+    let weak = app.as_weak();
+    let last = Rc::new(Cell::new(0u16));
+    pad_timer.start(TimerMode::Repeated, Duration::from_millis(50), move || {
+        let Some(app) = weak.upgrade() else { return };
+        let pads = diag::controllers();
+        app.set_controller(match pads.len() {
+            0 => "no controller".into(),
+            1 => format!("controller {} connected", pads[0].slot + 1).into(),
+            n => format!("{n} controllers connected").into(),
+        });
+        let buttons = pads.iter().fold(0u16, |b, p| b | p.buttons);
+        let pressed = buttons & !last.get();
+        last.set(buttons);
+        if pressed & 0x0008 != 0 {
+            app.invoke_next_step();
+        }
+        if pressed & 0x0004 != 0 {
+            app.invoke_previous_step();
+        }
+        if pressed & 0x8000 != 0 {
+            app.set_about_open(!app.get_about_open());
+        }
+        if pressed & 0x2000 != 0 {
+            app.invoke_back();
+        }
+        if pressed & 0x4000 != 0 {
+            apply_diagnostic(&app);
+        }
+    });
+
+    let snapshot_timer = Timer::default();
+    if let Some(path) = arg_value("--snapshot") {
+        let weak = app.as_weak();
+        snapshot_timer.start(TimerMode::SingleShot, Duration::from_millis(1500), move || {
+            if let Some(app) = weak.upgrade() {
+                match app.window().take_snapshot() {
+                    Ok(shot) => {
+                        if let Err(e) = write_bmp(&path, shot.width(), shot.height(), shot.as_bytes()) {
+                            eprintln!("snapshot: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("snapshot: {e}"),
+                }
+                let _ = slint::quit_event_loop();
+            }
+        });
+    }
+
+    app.run()
+}

@@ -1,0 +1,284 @@
+// The launcher's window: an SCU case-file look (charcoal, cyan, amber, crimson), three intake
+// steps, the About screen. docs/phase7-launcher.md.
+
+import { Button, CheckBox, ScrollView, AboutSlint } from "std-widgets.slint";
+
+export struct DiagRow {
+    label: string,
+    value: string,
+    // 0 fine, 1 a warning, 2 the game cannot use it
+    level: int,
+}
+
+export global Theme {
+    in-out property <bool> high-contrast: false;
+    in-out property <bool> reduced-motion: false;
+    out property <color> bg: high-contrast ? #000000 : #0d0f10;
+    out property <color> panel: high-contrast ? #000000 : #181b1d;
+    out property <color> line: high-contrast ? #ffffff : #33393d;
+    out property <color> text: high-contrast ? #ffffff : #c8ccd1;
+    out property <color> dim: high-contrast ? #e0e0e0 : #7b828a;
+    out property <color> cyan: high-contrast ? #00ffff : #6fa3b0;
+    out property <color> amber: high-contrast ? #ffd200 : #c88a32;
+    out property <color> crimson: high-contrast ? #ff5050 : #8c2626;
+    out property <string> head: "Bahnschrift";
+    out property <string> mono: "Consolas";
+}
+
+component StepTab inherits Rectangle {
+    in property <int> index;
+    in property <string> title;
+    in property <bool> active;
+    callback clicked;
+    height: 64px;
+    background: active ? Theme.panel : transparent;
+    border-width: 1px;
+    border-color: active ? Theme.cyan : Theme.line;
+    touch := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 14px;
+        spacing: 12px;
+        alignment: start;
+        Text {
+            text: "0" + index;
+            font-family: Theme.mono;
+            font-size: 22px;
+            color: active ? Theme.cyan : Theme.dim;
+            vertical-alignment: center;
+        }
+        Text {
+            text: title;
+            font-family: Theme.head;
+            font-size: 15px;
+            font-weight: 600;
+            letter-spacing: 0.5px;
+            color: active || touch.has-hover ? Theme.text : Theme.dim;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component DiagLine inherits Rectangle {
+    in property <DiagRow> entry;
+    height: 30px;
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            width: 8px;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                background: entry.level == 0 ? Theme.cyan : entry.level == 1 ? Theme.amber : Theme.crimson;
+            }
+        }
+        Text {
+            width: 210px;
+            text: entry.label;
+            font-family: Theme.head;
+            font-size: 14px;
+            color: Theme.dim;
+            vertical-alignment: center;
+        }
+        Text {
+            text: entry.value;
+            font-family: Theme.mono;
+            font-size: 14px;
+            color: entry.level == 2 ? Theme.crimson : Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component Placeholder inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> body;
+    spacing: 10px;
+    Text { text: heading; font-family: Theme.head; font-size: 26px; font-weight: 700; color: Theme.text; }
+    Text { text: body; font-family: Theme.mono; font-size: 14px; color: Theme.dim; wrap: word-wrap; }
+    Rectangle { }
+}
+
+export component AppWindow inherits Window {
+    title: "Condemned: Launcher";
+    preferred-width: 1120px;
+    preferred-height: 700px;
+    min-width: 900px;
+    min-height: 600px;
+    background: Theme.bg;
+    default-font-family: Theme.head;
+
+    in property <[DiagRow]> diag-rows;
+    in property <string> tier-title;
+    in property <string> tier-body;
+    in property <int> tier-level;
+    in property <string> controller;
+    in property <string> version;
+    in property <image> grain;
+    in property <length> grain-x;
+    in property <length> grain-y;
+    in-out property <int> step: 0;
+    in-out property <bool> about-open: false;
+    callback refresh-diagnostic();
+
+    // Keyboard: Left/Right or 1-3 pick a step, F1 the About screen, Esc closes it, F5 re-checks.
+    // A controller's D-pad and buttons reach the same functions from Rust (main.rs).
+    public function next-step() { root.step = Math.min(2, root.step + 1); }
+    public function previous-step() { root.step = Math.max(0, root.step - 1); }
+    public function back() { if (root.about-open) { root.about-open = false; } }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.RightArrow) { root.next-step(); return accept; }
+            if (event.text == Key.LeftArrow) { root.previous-step(); return accept; }
+            if (event.text == "1" || event.text == "2" || event.text == "3") {
+                root.step = event.text.to-float() - 1;
+                return accept;
+            }
+            if (event.text == Key.F1) { root.about-open = !root.about-open; return accept; }
+            if (event.text == Key.Escape) { root.back(); return accept; }
+            if (event.text == Key.F5) { root.refresh-diagnostic(); return accept; }
+            reject
+        }
+
+        VerticalLayout {
+            // Header: case file stamp.
+            Rectangle {
+                height: 78px;
+                background: Theme.panel;
+                Rectangle { y: parent.height - 2px; height: 2px; background: Theme.crimson; }
+                HorizontalLayout {
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    spacing: 18px;
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "SERIAL CRIME UNIT // CASE FILE"; font-family: Theme.mono; font-size: 12px; color: Theme.amber; letter-spacing: 2px; }
+                        Text { text: "CONDEMNED"; font-size: 34px; font-weight: 800; letter-spacing: 6px; color: Theme.text; }
+                    }
+                    Rectangle { }
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "native PC port  " + root.version; font-family: Theme.mono; font-size: 12px; color: Theme.dim; horizontal-alignment: right; }
+                        Text { text: root.controller; font-family: Theme.mono; font-size: 12px; color: Theme.dim; horizontal-alignment: right; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button { text: "About"; clicked => { root.about-open = true; } }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                // Intake steps.
+                Rectangle {
+                    width: 290px;
+                    background: Theme.bg;
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        Text { text: "INTAKE"; font-family: Theme.mono; font-size: 12px; letter-spacing: 2px; color: Theme.amber; }
+                        StepTab { index: 1; title: "HARDWARE DIAGNOSTIC"; active: root.step == 0; clicked => { root.step = 0; } }
+                        StepTab { index: 2; title: "LOCATE EVIDENCE"; active: root.step == 1; clicked => { root.step = 1; } }
+                        StepTab { index: 3; title: "RECONSTRUCT & LAUNCH"; active: root.step == 2; clicked => { root.step = 2; } }
+                        Rectangle { }
+                        CheckBox { text: "Reduced motion"; checked <=> Theme.reduced-motion; }
+                        CheckBox { text: "High contrast"; checked <=> Theme.high-contrast; }
+                        Text {
+                            text: "← → or 1-3: steps   F1: about   F5: re-check";
+                            font-family: Theme.mono; font-size: 11px; color: Theme.dim; wrap: word-wrap;
+                        }
+                    }
+                }
+                Rectangle { width: 1px; background: Theme.line; }
+
+                // The step's page.
+                Rectangle {
+                    background: Theme.bg;
+                    if root.step == 0: VerticalLayout {
+                        padding: 26px;
+                        spacing: 14px;
+                        HorizontalLayout {
+                            Text { text: "HARDWARE DIAGNOSTIC"; font-size: 26px; font-weight: 700; letter-spacing: 2px; color: Theme.text; }
+                            Rectangle { }
+                            Button { text: "Re-check"; clicked => { root.refresh-diagnostic(); } }
+                        }
+                        Rectangle {
+                            height: 74px;
+                            background: Theme.panel;
+                            border-width: 1px;
+                            border-color: root.tier-level == 0 ? Theme.cyan : root.tier-level == 1 ? Theme.amber : Theme.crimson;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 4px;
+                                Text { text: root.tier-title; font-size: 20px; font-weight: 700; color: root.tier-level == 2 ? Theme.crimson : Theme.cyan; }
+                                Text { text: root.tier-body; font-family: Theme.mono; font-size: 13px; color: Theme.text; wrap: word-wrap; }
+                            }
+                        }
+                        ScrollView {
+                            VerticalLayout {
+                                for row in root.diag-rows: DiagLine { entry: row; }
+                            }
+                        }
+                    }
+                    if root.step == 1: Placeholder {
+                        padding: 26px;
+                        heading: "LOCATE EVIDENCE";
+                        body: "Finding and checking your own copy of the game (GOD package, ISO or extracted folder) arrives in milestone M2. Nothing is downloaded: the launcher only ever works on the copy you own.";
+                    }
+                    if root.step == 2: Placeholder {
+                        padding: 26px;
+                        heading: "RECONSTRUCT & LAUNCH";
+                        body: "Building the port on this PC from your copy arrives in milestone M4.";
+                    }
+                }
+            }
+        }
+    }
+
+    // Film grain and scanlines over everything; still with Reduced Motion, gone with High Contrast.
+    if !Theme.high-contrast: Rectangle {
+        Image {
+            x: Theme.reduced-motion ? 0 : root.grain-x - 256px;
+            y: Theme.reduced-motion ? 0 : root.grain-y - 256px;
+            width: root.width + 256px;
+            height: root.height + 256px;
+            source: root.grain;
+            horizontal-tiling: repeat;
+            vertical-tiling: repeat;
+            opacity: 0.05;
+        }
+        for i in root.height / 3px: Rectangle {
+            y: i * 3px;
+            height: 1px;
+            background: #000000;
+            opacity: 0.16;
+        }
+    }
+
+    if root.about-open: Rectangle {
+        background: #000000c0;
+        TouchArea { clicked => { root.about-open = false; } }
+        Rectangle {
+            width: 620px;
+            height: 470px;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.cyan;
+            VerticalLayout {
+                padding: 22px;
+                spacing: 10px;
+                Text { text: "ABOUT"; font-size: 24px; font-weight: 700; color: Theme.text; }
+                Text {
+                    text: "Condemned native PC port, launcher " + root.version + ".\nA fan port built on your PC from your own copy of the game. No game files are included or downloaded.\nThird-party licences: docs/third-party-licenses.md.";
+                    font-family: Theme.mono; font-size: 13px; color: Theme.dim; wrap: word-wrap;
+                }
+                AboutSlint { }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: "Close"; clicked => { root.about-open = false; } }
+                }
+            }
+        }
+    }
+}
