@@ -330,6 +330,7 @@ int main(int argc, char** argv)
                        Port::Config::Get().rt_bounces);
             rt_scene.SetNrd(Port::Config::Get().rt_nrd);
             rt_scene.SetNrc(rt_path_tracing && Port::Config::Get().rt_nrc);
+            rt_scene.SetNrcTuning(Port::Config::Get().rt_nrc_radiance, Port::Config::Get().rt_nrc_feature_size);
             if (Port::Config::Get().rt_nrc && !rt_path_tracing)
                 LOG_RT(INFO, "Neural Radiance Cache (graphics.ini RtNrc): off, as it serves path tracing (RtPathTracing is off)");
             if (rt_gi)

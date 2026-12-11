@@ -169,6 +169,11 @@ RtSer = off
 # network the game trains as it runs, which brings in the light of the further bounces. on /
 # off, applied at the next start.
 RtNrc = off
+# Its tuning (docs/phase5-rt.md, "Neural Radiance Cache: tuning"): the average radiance of a
+# bright scene, which scales what the network sees (0.01-100), and the smallest detail it
+# resolves, in world units (0.25-64). Applied when the cache is next made.
+RtNrcRadiance = 1
+RtNrcFeatureSize = 2
 
 # DLSS 5 slot (GeForce RTX 50 only): on loads DLSS 5 files that you supply yourself, from your
 # own authorised NVIDIA SDK, placed in the dlss5 folder next to the game. Nothing is included
@@ -428,6 +433,15 @@ Preset = auto
                     ok = ParseBool(value, c.rt_ser);
                 else if (Is(name, "RtNrc"))
                     ok = ParseBool(value, c.rt_nrc);
+                else if (Is(name, "RtNrcRadiance") || Is(name, "RtNrcFeatureSize"))
+                {
+                    char* end = nullptr;
+                    const float v = strtof(value.c_str(), &end);
+                    const bool radiance = Is(name, "RtNrcRadiance");
+                    ok = end != value.c_str() && *end == 0 && (radiance ? v >= 0.01f && v <= 100.0f : v >= 0.25f && v <= 64.0f);
+                    if (ok)
+                        (radiance ? c.rt_nrc_radiance : c.rt_nrc_feature_size) = v;
+                }
                 else if (Is(name, "Dlss5"))
                     ok = ParseBool(value, c.dlss5);
                 else if (Is(name, "RenderTier"))

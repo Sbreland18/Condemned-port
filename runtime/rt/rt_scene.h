@@ -56,6 +56,13 @@ public:
     void SetPathTracing(uint32_t bounces) { m_path_bounces = bounces; }
     // The Neural Radiance Cache with path tracing (graphics.ini RtNrc; rt_nrc.h).
     void SetNrc(bool on) { m_nrc_wanted = on; }
+    // Its tuning: the average radiance of a bright scene, and the smallest detail it resolves
+    // (world units). Applied when the cache is next made (a start, a resize or a move).
+    void SetNrcTuning(float max_radiance, float feature_size)
+    {
+        m_nrc_max_radiance = max_radiance;
+        m_nrc_feature_size = feature_size;
+    }
     // Soft shadows (graphics.ini RtSoftShadows, RtLightRadius): lights taken as discs of this
     // radius in world units, one ray a pixel, denoised by NRD SIGMA. 0: hard shadows.
     void SetSoftShadows(float light_radius) { m_soft_radius = light_radius; }
@@ -139,6 +146,8 @@ private:
     // NrcTile starts the frame's cache work (first tile) and traces the tile's training paths;
     // NrcFinish (at the swap) asks the cache and resolves its light for the next frame.
     static constexpr float kNrcBounds = 16384.0f; // world units each way from the centre
+    float m_nrc_max_radiance = 1.0f; // SetNrcTuning
+    float m_nrc_feature_size = 2.0f;
     bool NrcTile(void* restir_constants, Rhi::ComputeBindings& bind, uint32_t width, uint32_t height);
     void NrcFinish();
     // --rt-view nrc: the cache light (tone-mapped, x4), dark violet where a pixel has none.

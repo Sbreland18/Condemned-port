@@ -2749,15 +2749,16 @@ bool RtScene::NrcTile(void* restir_constants, Rhi::ComputeBindings& bind, uint32
             settings.bounds_min[i] = float(m_built_eye[i] - kNrcBounds);
             settings.bounds_max[i] = float(m_built_eye[i] + kNrcBounds);
         }
-        settings.feature_size = 2.0f;
+        settings.feature_size = m_nrc_feature_size;
         settings.max_path_vertices = RtNrc::kPathVertices;
         settings.reset = m_nrc_configured;
         if (!m_nrc->Configure(settings))
             return fail("its buffers could not be made", {});
         uint32_t tw = 0, th = 0;
         m_nrc->TrainingSize(tw, th);
-        LOG_RT(INFO, "Neural Radiance Cache: %ux%u, %ux%u training paths, box %.0f units each way from (%.0f, %.0f, %.0f)%s", width, height, tw, th,
-               kNrcBounds, m_built_eye[0], m_built_eye[1], m_built_eye[2], m_nrc_configured ? " (moved: the cache starts over)" : "");
+        LOG_RT(INFO, "Neural Radiance Cache: %ux%u, %ux%u training paths, box %.0f units each way from (%.0f, %.0f, %.0f), radiance scale %g, "
+               "feature size %g%s", width, height, tw, th, kNrcBounds, m_built_eye[0], m_built_eye[1], m_built_eye[2], double(m_nrc_max_radiance),
+               double(m_nrc_feature_size), m_nrc_configured ? " (moved: the cache starts over)" : "");
         m_nrc_configured = true;
         m_nrc_width = width;
         m_nrc_height = height;
@@ -2788,7 +2789,7 @@ bool RtScene::NrcTile(void* restir_constants, Rhi::ComputeBindings& bind, uint32
     // The frame's first tile: the cache's frame begins, and every path starts empty.
     if (m_nrc_frame != m_frames)
     {
-        if (!m_nrc->BeginFrame(1.0f))
+        if (!m_nrc->BeginFrame(m_nrc_max_radiance))
             return fail("its frame did not begin", {});
         m_nrc->Constants(m_nrc_constants);
         m_nrc_frame = m_frames;

@@ -142,6 +142,11 @@ namespace Port
         // tracing, the GI's paths end at a small network trained as the game runs instead of
         // further bounces. NVIDIA GPUs (the SDK runs it on CUDA); next start.
         bool rt_nrc = false;
+        // The cache's tuning (ini only, docs/phase5-rt.md "Tuning"): the average radiance of a
+        // bright scene (the SDK's maxExpectedAverageRadianceValue, 0.01 to 100) and the smallest
+        // detail it resolves, in world units (0.25 to 64).
+        float rt_nrc_radiance = 1.0f;
+        float rt_nrc_feature_size = 2.0f;
         // The DLSS 5 slot (runtime/gpu/dlss5_slot.h): with files the player supplies in the
         // dlss5 folder next to the game, on a GeForce RTX 50, Streamline is asked to load them.
         // Nothing is shipped or downloaded. Next start.

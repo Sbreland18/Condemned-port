@@ -1568,8 +1568,56 @@ the open frame closed. Without that, the game crashed when the camera jumped to 
 **Not yet:**
 
 * The cache's light is one frame late; it follows the reservoirs' reprojection.
-* `maxExpectedAverageRadianceValue` is the SDK's default 1.0, and the feature size is 2 units.
-  Neither has been tuned.
+* Tuning: see below. Level 1 shows no measurable effect of either setting.
+
+### Neural Radiance Cache: tuning
+
+The SDK takes two settings that depend on the scene. Both are now ini settings, read when the
+cache is made, and the cache's log line names them:
+
+| Setting | SDK field | Default | Range |
+|---|---|---|---|
+| `RtNrcRadiance` | `maxExpectedAverageRadianceValue`: the average radiance of a bright scene, used to scale what the network sees | 1 | 0.01 to 100 |
+| `RtNrcFeatureSize` | `smallestResolvableFeatureSize`: the cache's spatial resolution, in world units | 2 | 0.25 to 64 |
+
+**The sweep** (RTX 3080 Ti, level 1, `RtPathTracing = on`, 175 s, frames at 60 s and 110 s
+after the load screen):
+
+* Two reference runs had the cache off. The cache runs used radiance 0.25, 1 and 4 at feature
+  size 2, and feature sizes 0.5 and 8 at radiance 1. One more run used `--rt-view nrc`.
+* **Whole frames tell nothing.** Two references differ by RMS 9.9 (of 255) at 110 s. Most of
+  that is the police light's red / blue / off phase. A tutorial hint also shows in two runs.
+  At 60 s every run differs by about 68, as the scene is still moving.
+* **The lamp-lit doorway and floor** (the right 40% of the frame, below the top 30%), which
+  neither reaches:
+
+  | Run | Mean (of 255) | RMS against reference 1 | Bias |
+  |---|---|---|---|
+  | Reference 2 (cache off) | 60.05 | 1.27 | -0.17 |
+  | Radiance 1, feature 2 (the defaults) | 61.53 | 2.07 | +1.31 |
+  | Radiance 0.25, feature 2 | 61.52 | 2.04 | +1.30 |
+  | Radiance 4, feature 2 | 61.46 | 1.96 | +1.24 |
+  | Radiance 1, feature 0.5 | 61.53 | 2.04 | +1.31 |
+  | Radiance 1, feature 8 | 61.40 | 1.95 | +1.18 |
+
+  Every setting gives the same picture, within 0.13. The cache adds about 1.3 of 255 (2%)
+  over further traced bounces there.
+* **GPU frame time** (Reflex's mean of 64 frames, 4 samples a run):
+  * cache runs: 12.2 to 12.7 ms;
+  * the two references: 10.7 and 12.0 ms.
+  No setting stands out.
+* **The scale the cache sees.** The `--rt-view nrc` frame at 110 s, with its tone map inverted,
+  gives:
+  * the cache's light (its answer times the path's throughput) has a mean of 0.012 and a
+    99th percentile of 0.20;
+  * a third of the pixels have an answer.
+
+  Level 1 is dark, so with radiance 1 the network sees values well below 1. A brighter level
+  may want a lower `RtNrcRadiance`, closer to its own average light. Level 1 cannot show it.
+
+**Result.** The defaults stay at 1 and 2. Nothing measured here favours another value, and a
+default changed without evidence would be a guess. The two settings let a brighter level be
+tuned without a rebuild.
 
 ## Neural Texture Compression (`NeuralTextures`)
 
