@@ -10,7 +10,7 @@
 
 namespace
 {
-    // u0: masks, u1: HUD-less colour, u2 (DEBUG_VIEW): the debug view.
+    // u0: masks, u1: HUD-less colour, u2: UI colour and alpha, u3 (DEBUG_VIEW): the debug view.
     constexpr char kMaskShader[] = R"HLSL(
 cbuffer Constants : register(b0)
 {
@@ -21,8 +21,9 @@ cbuffer Constants : register(b0)
 Texture2D<float4> g_Textures[] : register(t0, space10);
 RWTexture2D<float4> g_Masks : register(u0);
 RWTexture2D<float4> g_HudLess : register(u1);
+RWTexture2D<float4> g_Ui : register(u2);
 #ifdef DEBUG_VIEW
-RWTexture2D<float4> g_View : register(u2);
+RWTexture2D<float4> g_View : register(u3);
 #endif
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -48,6 +49,9 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     g_Masks[p] = float4(hud, arms, max(hud, arms), 1.0);
     g_HudLess[p] = float4(before.rgb, 1.0);
+    // The presented colour everywhere (so that filtering it at another size keeps the HUD's
+    // colour at its edges), alpha 1 on the HUD: frame generation's UI colour and alpha.
+    g_Ui[p] = float4(front.rgb, hud);
 #ifdef DEBUG_VIEW
     const float3 dim = front.rgb * 0.35;
     g_View[p] = float4(lerp(lerp(dim, float3(0.1, 1.0, 0.2), arms * 0.7), float3(1.0, 0.15, 0.1), hud * 0.8), 1.0);
@@ -78,10 +82,13 @@ bool ElementMasks::Ensure(const Rhi::Texture& like)
     td.format = Rhi::Format::R8G8B8A8_UNORM;
     td.name = "Element masks: HUD / arms";
     m_masks = m_device->CreateTexture(td);
+    td.format = Rhi::Format::R16G16B16A16_FLOAT;
+    td.name = "Element masks: UI colour and alpha";
+    m_ui = m_device->CreateTexture(td);
     td.format = like.GetFormat();
     td.name = "Element masks: debug view";
     m_view = m_device->CreateTexture(td);
-    if (m_snapshot == nullptr || m_hudless == nullptr || m_masks == nullptr || m_view == nullptr)
+    if (m_snapshot == nullptr || m_hudless == nullptr || m_masks == nullptr || m_ui == nullptr || m_view == nullptr)
     {
         LOG_GPU(ERROR, "Element masks: the %ux%u textures could not be created; masks off", w, h);
         m_failed = true;
@@ -167,8 +174,9 @@ Rhi::Texture* ElementMasks::EndFrame(uint64_t frame, Rhi::Texture& front, Rhi::T
     bind.constants_size = sizeof(c);
     bind.output = m_masks.get();
     bind.more_outputs[0] = m_hudless.get();
+    bind.more_outputs[1] = m_ui.get();
     if (m_debug)
-        bind.more_outputs[1] = m_view.get();
+        bind.more_outputs[2] = m_view.get();
     m_device->Dispatch(*pipeline, bind, (front.Width() + 7) / 8, (front.Height() + 7) / 8, 1);
     m_built = true;
     if (m_frames++ % 1800 == 0)

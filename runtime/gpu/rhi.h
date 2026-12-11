@@ -324,6 +324,9 @@ namespace Rhi
     struct FrameGenInputs
     {
         Texture* hudless = nullptr;
+        // The HUD's colour and alpha (ElementMasks::UiColourAlpha: the presented picture's
+        // colour, alpha 1 on the HUD), the presented picture's size; nullptr: no HUD this frame.
+        Texture* ui = nullptr;
         Texture* depth = nullptr;
         Texture* motion = nullptr;
         uint32_t render_width = 0, render_height = 0;

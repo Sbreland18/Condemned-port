@@ -10,6 +10,8 @@
 // The UI: every SDK takes the HUD-less colour (the element masks' copy of the frame before the
 // HUD, drawn into a back-buffer-sized texture the way the frame is presented) and finds the UI
 // as where the presented picture differs from it, so the HUD and the overlay are not warped.
+// DLSS also takes the UI's colour and alpha (WantsUi): the HUD from the element masks and the
+// overlay, drawn the same way, which it lays over each generated frame.
 
 #include "rhi.h"
 
@@ -40,10 +42,13 @@ namespace Rhi::D3D12
     // One rendered frame, recorded right before its present. Resources: depth and motion at
     // render size, HUD-less colour at the back buffer's size and format, all in
     // PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE; rect: where the frame is in the back
-    // buffer (the rest is black bars).
+    // buffer (the rest is black bars). ui (WantsUi only): the UI's colour premultiplied by its
+    // alpha, the back buffer's size, DXGI format ui_format, transparent where there is none.
     struct FrameGenFrame
     {
         ID3D12Resource* hudless = nullptr;
+        ID3D12Resource* ui = nullptr;
+        uint32_t ui_format = 0;
         ID3D12Resource* depth = nullptr;
         ID3D12Resource* motion = nullptr;
         uint32_t rect[4] = {}; // left, top, width, height
@@ -65,6 +70,8 @@ namespace Rhi::D3D12
         // Whether CreateSwapChain makes the swap chain (FSR, XeSS); else (DLSS) the device makes
         // it as usual, through Streamline's factory proxy.
         virtual bool OwnsSwapChain() const { return true; }
+        // Whether Frame takes the UI's colour and alpha (FrameGenFrame::ui).
+        virtual bool WantsUi() const { return false; }
         // Makes the swap chain the device presents through (the SDK's). False (logged) if the
         // SDK refuses.
         virtual bool CreateSwapChain(const FrameGenSwapChainDesc& desc, IDXGISwapChain4** out) = 0;

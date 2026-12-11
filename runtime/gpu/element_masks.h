@@ -5,6 +5,8 @@
 //                              (Streamline's kBufferTypeHUDLessColor, tagged at the swap)
 //   masks            R8G8B8A8  r: HUD (1 where the HUD changed the picture), g: first-person
 //                              arms and weapon, b: either, a: 1
+//   UI colour+alpha  RGBA16F   the presented frame's colour, alpha the HUD mask (DLSS Frame
+//                              Generation's kBufferTypeUIColorAndAlpha, d3d12_device.cpp)
 // for frame generation and the DLSS 5 slot (dlss5_slot.h), and the debug view
 // `--scene-view masks` (the frame dimmed, the HUD red, the arms green).
 //
@@ -46,6 +48,7 @@ public:
     // Of the last frame built (nullptr before the first).
     Rhi::Texture* HudLessColour() const { return m_built ? m_hudless.get() : nullptr; }
     Rhi::Texture* Masks() const { return m_built ? m_masks.get() : nullptr; }
+    Rhi::Texture* UiColourAlpha() const { return m_built ? m_ui.get() : nullptr; }
 
 private:
     bool Ensure(const Rhi::Texture& like);
@@ -56,7 +59,7 @@ private:
     bool m_built = false;
     std::unique_ptr<Rhi::ComputePipeline> m_pipeline, m_debug_pipeline;
     std::unique_ptr<Rhi::Texture> m_snapshot; // the tiles' rectangles copied before their HUD
-    std::unique_ptr<Rhi::Texture> m_hudless, m_masks, m_view;
+    std::unique_ptr<Rhi::Texture> m_hudless, m_masks, m_ui, m_view;
     std::vector<Rhi::Rect> m_rects; // this frame's copied rectangles (at most kMaxRects)
     static constexpr size_t kMaxRects = 8;
     uint32_t m_late_post = 0;       // post-processing draws after a tile's HUD began (logged)

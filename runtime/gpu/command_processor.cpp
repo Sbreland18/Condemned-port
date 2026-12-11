@@ -417,6 +417,7 @@ void CommandProcessor::SetFrameGenerationInputs(uint64_t swap_index, bool debug_
     }
     Rhi::FrameGenInputs in;
     in.hudless = hudless;
+    in.ui = m_masks.UiColourAlpha();
     in.depth = m_scene.DeviceDepth();
     in.motion = m_scene.MotionVectors();
     in.render_width = in.depth->Width();

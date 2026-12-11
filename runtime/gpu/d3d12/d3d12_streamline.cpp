@@ -793,13 +793,14 @@ namespace
             if (factor != m_factor)
             {
                 m_factor = factor;
-                m_factor_changed = true;
+                m_options_changed = true;
                 LOG_GPU(INFO, "DLSS Frame Generation: %ux (%u generated per rendered frame) from the next 3D frame", m_factor,
                         m_factor - 1);
             }
             return true;
         }
         bool OwnsSwapChain() const override { return false; }
+        bool WantsUi() const override { return true; }
         bool CreateSwapChain(const Rhi::D3D12::FrameGenSwapChainDesc& desc, IDXGISwapChain4** out) override
         {
             (void)desc, (void)out; // VERIFIED_NOOP: OwnsSwapChain is false; the device makes it through Streamline's factory proxy
@@ -828,19 +829,34 @@ namespace
                 sl::Resource motion(sl::ResourceType::eTex2d, frame->motion, read);
                 sl::Resource hudless(sl::ResourceType::eTex2d, frame->hudless, read);
                 sl::Resource back(sl::ResourceType::eTex2d, nullptr, 0);
+                // The UI's colour and alpha (premultiplied): the HUD and the overlay, which DLSS-G
+                // lays over each generated frame (DLSSGOptions::enableUserInterfaceRecomposition).
+                sl::Resource ui(sl::ResourceType::eTex2d, frame->ui, read);
                 const sl::Extent area{frame->rect[1], frame->rect[0], frame->rect[2], frame->rect[3]};
+                const sl::Extent whole{0, 0, frame->back_width, frame->back_height};
                 constexpr auto valid = sl::ResourceLifecycle::eValidUntilPresent;
                 const sl::ResourceTag tags[] = {
                     sl::ResourceTag(&depth, sl::kBufferTypeDepth, valid),
                     sl::ResourceTag(&motion, sl::kBufferTypeMotionVectors, valid),
                     sl::ResourceTag(&hudless, sl::kBufferTypeHUDLessColor, valid, &area),
                     sl::ResourceTag(&back, sl::kBufferTypeBackbuffer, valid, &area),
+                    sl::ResourceTag(&ui, sl::kBufferTypeUIColorAndAlpha, valid, &whole),
                 };
-                if (const sl::Result r = m_s.set_tags(*token, m_viewport, tags, uint32_t(std::size(tags)), reinterpret_cast<sl::CommandBuffer*>(list));
+                const uint32_t count = frame->ui != nullptr ? uint32_t(std::size(tags)) : uint32_t(std::size(tags)) - 1;
+                if (const sl::Result r = m_s.set_tags(*token, m_viewport, tags, count, reinterpret_cast<sl::CommandBuffer*>(list));
                     r != sl::Result::eOk)
                     return Fail("slSetTagForFrame", r);
+                const bool ui_on = frame->ui != nullptr;
+                if (ui_on != m_ui)
+                {
+                    m_ui = ui_on;
+                    m_ui_format = frame->ui_format;
+                    m_options_changed = true; // the options again, with the UI recomposition on or off
+                    LOG_GPU(INFO, "DLSS Frame Generation: UI colour and alpha %s", m_ui ? "given (the HUD and the overlay laid over generated frames)"
+                                                                                       : "not given");
+                }
             }
-            if (enabled != m_enabled || (enabled && m_factor_changed))
+            if (enabled != m_enabled || (enabled && m_options_changed))
             {
                 sl::DLSSGOptions options{};
                 options.mode = enabled ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
@@ -852,12 +868,17 @@ namespace
                     options.mvecDepthHeight = frame->inputs->render_height;
                     options.colorWidth = frame->back_width;
                     options.colorHeight = frame->back_height;
+                    if (m_ui)
+                    {
+                        options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
+                        options.uiBufferFormat = m_ui_format;
+                    }
                 }
                 if (const sl::Result r = m_s.dlssg_set_options(m_viewport, options); r != sl::Result::eOk)
                     return Fail("slDLSSGSetOptions", r);
                 m_enabled = enabled;
                 if (enabled)
-                    m_factor_changed = false;
+                    m_options_changed = false;
             }
             if (enabled && m_frames++ == 0)
                 LOG_GPU(INFO, "DLSS Frame Generation: first frame with inputs (VdSwap #%llu)",
@@ -916,7 +937,9 @@ namespace
         sl::ViewportHandle m_viewport{uint32_t(0)};
         std::string m_name;
         bool m_enabled = false;
-        bool m_factor_changed = false; // SetFactor: options to send with the next frame with inputs
+        bool m_options_changed = false; // SetFactor, the UI: options to send with the next frame with inputs
+        bool m_ui = false;             // the UI colour and alpha is tagged (recomposition on)
+        uint32_t m_ui_format = 0;      // its DXGI format
         uint64_t m_frames = 0;
         uint64_t m_displayed = 0; // frames presented (rendered + generated) since TakeDisplayed
         bool m_state_ok = false;  // slDLSSGGetState answered at the last present

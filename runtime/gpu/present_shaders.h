@@ -110,6 +110,20 @@ float4 main(V i) : SV_Target
 }
 )HLSL";
 
+// Frame generation's UI colour and alpha (DLSS Frame Generation's kBufferTypeUIColorAndAlpha):
+// the source's colour drawn as the picture is (the SDR or HDR10 blit above, included before
+// this with its main renamed PresentMain, so the HUD matches the presented frame), premultiplied
+// by the source's alpha (the HUD mask, filtered to the back buffer's size).
+inline constexpr char kUiPixel[] = R"HLSL(
+float4 main(V i) : SV_Target
+{
+    const float a = g_Textures[g_Texture].Sample(g_Samplers[g_Sampler], i.uv).a;
+    if (a <= 0.0)
+        return 0.0;
+    return float4(PresentMain(i).rgb * a, a);
+}
+)HLSL";
+
 // The overlay (Dear ImGui, drawn into a transparent R8G8B8A8 target: colour premultiplied
 // by coverage) blended over the presented picture. HDR10: its colours at paper white, like
 // the picture's SDR white, without the highlight expansion.

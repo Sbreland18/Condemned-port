@@ -52,6 +52,10 @@ namespace
     // Presents queued ahead of the display (frame pacing, below: Wait for a present slot).
     constexpr uint32_t kMaxFrameLatency = 2;
     constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // Frame generation's UI colour and alpha: 16-bit alpha (Streamline asks for more than the
+    // HDR10 back buffer's 2 bits), the colour encoded as the back buffer's.
+    constexpr Rhi::Format kFrameGenUiFormat = Rhi::Format::R16G16B16A16_FLOAT;
+    constexpr DXGI_FORMAT kFrameGenUiDxgiFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
     constexpr uint64_t kUploadRingSize = 64ull << 20;   // per frame in flight
     constexpr uint32_t kDepthStencilViewCount = 64;
     constexpr uint32_t kShaderViewCount = 65536;        // bindless texture views
@@ -806,6 +810,8 @@ namespace
                         m_list->DrawInstanced(3, 1, 0, 0);
                     }
                     constexpr D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    if (m_framegen->WantsUi())
+                        RecordFrameGenUi(in, vp, blit_constants, blit_size, frame);
                     Use(target, read);
                     Use(depth, read);
                     Use(motion, read);
@@ -829,6 +835,66 @@ namespace
             }
             BindRootState();
             m_fg_inputs_set = false;
+        }
+
+        // The UI's colour and alpha for the SDK (FrameGenBackend::WantsUi), at the back buffer's
+        // size: cleared to transparent, the HUD (in.ui: the presented colour, alpha the HUD mask)
+        // drawn where the picture is and as it is (m_ui_blit), then this frame's overlay.
+        void RecordFrameGenUi(const Rhi::FrameGenInputs& in, const D3D12_VIEWPORT& vp, const void* blit_constants, uint32_t blit_size,
+                              Rhi::D3D12::FrameGenFrame& frame)
+        {
+            PIXScopedEvent event(m_list.Get(), "Frame generation: UI colour and alpha");
+            if (m_fg_ui == nullptr || m_fg_ui->Width() != m_width || m_fg_ui->Height() != m_height)
+            {
+                Rhi::TextureDesc td;
+                td.width = m_width;
+                td.height = m_height;
+                td.format = kFrameGenUiFormat;
+                td.render_target = true;
+                td.name = "Frame generation: UI colour and alpha";
+                m_fg_ui = CreateTexture(td);
+                if (m_fg_ui == nullptr)
+                    return;
+            }
+            auto& target = static_cast<D3D12Texture&>(*m_fg_ui);
+            Use(target, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            // The sources' views (each in a shader-readable state from here), before the barriers.
+            const bool overlay = m_overlay_drawn && m_overlay_target != nullptr;
+            const uint32_t ui_texture = in.ui != nullptr ? TextureIndex(*in.ui, Rhi::Swizzle{}) : 0;
+            const uint32_t overlay_texture = overlay ? TextureIndex(*m_overlay_target, Rhi::Swizzle{}) : 0;
+            TransitionPending();
+            const D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(uint32_t(target.rtv));
+            const float clear[4] = {0, 0, 0, 0};
+            m_list->ClearRenderTargetView(rtv, clear, 0, nullptr);
+            m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            const D3D12_RECT sc{0, 0, LONG(m_width), LONG(m_height)};
+            m_list->RSSetScissorRects(1, &sc);
+            if (in.ui != nullptr)
+            {
+                std::vector<uint8_t> constants(static_cast<const uint8_t*>(blit_constants), static_cast<const uint8_t*>(blit_constants) + blit_size);
+                std::memcpy(constants.data(), &ui_texture, sizeof(ui_texture));
+                m_list->RSSetViewports(1, &vp);
+                m_list->SetPipelineState(m_ui_blit.Get());
+                SetConstants(Rhi::ConstantBlock::Shared, constants.data(), blit_size);
+                m_list->DrawInstanced(3, 1, 0, 0);
+            }
+            if (overlay)
+            {
+                const struct
+                {
+                    uint32_t texture, sampler;
+                    float paper_white, peak;
+                } constants{overlay_texture, 0 /* point clamp */, m_paper_white, m_peak};
+                const D3D12_VIEWPORT full{0.0f, 0.0f, float(m_width), float(m_height), 0.0f, 1.0f};
+                m_list->RSSetViewports(1, &full);
+                m_list->SetPipelineState(m_ui_overlay_blit.Get());
+                SetConstants(Rhi::ConstantBlock::Shared, &constants, sizeof(constants));
+                m_list->DrawInstanced(3, 1, 0, 0);
+            }
+            Use(target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            frame.ui = target.resource.Get();
+            frame.ui_format = uint32_t(kFrameGenUiDxgiFormat);
         }
 
         // Present markers: Reflex / PC Latency through Streamline, or XeLL while XeSS frame
@@ -1395,6 +1461,7 @@ namespace
                     m_list->DrawInstanced(3, 1, 0, 0);
                     fg_vp = vp;
                 }
+                m_overlay_drawn = false;
                 if (m_overlay_data != nullptr && m_overlay_data->CmdListsCount > 0)
                     DrawOverlay(rtv);
                 m_overlay_data = nullptr;
@@ -4445,6 +4512,7 @@ namespace
             m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             SetConstants(Rhi::ConstantBlock::Shared, &constants, sizeof(constants));
             m_list->DrawInstanced(3, 1, 0, 0);
+            m_overlay_drawn = true;
         }
 
         bool CreateBlitPipeline()
@@ -4465,6 +4533,33 @@ namespace
             if (pipeline == nullptr)
                 return false;
             m_blit = static_cast<D3D12Pipeline&>(*pipeline).state;
+            // Frame generation's UI colour and alpha (RecordFrameGeneration): the HUD drawn as
+            // the picture is, premultiplied by its mask, then the overlay blended over it with
+            // the alpha kept (premultiplied: a + dst.a (1 - a)).
+            std::vector<uint8_t> ui_ps, overlay_ps;
+            const std::string present_pixel = m_hdr ? std::string(kPq) + kBlitPixelHdr : std::string(kBlitPixel);
+            if (!Rhi::CompileD3D12Shader(std::string(kBlitCommon) + "#define main PresentMain\n" + present_pixel + "#undef main\n" + kUiPixel,
+                                         true, ui_ps, error) ||
+                !Rhi::CompileD3D12Shader(std::string(kBlitCommon) + (m_hdr ? std::string(kPq) + kOverlayPixelHdr : std::string(kOverlayPixel)),
+                                         true, overlay_ps, error))
+            {
+                LOG_GPU(ERROR, "D3D12: frame generation UI shader compilation failed: %s", error.c_str());
+                return false;
+            }
+            pd.pixel_shader = &ui_ps;
+            pd.color_format = kFrameGenUiFormat;
+            auto ui = CreatePipeline(pd);
+            pd.pixel_shader = &overlay_ps;
+            pd.blend = true;
+            pd.src = Rhi::BlendFactor::SrcAlpha;
+            pd.dst = Rhi::BlendFactor::InvSrcAlpha;
+            pd.src_alpha = Rhi::BlendFactor::One;
+            pd.dst_alpha = Rhi::BlendFactor::InvSrcAlpha;
+            auto ui_overlay = CreatePipeline(pd);
+            if (ui == nullptr || ui_overlay == nullptr)
+                return false;
+            m_ui_blit = static_cast<D3D12Pipeline&>(*ui).state;
+            m_ui_overlay_blit = static_cast<D3D12Pipeline&>(*ui_overlay).state;
             return true;
         }
 
@@ -4800,6 +4895,9 @@ namespace
         ImDrawData* m_overlay_data = nullptr;
         std::unique_ptr<Rhi::Texture> m_overlay_target;
         ComPtr<ID3D12PipelineState> m_overlay_blit;
+        ComPtr<ID3D12PipelineState> m_ui_blit, m_ui_overlay_blit; // frame generation's UI colour and alpha
+        std::unique_ptr<Rhi::Texture> m_fg_ui;
+        bool m_overlay_drawn = false; // this frame's overlay is in m_overlay_target
         ComPtr<IDXGIAdapter3> m_adapter3; // video memory queries
         std::atomic<uint64_t> m_latency_frame{0}; // the frame of the last RenderSubmitEnd: the one presented next
         std::unique_ptr<Rhi::D3D12::AntiLag> m_antilag; // AMD Anti-Lag 2, on AMD GPUs whose driver has it
@@ -4855,5 +4953,9 @@ bool Rhi::CompileD3D12PresentShaders(std::string& error)
            Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kBlitPixel, true, bytecode, error) &&
            Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kPq + kBlitPixelHdr, true, bytecode, error) &&
            Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kOverlayPixel, true, bytecode, error) &&
-           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kPq + kOverlayPixelHdr, true, bytecode, error);
+           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + kPq + kOverlayPixelHdr, true, bytecode, error) &&
+           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + "#define main PresentMain\n" + kBlitPixel + "#undef main\n" + kUiPixel, true,
+                                   bytecode, error) &&
+           Rhi::CompileD3D12Shader(std::string(kBlitCommon) + "#define main PresentMain\n" + kPq + kBlitPixelHdr + "#undef main\n" + kUiPixel,
+                                   true, bytecode, error);
 }
