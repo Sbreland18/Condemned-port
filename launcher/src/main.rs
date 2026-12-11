@@ -4,11 +4,16 @@
 //!   --step N          open on intake step N (1-3)
 //!   --about           open with the About screen showing
 //!   --high-contrast   start in High Contrast
+//!   --verify-path P   pick the copy at P in step 2 and check it at start
 //!   --snapshot FILE   write the window to FILE (.bmp) after a moment, then quit
+//!   --snapshot-after MS   how long that moment is (1500 ms)
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod diag;
+mod evidence;
+mod manifest;
+mod step2;
 
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -76,6 +81,12 @@ fn main() -> Result<(), slint::PlatformError> {
     app.set_about_open(args.iter().any(|a| a == "--about"));
     app.global::<Theme>().set_high_contrast(args.iter().any(|a| a == "--high-contrast"));
 
+    let data_dir = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("CondemnedLauncher");
+    let step2 = step2::install(&app, data_dir);
+    if let Some(path) = arg_value("--verify-path") {
+        step2::pick(&app, &step2, path.into());
+    }
+
     let weak = app.as_weak();
     app.on_refresh_diagnostic(move || {
         if let Some(app) = weak.upgrade() {
@@ -131,7 +142,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let snapshot_timer = Timer::default();
     if let Some(path) = arg_value("--snapshot") {
         let weak = app.as_weak();
-        snapshot_timer.start(TimerMode::SingleShot, Duration::from_millis(1500), move || {
+        snapshot_timer.start(TimerMode::SingleShot, Duration::from_millis(arg_value("--snapshot-after").and_then(|v| v.parse().ok()).unwrap_or(1500)), move || {
             if let Some(app) = weak.upgrade() {
                 match app.window().take_snapshot() {
                     Ok(shot) => {

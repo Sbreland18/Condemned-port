@@ -10,6 +10,12 @@ export struct DiagRow {
     level: int,
 }
 
+export struct EvidenceItem {
+    kind: string,
+    path: string,
+    size: string,
+}
+
 export global Theme {
     in-out property <bool> high-contrast: false;
     in-out property <bool> reduced-motion: false;
@@ -72,7 +78,7 @@ component DiagLine inherits Rectangle {
             }
         }
         Text {
-            width: 210px;
+            width: 290px;
             text: entry.label;
             font-family: Theme.head;
             font-size: 14px;
@@ -99,6 +105,40 @@ component Placeholder inherits VerticalLayout {
     Rectangle { }
 }
 
+component ProgressStrip inherits Rectangle {
+    in property <float> progress;
+    height: 10px;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.line;
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        height: parent.height - 2px;
+        width: (parent.width - 2px) * Math.clamp(root.progress, 0, 1);
+        background: Theme.amber;
+    }
+}
+
+component EvidenceLine inherits Rectangle {
+    in property <EvidenceItem> item;
+    in property <bool> selected;
+    callback clicked;
+    height: 46px;
+    background: selected ? Theme.panel : touch.has-hover ? #ffffff08 : transparent;
+    border-width: 1px;
+    border-color: selected ? Theme.cyan : Theme.line;
+    touch := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 14px;
+        Text { width: 130px; text: item.kind; font-size: 14px; font-weight: 600; color: selected ? Theme.cyan : Theme.text; vertical-alignment: center; }
+        Text { text: item.path; font-family: Theme.mono; font-size: 13px; color: Theme.text; vertical-alignment: center; overflow: elide; }
+        Text { width: 80px; text: item.size; font-family: Theme.mono; font-size: 13px; color: Theme.dim; vertical-alignment: center; horizontal-alignment: right; }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Condemned: Launcher";
     preferred-width: 1120px;
@@ -120,6 +160,23 @@ export component AppWindow inherits Window {
     in-out property <int> step: 0;
     in-out property <bool> about-open: false;
     callback refresh-diagnostic();
+
+    // Step 2
+    in property <[EvidenceItem]> evidence;
+    in-out property <int> selected-evidence: -1;
+    in property <bool> scanning;
+    in property <bool> verifying;
+    in property <float> verify-progress;
+    in property <string> verify-status;
+    in property <int> verify-level: -1;
+    in property <[DiagRow]> verify-rows;
+    in property <string> disk-text;
+    in property <int> disk-level;
+    callback scan();
+    callback browse-folder();
+    callback browse-file();
+    callback verify(int);
+    callback cancel-verify();
 
     // Keyboard: Left/Right or 1-3 pick a step, F1 the About screen, Esc closes it, F5 re-checks.
     // A controller's D-pad and buttons reach the same functions from Rust (main.rs).
@@ -221,10 +278,67 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if root.step == 1: Placeholder {
+                    if root.step == 1: VerticalLayout {
                         padding: 26px;
-                        heading: "LOCATE EVIDENCE";
-                        body: "Finding and checking your own copy of the game (GOD package, ISO or extracted folder) arrives in milestone M2. Nothing is downloaded: the launcher only ever works on the copy you own.";
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "LOCATE EVIDENCE"; font-size: 26px; font-weight: 700; letter-spacing: 2px; color: Theme.text; }
+                            Rectangle { }
+                            Button { text: root.scanning ? "Scanning..." : "Scan again"; enabled: !root.scanning && !root.verifying; clicked => { root.scan(); } }
+                            Button { text: "Browse folder"; enabled: !root.verifying; clicked => { root.browse-folder(); } }
+                            Button { text: "Browse .iso"; enabled: !root.verifying; clicked => { root.browse-file(); } }
+                        }
+                        Text {
+                            text: "Your own copy of Condemned: its Games on Demand package (534507D2), a disc image (.iso), or the extracted files with default.xex. Downloads, Desktop and Documents are searched; it is only read, never changed or sent anywhere.";
+                            font-family: Theme.mono; font-size: 12px; color: Theme.dim; wrap: word-wrap;
+                        }
+                        if root.evidence.length == 0: Rectangle {
+                            height: 46px;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            Text {
+                                text: root.scanning ? "Searching Downloads, Desktop and Documents..." : "No copy found. Use Browse to point at it.";
+                                font-family: Theme.mono; font-size: 13px; color: Theme.dim;
+                            }
+                        }
+                        for item[i] in root.evidence: EvidenceLine {
+                            item: item;
+                            selected: root.selected-evidence == i;
+                            clicked => { if (!root.verifying) { root.selected-evidence = i; root.verify(i); } }
+                        }
+                        Rectangle {
+                            height: 66px;
+                            background: Theme.panel;
+                            border-width: 1px;
+                            border-color: root.verify-level == 0 ? Theme.cyan : root.verify-level == 2 ? Theme.crimson : Theme.line;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: "EVIDENCE VERIFICATION";
+                                        font-size: 13px; font-weight: 700; letter-spacing: 1px;
+                                        color: root.verify-level == 0 ? Theme.cyan : root.verify-level == 2 ? Theme.crimson : Theme.amber;
+                                    }
+                                    Text { text: root.verify-status; font-family: Theme.mono; font-size: 13px; color: Theme.text; overflow: elide; }
+                                    Rectangle { }
+                                    if root.verifying: Button { text: "Cancel"; clicked => { root.cancel-verify(); } }
+                                }
+                                ProgressStrip { progress: root.verify-progress; }
+                            }
+                        }
+                        ScrollView {
+                            VerticalLayout {
+                                for row in root.verify-rows: DiagLine { entry: row; height: 22px; }
+                            }
+                        }
+                        Text {
+                            text: root.disk-text;
+                            font-family: Theme.mono; font-size: 12px;
+                            color: root.disk-level == 0 ? Theme.dim : root.disk-level == 1 ? Theme.amber : Theme.crimson;
+                        }
                     }
                     if root.step == 2: Placeholder {
                         padding: 26px;

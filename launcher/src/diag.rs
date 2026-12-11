@@ -116,9 +116,14 @@ pub fn run() -> Report {
     Report { rows, tier_title, tier_body, tier_level }
 }
 
-/// Connected controllers: (count, first slot's buttons).
+/// Connected controllers and their buttons.
 pub fn controllers() -> Vec<platform::Pad> {
     platform::pads()
+}
+
+/// Free bytes on the drive holding `path` (None if it cannot be told).
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    platform::free_space(path)
 }
 
 #[cfg(windows)]
@@ -224,6 +229,20 @@ mod platform {
         (format!("{name} {display} (build {build})"), build >= 18363)
     }
 
+    pub fn free_space(path: &std::path::Path) -> Option<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        // The nearest folder that exists (the install folder may not be made yet).
+        let mut at = path;
+        while !at.exists() {
+            at = at.parent()?;
+        }
+        let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None) }.ok()?;
+        Some(free)
+    }
+
     pub struct Pad {
         pub slot: u32,
         pub buttons: u16,
@@ -257,5 +276,8 @@ mod platform {
     }
     pub fn pads() -> Vec<Pad> {
         Vec::new()
+    }
+    pub fn free_space(_: &std::path::Path) -> Option<u64> {
+        None
     }
 }

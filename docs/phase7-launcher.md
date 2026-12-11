@@ -99,3 +99,63 @@ is `launcher/src/diag.rs`.
 * feature level 12_2, shader model 6.8 (Windows's runtime), DXR 1.2;
 * tier 2, ray traced, which matches the game's log;
 * the About screen, High Contrast, and step 2.
+
+## M2: Locate Evidence (done)
+
+The reading and checking live in `launcher/src/evidence.rs`. The page's wiring is
+`launcher/src/step2.rs`, and the list of files is `launcher/src/manifest.rs`.
+
+**The manifest.** It holds the 27 files of the game partition, each with its path, size and
+SHA-256: 3,633,799,676 bytes in all, as docs/phase0.md records, with `default.xex` at
+9D2DBD7A... These are facts only; no game data is in the repository.
+
+**Three kinds of copy are read in place.** Nothing is converted, copied or written:
+
+* **GOD package.** `534507D2\00007000\<header>` with `<header>.data\Data0000...`. Its data
+  files are read as one image: 0xCC000-byte runs after the first 0x2000 bytes, with every
+  0x1000-byte hash block skipped. This is the layout `tools/god2iso.py` writes out. The header's
+  sector-offset flag is honoured; it is clear for this package.
+* **Disc image (`.iso`).** The GDF game partition is looked for in four places: at the start
+  (god2iso's image), or where XGD2, XGD1 and XGD3 discs put it.
+* **Extracted folder.** A folder with `default.xex`.
+
+**Finding it.** The search covers Downloads, Desktop and Documents, plus OneDrive's Desktop and
+Documents, five levels deep. It runs on a worker thread at start and again on Scan again. It
+lists:
+
+* `534507D2` folders;
+* `.iso` files of 1 GB or more;
+* folders whose `default.xex` has Condemned's size. Another game's extracted folder is left
+  out, but Browse accepts anything.
+
+Browse folder / Browse .iso can point at the 534507D2 folder, its `00007000`, the header,
+the `.data` folder, an image or a folder.
+
+**The check:**
+
+* `default.xex` comes first. A different game, or a different version, is refused at once.
+* Then every file: it must be present, the right size, and have the right SHA-256.
+* An amber progress bar shows the file being read, and the check can be cancelled.
+* Each file gets its own line, and the result is either "all 27 files match" or how many
+  do not.
+
+**Disk space.** The page shows the free space on the build drive
+(`%LOCALAPPDATA%\CondemnedLauncher` until M3 sets the folder) against 12 GB. M4 will refine
+that figure from a measured build.
+
+**Verified:**
+
+* `cargo test --release` passes 7 tests:
+  * the manifest against phase0's totals;
+  * GOD runs skip the hash blocks;
+  * the GOD layout is found from any of its folders;
+  * a small `.iso` is not a game;
+  * a wrong `default.xex` is refused at once, and the search leaves out another game's folder;
+  * with `CONDEMNED_DUMP_DIR=source`, the owner's GOD package, god2iso's image and the
+    extracted folder all pass, at 2.2 to 2.7 s each (the files were in Windows's cache).
+* Snapshots: `--verify-path` with the image shows all 27 files matching, and a non-game
+  `.iso` is refused with "no Xbox 360 game partition found".
+* `cargo build --release` gives no warnings.
+
+M4 will read the game files straight from the GOD package or the image, so there is no ISO
+or extract step on disk unless the player wants one.
