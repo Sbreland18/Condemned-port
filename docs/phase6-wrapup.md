@@ -62,8 +62,8 @@ On Windows, RTX 3080 Ti, scratch save and config folders, New Game into the leve
   the RT denoiser option says it is unavailable.
 - **HDR on Linux.** The display query is a stub that reports no display, so HDR requests
   present SDR (logged once).
-- **A real 16:10 picture.** The Deck preset keeps the game's 16:9 picture with bars; a taller
-  picture needs the game's vertical field of view and HUD layout changed and checked in game.
+- ~~**A real 16:10 picture.**~~ Done later: 1280x800 with the same horizontal view, menus
+  centred (docs/open-items.md, "True 16:10").
 - **D3D12-only features:** DirectStorage (mods load with ordinary reads on Vulkan) and FSR Ray
   Regeneration.
 - **Reflex with VSync on** waits longer on Vulkan (27.7 ms against 16.6 ms on D3D12): FIFO

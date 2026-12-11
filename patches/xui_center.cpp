@@ -17,6 +17,9 @@
 // found from the handle with sub_82C8CE08(handle, class key at 0x832156B0), as
 // XuiElementSetBounds does.
 //
+// At 16:10 (1280 x 800) the canvas is taller instead: a 1280 x 720 scene is moved down by
+// (back buffer height - 720) / 2 the same way, so menus sit in the middle, not at the top.
+//
 // The same hook tells patches/xui_pc_settings.cpp about every new scene (its PC Settings page).
 //
 // Larger subtitles (graphics.ini SubtitleSize): when the title creates HUDScene.xur, the file
@@ -32,6 +35,7 @@
 
 #include <ppc_recomp_shared.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <string>
@@ -43,7 +47,7 @@ extern "C" void __imp__sub_82C8DDF8(PPCContext& ctx, uint8_t* base);
 namespace
 {
     constexpr uint32_t kElementClassKey = 0x832156B0; // u32: the XuiElement class key
-    constexpr float kAuthoredWidth = 1280.0f;
+    constexpr float kAuthoredWidth = 1280.0f, kAuthoredHeight = 720.0f;
 
     std::string FileName(uint32_t address, uint8_t* base)
     {
@@ -105,8 +109,8 @@ PPC_FUNC(sub_82C92B40)
             PhotoModeHudScene(PPC_LOAD_U32(out));
         ctx.r3.u64 = result;
     }
-    const unsigned width = Port::Config::Get().render_width;
-    if (int32_t(ctx.r3.u32) < 0 || out == 0 || width <= unsigned(kAuthoredWidth))
+    const unsigned width = Port::Config::Get().render_width, height = Port::Config::Get().render_height;
+    if (int32_t(ctx.r3.u32) < 0 || out == 0 || (width <= unsigned(kAuthoredWidth) && height <= unsigned(kAuthoredHeight)))
         return;
     const uint32_t scene = PPC_LOAD_U32(out);
     const std::string name = FileName(file, base);
@@ -122,7 +126,7 @@ PPC_FUNC(sub_82C92B40)
     c.r4.u64 = PPC_LOAD_U32(kElementClassKey);
     __imp__sub_82C8CE08(c, base);
     const uint32_t element = c.r3.u32;
-    if (element == 0 || LoadFloat(element + 12, base) != kAuthoredWidth)
+    if (element == 0 || LoadFloat(element + 12, base) != kAuthoredWidth || (height > unsigned(kAuthoredHeight) && LoadFloat(element + 16, base) != kAuthoredHeight))
     {
         LOG_PATCH(INFO, "XUI scene %s left in place: element %08X, %.0f x %.0f at (%.0f, %.0f), scale (%.3f, %.3f)", name.c_str(),
                   element, element ? double(LoadFloat(element + 12, base)) : 0.0, element ? double(LoadFloat(element + 16, base)) : 0.0,
@@ -130,18 +134,19 @@ PPC_FUNC(sub_82C92B40)
                   element ? double(LoadFloat(element + 56, base)) : 0.0, element ? double(LoadFloat(element + 60, base)) : 0.0);
         return;
     }
-    const float dx = (float(width) - kAuthoredWidth) * 0.5f;
+    const float dx = std::max(0.0f, (float(width) - kAuthoredWidth) * 0.5f);
+    const float dy = std::max(0.0f, (float(height) - kAuthoredHeight) * 0.5f);
     // The vector on the guest stack below the caller's frame (free once the call returned).
     c.r1.u64 = sp - 128;
     const uint32_t vec = c.r1.u32 + 80;
     StoreFloat(vec + 0, LoadFloat(element + 44, base) + dx, base);
-    StoreFloat(vec + 4, LoadFloat(element + 48, base), base);
+    StoreFloat(vec + 4, LoadFloat(element + 48, base) + dy, base);
     StoreFloat(vec + 8, LoadFloat(element + 52, base), base);
     c.r3.u64 = scene;
     c.r4.u64 = vec;
     __imp__sub_82C8DDF8(c, base);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 40)
-        LOG_PATCH(INFO, "XUI scene %s centred: x %+.0f (handle %08X, result %08X)", name.c_str(), double(dx), scene, c.r3.u32);
+        LOG_PATCH(INFO, "XUI scene %s centred: x %+.0f, y %+.0f (handle %08X, result %08X)", name.c_str(), double(dx), double(dy), scene, c.r3.u32);
     ctx.r3.u64 = result;
 }

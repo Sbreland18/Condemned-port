@@ -1100,11 +1100,14 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     // target then holds the whole scene, slightly squeezed, which a blur does not show.
     constexpr uint64_t kBloomDownsampleVs = 0x5260FB3AEDA898C7ull, kBloomCompositeVs = 0x098CE098D0C98C0Aull;
     constexpr uint32_t kFloat1280 = 0x44A00000u, kFloat720 = 0x44340000u;
-    if ((m_vs == kBloomDownsampleVs || m_vs == kBloomCompositeVs) && RenderWidth() != 1280 &&
-        vs_constants[255 * 4] == kFloat1280 && vs_constants[255 * 4 + 1] == kFloat720 && RenderHeight() == 720)
+    // The same holds for the height at 16:10 (1280x800): (1280, 720) becomes the back buffer's
+    // size in both.
+    if ((m_vs == kBloomDownsampleVs || m_vs == kBloomCompositeVs) && (RenderWidth() != 1280 || RenderHeight() != 720) &&
+        vs_constants[255 * 4] == kFloat1280 && vs_constants[255 * 4 + 1] == kFloat720)
     {
-        const float w = float(RenderWidth());
+        const float w = float(RenderWidth()), h = float(RenderHeight());
         memcpy(&vs_constants[255 * 4], &w, 4);
+        memcpy(&vs_constants[255 * 4 + 1], &h, 4);
     }
 
     // Per-object motion: this scene draw's previous-frame constants, or its own when it has

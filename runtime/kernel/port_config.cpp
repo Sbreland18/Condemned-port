@@ -48,8 +48,9 @@ VSync = on
 # the game falls back to d3d12, logged). Applied at the next start.
 Backend = d3d12
 
-# Picture aspect ratio: auto (the desktop display's), 16:9, 21:9, 32:9 or W:H. Wider than 16:9
-# shows more to the sides (Hor+); 16:9 and narrower keep the original 1280x720 picture.
+# Picture aspect ratio: auto (the desktop display's), 16:9, 16:10, 21:9, 32:9 or W:H. Wider than
+# 16:9 shows more to the sides (Hor+); 16:10 (Steam Deck) shows more above and below with the
+# same width of view (1280x800); narrower than 16:10 is kept at 16:10.
 AspectRatio = auto
 
 # HDR10 output when Windows HDR is on for the game's display (off: always SDR). The game's
@@ -209,8 +210,8 @@ SubtitleSize = normal
 # writes the settings it stands for into this file once, for the Steam Deck's 1280x800 (16:10)
 # screen: Backend = vulkan, Borderless = on, AspectRatio = auto, VSync = on, FrameRateLimit = 60,
 # Upscaler = fsr, UpscalerMode = quality, DynamicResolution = 60, the ray-traced effects off,
-# PerformanceOverlay = off. Each can still be changed afterwards. The picture stays 1280x720 on a
-# 16:10 screen (AspectRatio, above).
+# PerformanceOverlay = off. Each can still be changed afterwards. On the Deck's 16:10 screen
+# AspectRatio = auto gives a 1280x800 picture with the same width of view (above).
 Preset = auto
 )";
 
@@ -843,12 +844,23 @@ Preset = auto
         const bool from_display = aspect <= 0.0f;
         if (from_display)
             aspect = display_width > 0 && display_height > 0 ? float(display_width) / float(display_height) : 16.0f / 9.0f;
-        const float clamped = std::clamp(aspect, 16.0f / 9.0f, 32.0f / 9.0f);
-        c.render_height = 720;
-        c.render_width = unsigned(std::lround(720.0f * clamped / 32.0f)) * 32;
+        const float clamped = std::clamp(aspect, 16.0f / 10.0f, 32.0f / 9.0f);
+        if (clamped >= 16.0f / 9.0f - 0.001f)
+        {
+            // Hor+: 720 lines, wider (patches/widescreen.cpp).
+            c.render_height = 720;
+            c.render_width = unsigned(std::lround(720.0f * clamped / 32.0f)) * 32;
+        }
+        else
+        {
+            // Taller than 16:9 (16:10): 1280 wide, more lines, the same horizontal field of
+            // view (the vertical one grows; patches/widescreen.cpp). Rounded to 16 lines.
+            c.render_width = 1280;
+            c.render_height = std::min(800u, unsigned(std::lround(1280.0f / clamped / 16.0f)) * 16);
+        }
         LOG_PATCH(INFO, "Aspect ratio %.3f (%s)%s: back buffer %u x %u", static_cast<double>(aspect),
                   from_display ? "desktop display" : "graphics.ini",
-                  clamped != aspect ? (aspect < clamped ? ", below 16:9 kept at 16:9" : ", above 32:9 kept at 32:9") : "",
+                  clamped != aspect ? (aspect < clamped ? ", below 16:10 kept at 16:10" : ", above 32:9 kept at 32:9") : "",
                   c.render_width, c.render_height);
     }
 }

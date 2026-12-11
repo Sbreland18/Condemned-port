@@ -20,7 +20,8 @@ namespace
     // passes from the display mode (device+20420, see VdQueryVideoMode), so a widened back
     // buffer needs a display mode of the same width (patches/widescreen.cpp).
     uint32_t Width() { return Port::Config::Get().render_width; }
-    constexpr uint32_t kHeight = 720;
+    // 720, or 800 at 16:10 (AspectRatio): the same reason as the width.
+    uint32_t Height() { return Port::Config::Get().render_height; }
     constexpr float kRefreshRate = 60.0f;
 
     void Zero(uint32_t addr, uint32_t size)
@@ -36,7 +37,7 @@ namespace
     {
         Zero(mode, 0x30);
         GuestMemory::Write32(mode + 0x00, Width());
-        GuestMemory::Write32(mode + 0x04, kHeight);
+        GuestMemory::Write32(mode + 0x04, Height());
         GuestMemory::Write32(mode + 0x08, 0);
         GuestMemory::Write32(mode + 0x0C, 1);
         GuestMemory::Write32(mode + 0x10, 1);
@@ -86,11 +87,11 @@ PPC_FUNC(__imp__VdGetCurrentDisplayInformation)
     const uint32_t info = ctx.r3.u32;
     Zero(info, 0x58);
     GuestMemory::Write16(info + 0x00, Width());
-    GuestMemory::Write16(info + 0x02, kHeight);
+    GuestMemory::Write16(info + 0x02, Height());
     GuestMemory::Write32(info + 0x08 + 0x08, Width());  // scaler source rect x2
-    GuestMemory::Write32(info + 0x08 + 0x0C, kHeight); // scaler source rect y2
+    GuestMemory::Write32(info + 0x08 + 0x0C, Height()); // scaler source rect y2
     GuestMemory::Write32(info + 0x08 + 0x10, Width());  // scaled output width
-    GuestMemory::Write32(info + 0x08 + 0x14, kHeight); // scaled output height
+    GuestMemory::Write32(info + 0x08 + 0x14, Height()); // scaled output height
     GuestMemory::Write32(info + 0x08 + 0x18, 1);       // vertical filter type
     GuestMemory::Write32(info + 0x08 + 0x28, 1);       // horizontal filter type
     GuestMemory::Write16(info + 0x40, 320);
@@ -98,7 +99,7 @@ PPC_FUNC(__imp__VdGetCurrentDisplayInformation)
     GuestMemory::Write16(info + 0x44, 320);
     GuestMemory::Write16(info + 0x46, 180);
     GuestMemory::Write16(info + 0x48, Width());
-    GuestMemory::Write16(info + 0x4A, kHeight);
+    GuestMemory::Write16(info + 0x4A, Height());
     GuestMemory::Write32(info + 0x4C, std::bit_cast<uint32_t>(kRefreshRate));
     GuestMemory::Write16(info + 0x56, Width());
 }
