@@ -66,9 +66,9 @@ On Windows, RTX 3080 Ti, scratch save and config folders, New Game into the leve
   centred (docs/open-items.md, "True 16:10").
 - **D3D12-only features:** DirectStorage (mods load with ordinary reads on Vulkan) and FSR Ray
   Regeneration.
-- **Reflex with VSync on** waits longer on Vulkan (27.7 ms against 16.6 ms on D3D12): FIFO
-  frames wait for a swap chain image on the GPU, and present-wait cannot pace from the game
-  thread.
+- ~~**Reflex with VSync on** waits longer on Vulkan.~~ Fixed later: the game thread is now
+  paced on frames shown (present wait), 14.8 ms against D3D12's 15.6 ms in the menus
+  (docs/open-items.md, "Vulkan VSync latency").
 
 ## Building on Linux
 

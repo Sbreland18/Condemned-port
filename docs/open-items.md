@@ -244,3 +244,52 @@ encoded to BC7 on the GPU right after the decode, which takes a quarter of the v
 * The encoder's pipelines are made at start, in the background.
 
 Details and verification are in docs/phase5-rt.md, "Neural textures kept as BC7".
+
+## Neural Radiance Cache tuning
+
+The cache's two scene-dependent settings are now `RtNrcRadiance` and `RtNrcFeatureSize` (ini
+only). A sweep in level 1 found no measurable difference in picture or speed, so the defaults
+stay. See docs/phase5-rt.md, "Neural Radiance Cache: tuning".
+
+## What needs hardware or downloads this PC does not have
+
+These are left undone or unchecked because they need something absent here. That means a GPU
+other than the RTX 3080 Ti, another operating system, or a download that is not already
+pinned. Nothing below was attempted.
+
+**Other GPUs**
+
+| Item | Needs | State |
+|---|---|---|
+| AMD Anti-Lag 2 (D3D12 and `VK_AMD_anti_lag`) | An AMD GPU | Written, never run |
+| FSR 4 upscaling and FSR Ray Regeneration | An AMD GPU with FSR 4 (RX 9000) | The FSR SDK picks FSR 4 on those GPUs and FSR 3.1 elsewhere: only 3.1 has run here. Ray Regeneration has not run. |
+| SM 6.10 LinAlg self-test (the cross-vendor neural path) | RTX 50, RX 9000 or Battlemage, with a driver that reports SM 6.10 | Compiles; never run, as the 3080 Ti has no LinAlg tier |
+| SER speed-up (DXR 1.2) | RTX 40 or 50 | Runs; on the 3080 Ti SER reorders nothing, so its gain is unmeasured |
+| XeSS on XMX | An Intel Arc GPU | Only XeSS's DP4a path has run |
+| DLSS 5 | NVIDIA's DLSS 5 interface in Streamline, and an RTX 50 | Slot and masks ready. No public interface, so nothing is guessed. |
+| Neural textures, NRC on non-NVIDIA GPUs | An AMD or Intel GPU | NTC decoding (and the BC7 encode) should run on any D3D12 GPU; unchecked. NRC is NVIDIA-only (CUDA). |
+| Neural textures with a cold driver cache | Clearing the driver's shader cache (outside the repository) | The BC7 warm-up's 3 s first compile is moved to start-up, but that was not re-measured cold |
+
+**Downloads that are not pinned**
+
+| Item | Needs | State |
+|---|---|---|
+| Frame generation (DLSS, FSR, XeSS), up to Multi Frame Generation | The SDKs' frame-generation files (the pinned files cover upscaling only); an RTX 50 for more than 2x | Not added (docs/phase4-wrapup.md) |
+| XeSS Low Latency | The XeSS low-latency library, and an Intel GPU to check it | Not added |
+
+**Other systems**
+
+| Item | Needs | State |
+|---|---|---|
+| The game on Linux and on a Steam Deck | A Linux PC or a Deck, with the game data and recompiled code built there | Linux build of the host layer compiles and links; never run |
+| Launcher on Linux | A Linux machine | Cross-checked with `cargo check` for Linux; never run |
+| AppImage | `appimagetool` (not downloaded, as asked) | `launcher/packaging/linux/make-appimage.sh` is ready |
+| Upscalers and NRD on Linux | Linux builds of the FSR, XeSS and Streamline SDKs; NRD built without `dxc.exe` | Not available; Linux runs without them, and logs it |
+| HDR on Linux | A Linux HDR display path | The display query is a stub; SDR is presented |
+| macOS | A Mac, MoltenVK, and a macOS guest-memory mapping | Not started |
+
+**Left for you (outside this PC)**
+
+* Pushing: both repositories are ahead of GitHub.
+* A first `v*` release tag and its uploads, hosting the download page, and code signing.
+* Real Steam: Add to Steam was only tested on a copy of `shortcuts.vdf`.
