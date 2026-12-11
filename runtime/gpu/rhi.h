@@ -583,6 +583,14 @@ namespace Rhi
         // Resize the back buffers (between frames). False on failure (logged).
         virtual bool Resize(uint32_t width, uint32_t height) = 0;
 
+        // Between frames: checks the display that holds the window again (it moved to another
+        // display, or Windows HDR was turned on or off) and switches the output between SDR and
+        // HDR10 to match, as DeviceDesc::hdr asks. True when Hdr() changed (logged).
+        virtual bool CheckOutput()
+        {
+            return false;
+        }
+
         // Compile HLSL (XenosRecomp output with xenos_shader_common.h) to this backend's
         // bytecode. Thread-safe. False with the compiler's messages in error.
         virtual bool CompileShader(const std::string& hlsl, bool pixel, std::vector<uint8_t>& bytecode,

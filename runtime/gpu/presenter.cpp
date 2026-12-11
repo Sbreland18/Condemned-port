@@ -352,6 +352,13 @@ void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
     // Between frames: apply a resize the main thread saw.
     if (const uint32_t w = m_pending_width.exchange(0), h = m_pending_height.exchange(0); w != 0 && h != 0)
         m_device->Resize(w, h);
+    // The window may have moved to a display in the other mode (HDR10 or SDR): the output
+    // follows, and the HDR calibration page is told what is in use now.
+    if (m_device->CheckOutput())
+    {
+        const Rhi::Device::HdrState hdr = m_device->Hdr();
+        Port::SetHdrDisplay({hdr.active, hdr.paper_white, hdr.peak, hdr.display_peak, hdr.auto_paper_white});
+    }
     ApplyFrameGeneration();
 }
 

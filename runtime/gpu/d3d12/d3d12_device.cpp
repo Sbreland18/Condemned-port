@@ -4568,9 +4568,89 @@ namespace
         void RequestHdr(bool hdr, float peak_nits, float paper_white_nits)
         {
             m_hdr_requested = hdr;
-            m_peak = peak_nits;
-            m_paper_white = paper_white_nits; // 0: Windows' SDR content brightness (ChooseOutputFormat)
+            m_peak_requested = m_peak = peak_nits;
+            m_paper_white_requested = m_paper_white = paper_white_nits; // 0: Windows' SDR content brightness (ChooseOutputFormat)
         }
+
+        // The window's display, between frames: when the window has moved to another display,
+        // or a display's mode changed (the DXGI factory is no longer current: Windows HDR turned
+        // on or off, a resolution or refresh change), HDR10 or SDR is chosen again
+        // (ChooseOutputFormat). On a change the present pipelines, the swap chain's format and
+        // colour space, and a frame generation SDK's swap chain follow. HDR off in graphics.ini
+        // stays SDR, whatever the display.
+        bool CheckOutput() override
+        {
+            if (!m_hdr_requested || m_open || m_swap_chain == nullptr)
+                return false;
+            const HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+            if (monitor == m_monitor && m_output_factory != nullptr && m_output_factory->IsCurrent())
+                return false;
+            const bool was_hdr = m_hdr;
+            const float paper_white = m_paper_white, peak = m_peak;
+            const DXGI_FORMAT was_format = m_back_format;
+            ChooseOutputFormat();
+            if (m_hdr == was_hdr)
+            {
+                if (!m_hdr || (paper_white == m_paper_white && peak == m_peak))
+                    return false;
+                SetHdrMetadata(); // another HDR display: its levels
+                LOG_GPU(INFO, "D3D12: HDR levels for this display: paper white %.0f nits, peak %.0f nits", double(m_paper_white),
+                        double(m_peak));
+                return true;
+            }
+            LOG_GPU(INFO, "D3D12: the window's display is now %s: output switches from %s to %s", m_hdr ? "in HDR mode" : "SDR",
+                    was_hdr ? "HDR10" : "SDR", m_hdr ? "HDR10" : "SDR");
+            if (!ApplyOutputFormat())
+            {
+                LOG_GPU(ERROR, "D3D12: the swap chain could not change to %s; it stays %s", m_hdr ? "HDR10" : "SDR",
+                        was_hdr ? "HDR10" : "SDR");
+                m_hdr = was_hdr;
+                m_back_format = was_format;
+                ApplyOutputFormat();
+            }
+            return true;
+        }
+
+    private:
+        // The output format chosen (m_hdr, m_back_format) put into use, between frames: the
+        // present pipelines compiled for it, then the swap chain: the frame generation SDK's
+        // made again (as for a resize), or the plain one's buffers in the new format with the
+        // matching colour space. False if the swap chain refused.
+        bool ApplyOutputFormat()
+        {
+            WaitIdle();
+            if (!CreateBlitPipeline() || !CreateOverlayPipeline())
+                return false;
+            if (m_framegen != nullptr)
+            {
+                const Rhi::FrameGenKind kind = m_fg_kind.load();
+                const uint32_t factor = m_fg_factor;
+                if (!SetFrameGeneration(Rhi::FrameGenKind::Off, 0))
+                    return false;
+                SetFrameGeneration(kind, factor); // logged; the plain swap chain if the SDK refuses
+            }
+            else
+            {
+                for (auto& b : m_back_buffers)
+                    b.Reset();
+                if (!Check(m_swap_chain->ResizeBuffers(kBackBufferCount, m_width, m_height, m_back_format, SwapChainFlags()),
+                           "ResizeBuffers (output format)") ||
+                    !CreateBackBufferViews())
+                    return false;
+                if (m_hdr)
+                    m_hdr_space_set = SetHdrColorSpace();
+                else
+                {
+                    ComPtr<IDXGISwapChain3> sc3 = m_swap_chain;
+                    m_hdr_space_set = false;
+                    if (FAILED(sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)))
+                        LOG_GPU(WARN, "D3D12: the swap chain refused the SDR colour space");
+                }
+            }
+            return !m_hdr || m_hdr_space_set;
+        }
+
+    public:
 
     private:
         // HDR10 when requested and the display that holds the window is in HDR mode
@@ -4586,9 +4666,21 @@ namespace
             m_back_format = kBackBufferFormat;
             if (!m_hdr_requested)
                 return;
-            const HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY);
+            const HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+            m_monitor = monitor;
+            // A native factory of its own (not Streamline's proxy), made again once it is no
+            // longer current: a factory's outputs keep the modes they had when it was made.
+            if (m_output_factory == nullptr || !m_output_factory->IsCurrent())
+            {
+                m_output_factory.Reset();
+                if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&m_output_factory))))
+                {
+                    LOG_GPU(WARN, "D3D12: CreateDXGIFactory2 for the display query failed; presenting SDR");
+                    return;
+                }
+            }
             ComPtr<IDXGIAdapter1> adapter;
-            for (UINT a = 0; m_factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++)
+            for (UINT a = 0; m_output_factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; a++)
             {
                 ComPtr<IDXGIOutput> output;
                 for (UINT o = 0; adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; o++)
@@ -4609,10 +4701,10 @@ namespace
                     const float windows = Rhi::SdrWhiteLevelNits(desc.DeviceName);
                     m_auto_paper_white = windows >= 80.0f ? windows : 200.0f;
                     m_display_peak = desc.MaxLuminance > 0.0f ? desc.MaxLuminance : 1000.0f;
-                    if (m_paper_white <= 0.0f)
+                    if (m_paper_white_requested <= 0.0f)
                         LOG_GPU(INFO, "D3D12: paper white auto: %.0f nits (%s)", double(m_auto_paper_white),
                                 windows >= 80.0f ? "Windows SDR content brightness" : "SDR content brightness unknown; default");
-                    ResolveHdrLevels(m_paper_white, m_peak);
+                    ResolveHdrLevels(m_paper_white_requested, m_peak_requested);
                     if (m_peak_requested <= 0.0f)
                         LOG_GPU(INFO, "D3D12: peak brightness auto: %.0f nits (display %.0f, at most %.0fx paper white)",
                                 double(m_peak), double(m_display_peak), double(kAutoPeakRatio));
@@ -4628,6 +4720,7 @@ namespace
         void ResolveHdrLevels(float paper_white, float peak)
         {
             m_peak_requested = peak;
+            m_paper_white_requested = paper_white;
             m_paper_white = paper_white > 0.0f ? paper_white : m_auto_paper_white;
             m_peak = peak > 0.0f ? peak : std::min(m_display_peak, kAutoPeakRatio * m_paper_white);
             m_peak = std::max(m_peak, m_paper_white);
@@ -4643,7 +4736,12 @@ namespace
         {
             m_hdr_black = std::clamp(black, -0.2f, 0.2f);
             if (!m_hdr)
+            {
+                // Kept for when the window reaches an HDR display (CheckOutput).
+                m_paper_white_requested = paper_white_nits;
+                m_peak_requested = peak_nits;
                 return;
+            }
             const float pw = m_paper_white, peak = m_peak;
             ResolveHdrLevels(paper_white_nits, peak_nits);
             if (pw != m_paper_white || peak != m_peak)
@@ -4719,7 +4817,9 @@ namespace
         HWND m_hwnd = nullptr;
         bool m_hdr_requested = false, m_hdr = false;
         float m_peak = 0.0f, m_paper_white = 200.0f;
-        float m_peak_requested = 0.0f;                                 // 0 = automatic
+        float m_peak_requested = 0.0f, m_paper_white_requested = 0.0f; // 0 = automatic
+        HMONITOR m_monitor = nullptr;                                  // the window's display (CheckOutput)
+        ComPtr<IDXGIFactory2> m_output_factory;                        // native, for the display query
         float m_auto_paper_white = 200.0f, m_display_peak = 1000.0f;  // ChooseOutputFormat
         float m_hdr_black = 0.0f;                                      // SetHdrLevels
         bool m_test_pattern = false;                                   // SetHdrTestPattern
