@@ -83,7 +83,7 @@ namespace
         if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
             code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_PRIV_INSTRUCTION)
             return EXCEPTION_CONTINUE_SEARCH;
-        char kind[64];
+        char kind[192];
         const void* fault = nullptr;
         if (code == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2)
         {
@@ -94,8 +94,22 @@ namespace
         else
             snprintf(kind, sizeof(kind), "Exception 0x%08lX", code);
         const auto rip = reinterpret_cast<uintptr_t>(r->ExceptionAddress);
-        const auto module = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-        g_report(kind, fault, r->ExceptionAddress, uint64_t(rip - module));
+        const auto exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        // A fault inside a DLL (a driver's, an SDK's): its name and offset, as the exe offset
+        // means nothing there.
+        HMODULE in = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCWSTR>(r->ExceptionAddress), &in) &&
+            in != nullptr && reinterpret_cast<uintptr_t>(in) != exe)
+        {
+            wchar_t path[MAX_PATH] = {};
+            GetModuleFileNameW(in, path, MAX_PATH);
+            const wchar_t* name = wcsrchr(path, L'\\') != nullptr ? wcsrchr(path, L'\\') + 1 : path;
+            const size_t used = strlen(kind);
+            snprintf(kind + used, sizeof(kind) - used, " in %ls+0x%llX", name,
+                     static_cast<unsigned long long>(rip - reinterpret_cast<uintptr_t>(in)));
+        }
+        g_report(kind, fault, r->ExceptionAddress, uint64_t(rip - exe));
         return EXCEPTION_CONTINUE_SEARCH;
     }
 }
