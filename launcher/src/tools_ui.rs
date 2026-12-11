@@ -369,7 +369,7 @@ pub fn install(app: &AppWindow, root: PathBuf, options: Options) {
                 steam::shortcut_files()
             }
         };
-        let launcher = std::env::current_exe().unwrap_or_default();
+        let launcher = crate::setup::launcher_exe();
         let mut done = Vec::new();
         for vdf in &files {
             match steam::add_to(vdf, &launcher, &launcher) {
