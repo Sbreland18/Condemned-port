@@ -310,6 +310,40 @@ namespace Rhi
         virtual bool RayReconstruction() const { return false; }
     };
 
+    // Frame generation (docs/phase4-modern.md "Frame generation"): the vendor SDK's swap chain
+    // presents one or more frames it generates between each two the game renders. AMD FSR
+    // Frame Generation and Intel XeSS Frame Generation run on any DirectX 12 GPU (one generated
+    // frame per rendered one, more on Intel Arc for XeSS); NVIDIA DLSS Frame Generation needs
+    // a GeForce RTX 40 or later (more than one generated frame on an RTX 50).
+    enum class FrameGenKind : uint8_t { Off, Fsr, Xess, Dlss };
+    // One rendered frame's inputs, from the command processor at the swap (nullptr: a frame
+    // without the 3D scene, a menu or a loading screen, when generation pauses). The HUD-less
+    // colour is the presented picture's size; depth and motion are at render size, as for
+    // UpscaleParams (unjittered motion in pixels, previous - current; depth 0 near .. 1 far,
+    // the far plane at infinity). Valid until the frame's present.
+    struct FrameGenInputs
+    {
+        Texture* hudless = nullptr;
+        Texture* depth = nullptr;
+        Texture* motion = nullptr;
+        uint32_t render_width = 0, render_height = 0;
+        float jitter[2] = {};
+        float frame_ms = 16.7f;
+        float near_plane = 1.0f;
+        float fov_y = 1.0f;
+        bool reset = false;
+        const UpscaleCamera* camera = nullptr;
+        uint64_t frame = 0; // VdSwap number
+    };
+    // Measured by the device while frame generation is set (FrameGenerationStats).
+    struct FrameGenStats
+    {
+        uint64_t rendered = 0;  // frames the game presented
+        uint64_t displayed = 0; // frames the swap chain presented (rendered + generated), where the SDK reports it
+        double latency_ms = 0.0; // average, the last report: a frame's simulation start to its GPU work done
+        double present_ms = 0.0; // average time the Present call took (the SDK waits for its previous frame there)
+    };
+
     // A vendor denoiser for ray-traced light, run on its own before the upscaler (CLAUDE.md
     // §5.4): AMD FSR Ray Regeneration, on AMD Radeon RX 9000 series GPUs and later. Implemented
     // by the backend (the SDK records into its command lists). One instance denoises one
@@ -702,6 +736,20 @@ namespace Rhi
         // features that take it (Streamline's kBufferTypeHUDLessColor). Backends without
         // Streamline ignore it.
         virtual void TagHudLessColour(Texture& colour, uint64_t frame) { (void)colour, (void)frame; } // VERIFIED_NOOP: no Streamline
+
+        // Frame generation (FrameGenKind). FrameGenerationMax: the most frames presented per
+        // rendered one with that SDK on this GPU (2 = one generated frame), 0 where it is not
+        // available (the reason logged once at start). SetFrameGeneration: between frames (GPU
+        // thread); remakes the swap chain with the SDK's (factor 1 or kind Off: the plain swap
+        // chain); false, with the plain swap chain kept, where it cannot (logged). Backends
+        // without frame generation have none (Vulkan: the pinned SDKs are DirectX 12 only).
+        virtual uint32_t FrameGenerationMax(FrameGenKind kind) const { (void)kind; return 0; }
+        virtual bool SetFrameGeneration(FrameGenKind kind, uint32_t factor) { return kind == FrameGenKind::Off || factor < 2; }
+        virtual FrameGenKind FrameGeneration() const { return FrameGenKind::Off; }
+        // This frame's inputs (before EndFrame; nullptr pauses generation for the frame).
+        virtual void SetFrameGenerationInputs(const FrameGenInputs* inputs) { (void)inputs; } // VERIFIED_NOOP: no frame generation
+        // Counters since the last call (GPU thread); false without frame generation.
+        virtual bool TakeFrameGenerationStats(FrameGenStats& stats) { (void)stats; return false; }
 
         // Ray tracing (see AccelerationStructure above). Stream output: a buffer the capture
         // pipelines (PipelineDesc::stream_output) write to, also readable as RayGeometry and as

@@ -231,6 +231,8 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_ray_regeneration.cpp
         gpu/d3d12/d3d12_upscaler_xess.cpp
         gpu/d3d12/d3d12_streamline.cpp
+        gpu/d3d12/d3d12_framegen_fsr.cpp
+        gpu/d3d12/d3d12_framegen_xess.cpp
         gpu/d3d12/d3d12_antilag.cpp
         gpu/d3d12/d3d12_direct_storage.cpp
         gpu/d3d12/d3d12_radiance_cache.cpp
@@ -259,6 +261,17 @@ if(CONDEMNED_RHI_D3D12)
             set(CONDEMNED_HAS_FSR_DENOISER OFF)
             message(STATUS "AMD FSR Ray Regeneration: not found, left out (run tools/fetch_sdks.py)")
         endif()
+        # FSR Frame Generation and its swap chain, from the same release.
+        if(EXISTS "${FSR_SDK_DIR}/framegeneration/include/ffx_framegeneration.h"
+           AND EXISTS "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_framegeneration_dx12.dll")
+            set(CONDEMNED_HAS_FSR_FG ON)
+            target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_FSR_FG=1)
+            target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${FSR_SDK_DIR}/framegeneration/include")
+            message(STATUS "AMD FSR Frame Generation: found")
+        else()
+            set(CONDEMNED_HAS_FSR_FG OFF)
+            message(STATUS "AMD FSR Frame Generation: not found, left out (run tools/fetch_sdks.py)")
+        endif()
     else()
         set(CONDEMNED_HAS_FSR OFF)
         message(STATUS "AMD FSR SDK: not found, FSR is left out (run tools/fetch_sdks.py)")
@@ -269,7 +282,18 @@ if(CONDEMNED_RHI_D3D12)
         target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_XESS=1)
         target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XESS_SDK_DIR}/inc")
         message(STATUS "Intel XeSS SDK: found (${XESS_SDK_DIR})")
+        # XeSS Frame Generation and Xe Low Latency, from the same release.
+        if(EXISTS "${XESS_SDK_DIR}/inc/xess_fg/xefg_swapchain_d3d12.h" AND EXISTS "${XESS_SDK_DIR}/inc/xell/xell_d3d12.h"
+           AND EXISTS "${XESS_SDK_DIR}/bin/libxess_fg.dll" AND EXISTS "${XESS_SDK_DIR}/bin/libxell.dll")
+            set(CONDEMNED_HAS_XESS_FG ON)
+            target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_XESS_FG=1)
+            message(STATUS "Intel XeSS Frame Generation + Xe Low Latency: found")
+        else()
+            set(CONDEMNED_HAS_XESS_FG OFF)
+            message(STATUS "Intel XeSS Frame Generation: not found, left out (run tools/fetch_sdks.py)")
+        endif()
     else()
+        set(CONDEMNED_HAS_XESS_FG OFF)
         set(CONDEMNED_HAS_XESS OFF)
         message(STATUS "Intel XeSS SDK: not found, XeSS is left out (run tools/fetch_sdks.py)")
     endif()
@@ -299,6 +323,15 @@ if(CONDEMNED_RHI_D3D12)
     if(EXISTS "${STREAMLINE_SDK_DIR}/include/sl.h" AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.dll")
         set(CONDEMNED_HAS_STREAMLINE ON)
         target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_STREAMLINE=1)
+        # DLSS Frame Generation (the same release): its plugin and NGX model.
+        if(EXISTS "${STREAMLINE_SDK_DIR}/include/sl_dlss_g.h" AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.dlss_g.dll"
+           AND EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/nvngx_dlssg.dll")
+            target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_DLSS_G=1)
+            list(APPEND STREAMLINE_DLLS sl.dlss_g.dll nvngx_dlssg.dll)
+            message(STATUS "NVIDIA DLSS Frame Generation: found")
+        else()
+            message(STATUS "NVIDIA DLSS Frame Generation: not found, left out (run tools/fetch_sdks.py)")
+        endif()
         target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${STREAMLINE_SDK_DIR}/include")
         # Streamline's signature check, defined once for both backends (streamline_signature.h).
         add_library(CondemnedStreamlineSignature STATIC gpu/streamline_signature.cpp)
@@ -661,6 +694,17 @@ if(CONDEMNED_GAME_CODE)
         add_custom_command(TARGET Condemned POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_denoiser_dx12.dll" "$<TARGET_FILE_DIR:Condemned>")
+    endif()
+    if(CONDEMNED_HAS_FSR_FG)
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${FSR_SDK_DIR}/signedbin/amd_fidelityfx_framegeneration_dx12.dll" "$<TARGET_FILE_DIR:Condemned>")
+    endif()
+    if(CONDEMNED_HAS_XESS_FG)
+        # Intel-signed XeSS Frame Generation and Xe Low Latency DLLs.
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${XESS_SDK_DIR}/bin/libxess_fg.dll" "${XESS_SDK_DIR}/bin/libxell.dll"
+                "$<TARGET_FILE_DIR:Condemned>")
     endif()
     if(CONDEMNED_HAS_XESS)
         # Intel-signed XeSS DLL, loaded at run time from the executable's folder.

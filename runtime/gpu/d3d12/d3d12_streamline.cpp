@@ -2,6 +2,7 @@
 // (d3d12_streamline.h).
 
 #include "d3d12_streamline.h"
+#include "d3d12_frame_generation.h"
 #include "log.h"
 #include "streamline_signature.h"
 
@@ -20,6 +21,9 @@
 #include <sl_dlss_d.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
+#if CONDEMNED_HAS_DLSS_G
+#include <sl_dlss_g.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -83,6 +87,52 @@ namespace
         for (int r = 0; r < 4; ++r)
             out[r] = sl::float4(in[0 * 4 + r], in[1 * 4 + r], in[2 * 4 + r], in[3 * 4 + r]);
     }
+    const Rhi::UpscaleCamera& NoCamera()
+    {
+        static const Rhi::UpscaleCamera kNoCamera = []
+        {
+            Rhi::UpscaleCamera c;
+            for (int i = 0; i < 4; ++i)
+                c.view_to_clip[i * 5] = c.clip_to_view[i * 5] = c.clip_to_prev_clip[i * 5] = c.prev_clip_to_clip[i * 5] = 1.0f;
+            c.right[0] = c.up[1] = c.forward[2] = 1.0f;
+            return c;
+        }();
+        return kNoCamera;
+    }
+
+    // Streamline's common constants for a frame (DLSS Super Resolution / Ray Reconstruction and
+    // DLSS Frame Generation take the same).
+    void FillConstants(const Rhi::UpscaleCamera* camera, const float (&jitter)[2], uint32_t render_width, uint32_t render_height,
+                       float near_plane, float fov_y, bool reset, sl::Constants& c)
+    {
+        const Rhi::UpscaleCamera& cam = camera != nullptr ? *camera : NoCamera();
+        Transpose(cam.view_to_clip, c.cameraViewToClip);
+        Transpose(cam.clip_to_view, c.clipToCameraView);
+        Transpose(NoCamera().view_to_clip, c.clipToLensClip); // no lens distortion: identity
+        Transpose(cam.clip_to_prev_clip, c.clipToPrevClip);
+        Transpose(cam.prev_clip_to_clip, c.prevClipToClip);
+        // The offset the projection moves the picture by, in pixels (+x right, +y down),
+        // as for FSR and XeSS.
+        c.jitterOffset = sl::float2(jitter[0], jitter[1]);
+        // Pixel motion vectors, previous - current: normalised by the render size.
+        c.mvecScale = sl::float2(1.0f / float(render_width), 1.0f / float(render_height));
+        c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
+        c.cameraPos = sl::float3(cam.position[0], cam.position[1], cam.position[2]);
+        c.cameraUp = sl::float3(cam.up[0], cam.up[1], cam.up[2]);
+        c.cameraRight = sl::float3(cam.right[0], cam.right[1], cam.right[2]);
+        c.cameraFwd = sl::float3(cam.forward[0], cam.forward[1], cam.forward[2]);
+        c.cameraNear = near_plane;
+        c.cameraFar = 100000.0f; // the projection's far plane is at infinity
+        c.cameraFOV = fov_y;
+        c.cameraAspectRatio = float(render_width) / float(render_height);
+        c.depthInverted = sl::Boolean::eFalse;
+        c.cameraMotionIncluded = sl::Boolean::eTrue;
+        c.motionVectors3D = sl::Boolean::eFalse;
+        c.reset = reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+        c.orthographicProjection = sl::Boolean::eFalse;
+        c.motionVectorsDilated = sl::Boolean::eFalse;
+        c.motionVectorsJittered = sl::Boolean::eFalse;
+    }
 }
 
 struct Rhi::D3D12::Streamline::State
@@ -106,6 +156,12 @@ struct Rhi::D3D12::Streamline::State
     PFun_slReflexSetOptions* reflex_set_options = nullptr;
     PFun_slReflexGetState* reflex_get_state = nullptr;
     PFun_slPCLSetMarker* pcl_marker = nullptr;
+    PFun_slSetFeatureLoaded* set_feature_loaded = nullptr;
+    PFun_slGetNativeInterface* native_interface = nullptr;
+#if CONDEMNED_HAS_DLSS_G
+    PFun_slDLSSGSetOptions* dlssg_set_options = nullptr;
+    PFun_slDLSSGGetState* dlssg_get_state = nullptr;
+#endif
     uint32_t failures = 0;
 
     sl::FrameToken* Token(uint64_t frame)
@@ -168,7 +224,14 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
     // one feature ID the pinned SDK declares without an interface is requested from it.
     // Streamline verifies each plugin's NVIDIA signature before loading it.
     const bool slot = !dlss5_folder.empty();
-    static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureReflex, sl::kFeaturePCL, sl::kFeatureDLSS_NR};
+    // DLSS Frame Generation (sl.dlss_g.dll, when the build has it) is loaded with the others
+    // and unloaded again at once (slSetFeatureLoaded) until frame generation is turned on, so
+    // that it does not take over the swap chain while off (Streamline's DLSS-G guide, 18.0).
+    static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_RR, sl::kFeatureReflex, sl::kFeaturePCL,
+#if CONDEMNED_HAS_DLSS_G
+                                           sl::kFeatureDLSS_G,
+#endif
+                                           sl::kFeatureDLSS_NR};
     const wchar_t* plugin_paths[] = {s.folder.c_str(), dlss5_folder.c_str()};
     sl::Preferences pref{};
     pref.showConsole = false;
@@ -237,6 +300,38 @@ std::unique_ptr<Rhi::D3D12::Streamline> Rhi::D3D12::Streamline::Create(ID3D12Dev
                 sl->m_reflex_low_latency = state.lowLatencyAvailable;
         }
     }
+    s.Get(s.set_feature_loaded, "slSetFeatureLoaded");
+    s.Get(s.native_interface, "slGetNativeInterface");
+#if CONDEMNED_HAS_DLSS_G
+    {
+        // DLSS Frame Generation: GeForce RTX 40 and later, hardware-accelerated GPU scheduling on.
+        const sl::Result g = s.is_supported(sl::kFeatureDLSS_G, info);
+        void* set = nullptr;
+        void* get = nullptr;
+        if (g == sl::Result::eOk && s.feature_function(sl::kFeatureDLSS_G, "slDLSSGSetOptions", set) == sl::Result::eOk && set != nullptr &&
+            s.feature_function(sl::kFeatureDLSS_G, "slDLSSGGetState", get) == sl::Result::eOk && get != nullptr)
+        {
+            s.dlssg_set_options = reinterpret_cast<PFun_slDLSSGSetOptions*>(set);
+            s.dlssg_get_state = reinterpret_cast<PFun_slDLSSGGetState*>(get);
+            sl::DLSSGState state{};
+            const sl::ViewportHandle viewport{uint32_t(0)};
+            const uint32_t max_generated =
+                s.dlssg_get_state(viewport, state, nullptr) == sl::Result::eOk && state.numFramesToGenerateMax > 0 ? state.numFramesToGenerateMax : 1;
+            sl->m_dlssg_max = max_generated + 1;
+            LOG_GPU(INFO, "Streamline: DLSS Frame Generation available, up to %ux", sl->m_dlssg_max);
+        }
+        else
+        {
+            sl->m_dlssg_why = std::string("DLSS Frame Generation unavailable on this GPU or system (") +
+                              (g == sl::Result::eOk ? "no functions" : ResultName(g)) + "; it needs a GeForce RTX 40 or later)";
+            LOG_GPU(INFO, "Streamline: %s", sl->m_dlssg_why.c_str());
+        }
+        if (s.set_feature_loaded != nullptr)
+            s.set_feature_loaded(sl::kFeatureDLSS_G, false); // until frame generation is turned on
+    }
+#else
+    sl->m_dlssg_why = "this build has no DLSS Frame Generation files (run tools/fetch_sdks.py, then reconfigure and rebuild)";
+#endif
     LOG_GPU(INFO, "Streamline: Reflex %s (Low Latency %s), PC Latency markers %s", sl->m_reflex ? "loaded" : "unavailable",
             sl->m_reflex_low_latency ? "available" : "unavailable", sl->m_pcl ? "on" : "off");
     if (reflex != sl::Result::eOk)
@@ -265,6 +360,15 @@ Rhi::D3D12::Streamline::~Streamline()
     }
     // VERIFIED_NOOP: sl.interposer.dll stays loaded until the process exits; Streamline's own
     // threads and plugin DLLs may outlive slShutdown's return.
+}
+
+void* Rhi::D3D12::Streamline::Native(void* proxy)
+{
+    // COM-style: the base interface comes with a reference (the proxy's QueryInterface).
+    void* native = nullptr;
+    if (m_state->native_interface == nullptr || m_state->native_interface(proxy, &native) != sl::Result::eOk)
+        return nullptr;
+    return native;
 }
 
 bool Rhi::D3D12::Streamline::Upgrade(void** object)
@@ -517,42 +621,9 @@ namespace
             if (token == nullptr)
                 return Fail("slGetNewFrameToken failed");
 
-            static const Rhi::UpscaleCamera kNoCamera = []
-            {
-                Rhi::UpscaleCamera c;
-                for (int i = 0; i < 4; ++i)
-                    c.view_to_clip[i * 5] = c.clip_to_view[i * 5] = c.clip_to_prev_clip[i * 5] = c.prev_clip_to_clip[i * 5] = 1.0f;
-                c.right[0] = c.up[1] = c.forward[2] = 1.0f;
-                return c;
-            }();
-            const Rhi::UpscaleCamera& cam = p.camera != nullptr ? *p.camera : kNoCamera;
             sl::Constants c{};
-            Transpose(cam.view_to_clip, c.cameraViewToClip);
-            Transpose(cam.clip_to_view, c.clipToCameraView);
-            Transpose(kNoCamera.view_to_clip, c.clipToLensClip); // no lens distortion: identity
-            Transpose(cam.clip_to_prev_clip, c.clipToPrevClip);
-            Transpose(cam.prev_clip_to_clip, c.prevClipToClip);
-            // The offset the projection moves the picture by, in pixels (+x right, +y down),
-            // as for FSR and XeSS.
-            c.jitterOffset = sl::float2(p.jitter[0], p.jitter[1]);
-            // Pixel motion vectors, previous - current: normalised by the render size.
-            c.mvecScale = sl::float2(1.0f / float(p.render_width), 1.0f / float(p.render_height));
-            c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
-            c.cameraPos = sl::float3(cam.position[0], cam.position[1], cam.position[2]);
-            c.cameraUp = sl::float3(cam.up[0], cam.up[1], cam.up[2]);
-            c.cameraRight = sl::float3(cam.right[0], cam.right[1], cam.right[2]);
-            c.cameraFwd = sl::float3(cam.forward[0], cam.forward[1], cam.forward[2]);
-            c.cameraNear = p.near_plane;
-            c.cameraFar = 100000.0f; // the projection's far plane is at infinity
-            c.cameraFOV = p.fov_y;
-            c.cameraAspectRatio = float(p.render_width) / float(p.render_height);
-            c.depthInverted = sl::Boolean::eFalse;
-            c.cameraMotionIncluded = sl::Boolean::eTrue;
-            c.motionVectors3D = sl::Boolean::eFalse;
-            c.reset = p.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-            c.orthographicProjection = sl::Boolean::eFalse;
-            c.motionVectorsDilated = sl::Boolean::eFalse;
-            c.motionVectorsJittered = sl::Boolean::eFalse;
+            FillConstants(p.camera, p.jitter, p.render_width, p.render_height, p.near_plane, p.fov_y, p.reset, c);
+            const Rhi::UpscaleCamera& cam = p.camera != nullptr ? *p.camera : NoCamera();
             if (const sl::Result rc = m_s.set_constants(c, *token, m_viewport); rc != sl::Result::eOk)
                 return Fail("slSetConstants failed", rc);
             if (ray_reconstruction)
@@ -661,6 +732,156 @@ std::unique_ptr<Rhi::D3D12::UpscalerBackend> Rhi::D3D12::CreateDlssUpscaler(Stre
     return upscaler;
 }
 
+#if CONDEMNED_HAS_DLSS_G
+namespace
+{
+    // DLSS Frame Generation (Streamline's DLSS-G guide): Streamline's swap chain proxy, made
+    // through its factory proxy while the plugin is loaded, presents the generated frames. Per
+    // frame: the common constants, the depth, motion vectors, HUD-less colour and the back
+    // buffer's area tagged for the frame token, and the mode (on with the frame count, off
+    // on frames without the 3D scene). Reflex must be on while it runs (the presenter does so).
+    class DlssFrameGen final : public Rhi::D3D12::FrameGenBackend
+    {
+    public:
+        DlssFrameGen(Rhi::D3D12::Streamline::State& s, uint32_t factor) : m_s(s), m_factor(factor)
+        {
+            m_s.set_feature_loaded(sl::kFeatureDLSS_G, true);
+            sl::FeatureVersion version{};
+            char name[64];
+            if (m_s.feature_version(sl::kFeatureDLSS_G, version) == sl::Result::eOk)
+                snprintf(name, sizeof(name), "NVIDIA DLSS Frame Generation %u.%u.%u", version.versionNGX.major, version.versionNGX.minor,
+                         version.versionNGX.build);
+            else
+                snprintf(name, sizeof(name), "NVIDIA DLSS Frame Generation");
+            m_name = name;
+            LOG_GPU(INFO, "DLSS Frame Generation: %s, %ux (%u generated per rendered frame)", m_name.c_str(), m_factor, m_factor - 1);
+        }
+        // After the swap chain was released: the plugin unloaded until it is wanted again.
+        ~DlssFrameGen() override { m_s.set_feature_loaded(sl::kFeatureDLSS_G, false); }
+
+        const std::string& Name() const override { return m_name; }
+        uint32_t Factor() const override { return m_factor; }
+        bool OwnsSwapChain() const override { return false; }
+        bool CreateSwapChain(const Rhi::D3D12::FrameGenSwapChainDesc& desc, IDXGISwapChain4** out) override
+        {
+            (void)desc, (void)out; // VERIFIED_NOOP: OwnsSwapChain is false; the device makes it through Streamline's factory proxy
+            return false;
+        }
+
+        bool Frame(ID3D12GraphicsCommandList* list, const Rhi::D3D12::FrameGenFrame* frame, uint64_t present_id) override
+        {
+            const bool enabled = frame != nullptr;
+            if (enabled)
+            {
+                const Rhi::FrameGenInputs& in = *frame->inputs;
+                sl::FrameToken* token = m_s.Token(present_id);
+                if (token == nullptr)
+                    return Fail("slGetNewFrameToken", sl::Result::eErrorInvalidParameter);
+                sl::Constants c{};
+                FillConstants(in.camera, in.jitter, in.render_width, in.render_height, in.near_plane, in.fov_y, in.reset, c);
+                if (const sl::Result r = m_s.set_constants(c, *token, m_viewport); r != sl::Result::eOk)
+                    return Fail("slSetConstants", r);
+                constexpr uint32_t read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                sl::Resource depth(sl::ResourceType::eTex2d, frame->depth, read);
+                sl::Resource motion(sl::ResourceType::eTex2d, frame->motion, read);
+                sl::Resource hudless(sl::ResourceType::eTex2d, frame->hudless, read);
+                sl::Resource back(sl::ResourceType::eTex2d, nullptr, 0);
+                const sl::Extent area{frame->rect[1], frame->rect[0], frame->rect[2], frame->rect[3]};
+                constexpr auto valid = sl::ResourceLifecycle::eValidUntilPresent;
+                const sl::ResourceTag tags[] = {
+                    sl::ResourceTag(&depth, sl::kBufferTypeDepth, valid),
+                    sl::ResourceTag(&motion, sl::kBufferTypeMotionVectors, valid),
+                    sl::ResourceTag(&hudless, sl::kBufferTypeHUDLessColor, valid, &area),
+                    sl::ResourceTag(&back, sl::kBufferTypeBackbuffer, valid, &area),
+                };
+                if (const sl::Result r = m_s.set_tags(*token, m_viewport, tags, uint32_t(std::size(tags)), reinterpret_cast<sl::CommandBuffer*>(list));
+                    r != sl::Result::eOk)
+                    return Fail("slSetTagForFrame", r);
+            }
+            if (enabled != m_enabled)
+            {
+                sl::DLSSGOptions options{};
+                options.mode = enabled ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+                options.numFramesToGenerate = m_factor - 1;
+                options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff; // paused on menus, not torn down
+                if (enabled)
+                {
+                    options.mvecDepthWidth = frame->inputs->render_width;
+                    options.mvecDepthHeight = frame->inputs->render_height;
+                    options.colorWidth = frame->back_width;
+                    options.colorHeight = frame->back_height;
+                }
+                if (const sl::Result r = m_s.dlssg_set_options(m_viewport, options); r != sl::Result::eOk)
+                    return Fail("slDLSSGSetOptions", r);
+                m_enabled = enabled;
+            }
+            if (enabled && m_frames++ == 0)
+                LOG_GPU(INFO, "DLSS Frame Generation: first frame with inputs (VdSwap #%llu)",
+                        static_cast<unsigned long long>(frame->inputs->frame));
+            return true;
+        }
+
+        bool TakeDisplayed(uint64_t& displayed) override
+        {
+            sl::DLSSGState state{};
+            if (m_s.dlssg_get_state(m_viewport, state, nullptr) != sl::Result::eOk)
+                return false;
+            displayed = state.numFramesActuallyPresented;
+            if (state.status != sl::DLSSGStatus::eOk && m_status_logged++ < 4)
+                LOG_GPU(WARN, "DLSS Frame Generation: status 0x%X (see sl_dlss_g.h DLSSGStatus)", unsigned(state.status));
+            return true;
+        }
+
+        void Shutdown() override
+        {
+            if (!m_enabled)
+                return;
+            sl::DLSSGOptions options{};
+            options.mode = sl::DLSSGMode::eOff;
+            m_s.dlssg_set_options(m_viewport, options);
+            m_enabled = false;
+        }
+
+    private:
+        bool Fail(const char* what, sl::Result r)
+        {
+            if (m_failures++ < 8)
+                LOG_GPU(ERROR, "DLSS Frame Generation: %s failed (%s)", what, ResultName(r));
+            return false;
+        }
+
+        Rhi::D3D12::Streamline::State& m_s;
+        const uint32_t m_factor;
+        sl::ViewportHandle m_viewport{uint32_t(0)};
+        std::string m_name;
+        bool m_enabled = false;
+        uint64_t m_frames = 0;
+        uint32_t m_failures = 0, m_status_logged = 0;
+    };
+}
+#endif
+
+std::unique_ptr<Rhi::D3D12::FrameGenBackend> Rhi::D3D12::CreateDlssFrameGen(Streamline* streamline, uint32_t factor, std::string& error)
+{
+#if CONDEMNED_HAS_DLSS_G
+    if (streamline == nullptr || streamline->m_dlssg_max == 0 || streamline->m_state->set_feature_loaded == nullptr)
+    {
+        error = streamline == nullptr ? "needs a GeForce RTX GPU and Streamline" : streamline->m_dlssg_why;
+        return nullptr;
+    }
+    if (factor > streamline->m_dlssg_max)
+    {
+        LOG_GPU(WARN, "DLSS Frame Generation: %ux asked for, this GPU allows %ux", factor, streamline->m_dlssg_max);
+        factor = streamline->m_dlssg_max;
+    }
+    return std::make_unique<DlssFrameGen>(*streamline->m_state, factor);
+#else
+    (void)streamline, (void)factor;
+    error = "this build has no DLSS Frame Generation files (run tools/fetch_sdks.py, then reconfigure and rebuild)";
+    return nullptr;
+#endif
+}
+
 #else
 
 struct Rhi::D3D12::Streamline::State
@@ -689,6 +910,12 @@ bool Rhi::D3D12::Streamline::Upgrade(void** object)
     return false;
 }
 
+void* Rhi::D3D12::Streamline::Native(void* proxy)
+{
+    (void)proxy; // VERIFIED_NOOP: never created without the SDK
+    return nullptr;
+}
+
 void Rhi::D3D12::Streamline::SetReflexMode(LowLatencyMode mode)
 {
     (void)mode; // VERIFIED_NOOP: never created without the SDK
@@ -702,6 +929,13 @@ void Rhi::D3D12::Streamline::Sleep(uint64_t frame)
 void Rhi::D3D12::Streamline::Mark(LatencyMarker marker, uint64_t frame)
 {
     (void)marker, (void)frame; // VERIFIED_NOOP: never created without the SDK
+}
+
+std::unique_ptr<Rhi::D3D12::FrameGenBackend> Rhi::D3D12::CreateDlssFrameGen(Streamline* streamline, uint32_t factor, std::string& error)
+{
+    (void)streamline, (void)factor;
+    error = "this build has no Streamline SDK";
+    return nullptr;
 }
 
 std::unique_ptr<Rhi::D3D12::UpscalerBackend> Rhi::D3D12::CreateDlssUpscaler(Streamline* streamline, const UpscalerDesc& desc)

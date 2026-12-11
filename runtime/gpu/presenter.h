@@ -72,6 +72,13 @@ private:
     Port::Config::ColorFilter m_color_filter = Port::Config::ColorFilter::Off;
     bool m_low_latency_set = false;            // title's thread only (OnSwapIssued)
     Port::Config::LowLatency m_low_latency = Port::Config::LowLatency::Off;
+    // graphics.ini FrameGeneration, as last given to the device (render thread, OnSwap).
+    void ApplyFrameGeneration();
+    bool m_frame_gen_set = false;
+    Port::Config::FrameGen m_frame_gen = Port::Config::FrameGen::Off;
+    uint32_t m_frame_gen_factor = 0;
+    uint64_t m_frame_gen_stats_ns = 0;
+    Rhi::FrameGenStats m_frame_gen_stats_scratch;
     uint64_t m_title_presented = 0;     // main thread: frames at the last title update
     uint64_t m_title_time_ns = 0;
     std::string m_capture_prefix;       // GPU thread

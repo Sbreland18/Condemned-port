@@ -925,7 +925,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
     bool motion = false;
     // With the element masks on, the scene's draws take the variants without an upscaler too:
     // their motion target carries the arms flag (element_masks.h).
-    const bool masks_scene = Port::Config::Get().mask_buffers && SceneCameraDraw();
+    const bool masks_scene = Port::Config::Get().MasksWanted() && SceneCameraDraw();
     if (m_object_motion && (scene_draw || masks_scene) && desc.depth_write && !desc.blend && desc.write_mask != 0 && prim != 0x08)
     {
         const CompiledShader* mvs = GetMotionShader(false, vs, m_vs);
@@ -1149,7 +1149,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         return; // VERIFIED_NOOP: the traced stencil pass wrote what this shadow volume would have.
     // Element masks: after the scene's resolve, a draw that reads no resolved texture is the
     // HUD's; the first in a tile copies the picture before it (element_masks.h).
-    if (m_scene_resolved && desc.write_mask != 0 && Port::Config::Get().mask_buffers)
+    if (m_scene_resolved && desc.write_mask != 0 && Port::Config::Get().MasksWanted())
         m_masks.NoteDraw(*m_rt, scissor, reads_resolved);
     if (motion)
     {
@@ -1158,7 +1158,7 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
         memcpy(previous, previous_constants != nullptr ? previous_constants : vs_constants, sizeof(vs_constants));
         // w: the scene camera's near plane, for the arms flag (element_masks.h), with the masks on.
         const float params[4] = {previous_constants != nullptr ? 1.0f : 0.0f, RW, RH,
-                                 Port::Config::Get().mask_buffers ? m_scene_near : 0.0f};
+                                 Port::Config::Get().MasksWanted() ? m_scene_near : 0.0f};
         memcpy(&previous[1024], params, sizeof(params));
         m_device->SetConstants(Rhi::ConstantBlock::Previous, previous, sizeof(previous));
     }

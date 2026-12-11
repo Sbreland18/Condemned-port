@@ -33,7 +33,9 @@ Performance work outside the list:
 
 - **Frame generation** (DLSS, FSR, XeSS), the **Intel XeSS Low Latency** mode, and **DLSS Ray
   Reconstruction**:
-  - Frame generation and XeSS Low Latency were not added.
+  - Frame generation (with XeLL for XeSS's) was added afterwards, on 2026-12-11. See
+    docs/phase4-modern.md "Frame generation"; the notes below are from before it.
+  - Frame generation and XeSS Low Latency were not added in Phase 4.
   - Ray Reconstruction belongs with the Phase 5 denoising work.
   - Why not: the upscalers, Reflex and Anti-Lag 2 came first. The pinned SDK files
     (`tools/fetch_sdks.py`) cover upscaling only, and frame generation changes the present

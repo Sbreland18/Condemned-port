@@ -105,7 +105,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 60> g_rows = {{
+    std::array<Row, 61> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -121,6 +121,7 @@ namespace
         {kEffectsPage, "FX_UpscalerMode", "UpscalerMode", true, {}},
         {kEffectsPage, "FX_DynamicRes", "DynamicResolution", true, {}},
         {kEffectsPage, "FX_LowLatency", "LowLatency", true, {}},
+        {kEffectsPage, "FX_FrameGen", "FrameGeneration", true, {}}, // applied between frames (presenter.cpp)
         {kEffectsPage, "FX_HeadBob", "HeadBob", false, {}},
         {kEffectsPage, "FX_CameraShake", "CameraShake", false, {}},
         {kEffectsPage, "FX_DamageBlur", "DamageBlur", false, {}},
@@ -337,6 +338,24 @@ namespace
             ch = {{"Off", "off"}, {"On", "on"}, {"On + Boost", "boost"}};
             using Mode = Port::Config::LowLatency;
             current = c.low_latency == Mode::On ? "on" : c.low_latency == Mode::Boost ? "boost" : "off";
+        }
+        else if (strcmp(row.setting, "FrameGeneration") == 0)
+        {
+            // Off, then each SDK this GPU runs, at each multiple it allows (the device's probe
+            // at start, d3d12_device.cpp ProbeFrameGeneration): FSR and XeSS 2x here, DLSS
+            // 2x-4x on an RTX 40/50 (6x where Streamline says).
+            const Port::FrameGenSupport support = Port::GetFrameGenSupport();
+            ch = {{"Off", "off"}};
+            static constexpr const char* kLabels[3] = {"AMD FSR", "Intel XeSS", "NVIDIA DLSS"};
+            static constexpr const char* kValues[3] = {"fsr", "xess", "dlss"};
+            for (int k = 0; k < 3; k++)
+                for (int f : {2, 3, 4, 6})
+                    if (f <= support.max_factor[k])
+                        ch.push_back({std::string(kLabels[k]) + " " + std::to_string(f) + "x",
+                                      std::string(kValues[k]) + "_" + std::to_string(f) + "x"});
+            using G = Port::Config::FrameGen;
+            current = c.frame_gen == G::Off ? "off"
+                                            : std::string(kValues[size_t(c.frame_gen) - 1]) + "_" + std::to_string(c.frame_gen_factor) + "x";
         }
         else
         {

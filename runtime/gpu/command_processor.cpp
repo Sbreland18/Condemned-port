@@ -395,13 +395,52 @@ void CommandProcessor::TraceDraw(uint32_t opcode, const uint32_t* data, uint32_t
     LOG_GPU(INFO, "%s", line.c_str());
 }
 
+// Frame generation (graphics.ini FrameGeneration; rhi.h FrameGenInputs): this frame's scene
+// buffers and HUD-less colour for the device's present, or none (a frame without the 3D scene,
+// or a debug view on screen): generation pauses on it.
+void CommandProcessor::SetFrameGenerationInputs(uint64_t swap_index, bool debug_view)
+{
+    if (Port::Config::Get().frame_gen == Port::Config::FrameGen::Off)
+        return; // VERIFIED_NOOP: frame generation off; the device has no SDK to give inputs to
+    const auto now = std::chrono::steady_clock::now();
+    const float frame_ms = m_fg_frames == 0 ? 16.7f : std::chrono::duration<float, std::milli>(now - m_last_fg_frame).count();
+    m_last_fg_frame = now;
+    Rhi::Texture* hudless = m_masks.HudLessColour();
+    if (hudless == nullptr)
+        hudless = m_front; // no HUD drawn over the scene this frame: the frame itself
+    if (debug_view || m_scene.Exported() != swap_index || hudless == nullptr || m_scene.DeviceDepth() == nullptr ||
+        m_scene.MotionVectors() == nullptr)
+    {
+        m_device->SetFrameGenerationInputs(nullptr);
+        m_fg_reset = true;
+        return;
+    }
+    Rhi::FrameGenInputs in;
+    in.hudless = hudless;
+    in.depth = m_scene.DeviceDepth();
+    in.motion = m_scene.MotionVectors();
+    in.render_width = in.depth->Width();
+    in.render_height = in.depth->Height();
+    in.jitter[0] = m_jittered ? m_jitter[0] : 0.0f;
+    in.jitter[1] = m_jittered ? m_jitter[1] : 0.0f;
+    in.frame_ms = frame_ms;
+    in.near_plane = m_scene.NearPlane();
+    in.fov_y = m_scene.FovY();
+    in.reset = m_fg_reset || !m_scene.HasHistory();
+    in.camera = &m_scene.Camera();
+    in.frame = swap_index;
+    m_device->SetFrameGenerationInputs(&in);
+    m_fg_reset = false;
+    m_fg_frames++;
+}
+
 void CommandProcessor::EndFrame(uint64_t swap_index)
 {
     FlushShadowLight();
     // Element masks (element_masks.h), before the scene buffers' frame ends (their copy of the
     // motion target, with the arms flags, is this frame's until then).
     Rhi::Texture* mask_view = nullptr;
-    if (Port::Config::Get().mask_buffers && m_front != nullptr)
+    if (Port::Config::Get().MasksWanted() && m_front != nullptr)
     {
         Rhi::Texture* motion = m_scene.ObjectMotionThisFrame();
         mask_view = m_masks.EndFrame(swap_index, *m_front, motion, motion != nullptr ? motion->Width() : 0, motion != nullptr ? motion->Height() : 0);
@@ -411,6 +450,7 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         m_present = mask_view;
     EndCaptureFrame(swap_index);
     EndObjectFrame();
+    SetFrameGenerationInputs(swap_index, mask_view != nullptr);
     if (!m_jittered)
         m_upscaler_reset = true; // a frame without the 3D scene: the next one starts afresh
     UpdateUpscaler();

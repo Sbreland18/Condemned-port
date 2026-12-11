@@ -5,6 +5,7 @@
 #include "d3d12_backend.h"
 #include "d3d12_antilag.h"
 #include "d3d12_direct_storage.h"
+#include "d3d12_frame_generation.h"
 #include "d3d12_streamline.h"
 #include "d3d12_upscalers.h"
 #include "dlss5_slot.h"
@@ -352,8 +353,12 @@ namespace
             SavePipelineLibrary();
             if (m_fence_event != nullptr)
                 CloseHandle(m_fence_event);
-            if (m_present_slot != nullptr)
-                CloseHandle(m_present_slot);
+            if (m_framegen != nullptr)
+                ReleaseSwapChain(); // the SDK's swap chain, then the SDK
+            if (HANDLE slot = m_present_slot.load(); slot != nullptr)
+                CloseHandle(slot);
+            for (HANDLE old : m_old_present_slots)
+                CloseHandle(old);
             m_antilag.reset(); // its interface before the device
             if (m_streamline != nullptr)
             {
@@ -473,32 +478,17 @@ namespace
             m_queue->SetName(L"Condemned direct queue");
             CreateFrameTimer(); // optional: GpuFrameMs then reports 0
 
-            DXGI_SWAP_CHAIN_DESC1 sc{};
-            sc.Width = width;
-            sc.Height = height;
             ChooseOutputFormat();
-            sc.Format = m_back_format;
-            sc.SampleDesc.Count = 1;
-            sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            sc.BufferCount = kBackBufferCount;
-            sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
             // Tearing presents (sync interval 0 with VSync off: VRR displays, uncapped rates).
             ComPtr<IDXGIFactory5> factory5;
             BOOL tearing = FALSE;
             if (SUCCEEDED(m_factory.As(&factory5)) &&
                 SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))))
                 m_tearing = tearing != FALSE;
-            sc.Flags = SwapChainFlags();
             LOG_GPU(INFO, "D3D12: tearing presents %s", m_tearing ? "supported" : "not supported");
-            ComPtr<IDXGISwapChain1> swap_chain;
-            if (!Check(m_factory->CreateSwapChainForHwnd(m_queue.Get(), m_hwnd, &sc, nullptr, nullptr, &swap_chain),
-                       "CreateSwapChainForHwnd") ||
-                !Check(swap_chain.As(&m_swap_chain), "IDXGISwapChain3") ||
-                !Check(m_swap_chain->SetMaximumFrameLatency(kMaxFrameLatency), "SetMaximumFrameLatency"))
+            if (!MakeSwapChain(width, height))
                 return false;
-            m_present_slot = m_swap_chain->GetFrameLatencyWaitableObject();
-            m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER); // SDL handles fullscreen
-            if (m_hdr && !SetHdrColorSpace())
+            if (m_hdr && !m_hdr_space_set)
             {
                 // The display reported HDR but the swap chain refused the colour space: SDR.
                 m_hdr = false;
@@ -534,10 +524,306 @@ namespace
             QueryCapabilities();
             m_width = width;
             m_height = height;
+            ProbeFrameGeneration();
             LOG_GPU(INFO, "D3D12 device on \"%s\": %ux%u, %u back buffers", m_adapter_name.c_str(), width, height,
                     kBackBufferCount);
             return true;
         }
+
+
+        // The swap chain for the window at width x height: the frame generation SDK's when one
+        // is set (m_framegen; Streamline's proxy for DLSS, made through its factory proxy like
+        // the plain one), else DXGI's. Its frame-latency waitable object paces the game thread
+        // (LatencySleep); a handle replaced here is closed with the device, as the game thread
+        // may be waiting on it.
+        bool MakeSwapChain(uint32_t width, uint32_t height)
+        {
+            DXGI_SWAP_CHAIN_DESC1 sc{};
+            sc.Width = width;
+            sc.Height = height;
+            sc.Format = m_back_format;
+            sc.SampleDesc.Count = 1;
+            sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sc.BufferCount = kBackBufferCount;
+            sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            sc.Flags = SwapChainFlags();
+            ComPtr<IDXGISwapChain1> swap_chain;
+            if (m_framegen != nullptr && m_framegen->OwnsSwapChain())
+            {
+                // The SDK makes the window's swap chain from a native factory (not Streamline's
+                // proxy: the SDK's swap chain presents itself).
+                ComPtr<IDXGIFactory2> native;
+                if (!Check(CreateDXGIFactory2(0, IID_PPV_ARGS(&native)), "CreateDXGIFactory2 (frame generation)"))
+                    return false;
+                // And the native queue: with Streamline loaded m_queue is its proxy, which DXGI
+                // cannot present from.
+                ComPtr<ID3D12CommandQueue> queue = m_queue;
+                if (m_streamline != nullptr)
+                    if (void* base = m_streamline->Native(m_queue.Get()); base != nullptr)
+                        queue.Attach(static_cast<ID3D12CommandQueue*>(base));
+                Rhi::D3D12::FrameGenSwapChainDesc desc;
+                desc.hwnd = reinterpret_cast<HWND__*>(m_hwnd);
+                desc.desc = &sc;
+                desc.factory = native.Get();
+                desc.queue = queue.Get();
+                IDXGISwapChain4* sdk_chain = nullptr;
+                if (!m_framegen->CreateSwapChain(desc, &sdk_chain) || sdk_chain == nullptr)
+                    return false;
+                swap_chain.Attach(sdk_chain);
+            }
+            else if (!Check(m_factory->CreateSwapChainForHwnd(m_queue.Get(), m_hwnd, &sc, nullptr, nullptr, &swap_chain),
+                            "CreateSwapChainForHwnd"))
+                return false;
+            if (!Check(swap_chain.As(&m_swap_chain), "IDXGISwapChain3"))
+                return false;
+            if (FAILED(m_swap_chain->SetMaximumFrameLatency(kMaxFrameLatency)))
+                LOG_GPU(WARN, "D3D12: the swap chain refused SetMaximumFrameLatency; the game thread is paced without it");
+            HANDLE slot = m_swap_chain->GetFrameLatencyWaitableObject();
+            if (HANDLE old = m_present_slot.exchange(slot); old != nullptr)
+                m_old_present_slots.push_back(old);
+            m_factory->MakeWindowAssociation(m_hwnd, DXGI_MWA_NO_ALT_ENTER); // SDL handles fullscreen
+            m_hdr_space_set = m_hdr && SetHdrColorSpace();
+            return true;
+        }
+
+        // Frame generation on this GPU (FrameGenerationMax), once at start; the reason for each
+        // SDK that is not available is logged.
+        void ProbeFrameGeneration()
+        {
+            std::string why[3];
+            m_fg_max[0] = Rhi::D3D12::FsrFrameGenMax(m_device.Get(), why[0]);
+            m_fg_max[1] = Rhi::D3D12::XessFrameGenMax(m_device.Get(), m_queue.Get(), why[1]);
+            if (m_streamline != nullptr)
+                m_fg_max[2] = m_streamline->DlssFrameGenMax(why[2]);
+            else
+                why[2] = m_vendor_id == 0x10DE ? "Streamline is not loaded" : "not an NVIDIA GPU";
+            static const char* kNames[3] = {"AMD FSR", "Intel XeSS", "NVIDIA DLSS"};
+            for (int i = 0; i < 3; i++)
+                if (m_fg_max[i] != 0)
+                    LOG_GPU(INFO, "Frame generation: %s available, up to %ux", kNames[i], m_fg_max[i]);
+                else
+                    LOG_GPU(INFO, "Frame generation: %s unavailable: %s", kNames[i], why[i].c_str());
+        }
+
+        // The swap chain's teardown with frame generation (FrameGenBackend::Shutdown): GPU idle,
+        // generation off, back buffers and swap chain released, then the SDK.
+        void ReleaseSwapChain()
+        {
+            WaitIdle();
+            if (m_framegen != nullptr)
+                m_framegen->Shutdown();
+            for (auto& b : m_back_buffers)
+                b.Reset();
+            m_swap_chain.Reset();
+            {
+                std::lock_guard lock(m_fg_mutex);
+                m_framegen.reset();
+            }
+        }
+
+    public:
+        uint32_t FrameGenerationMax(Rhi::FrameGenKind kind) const override
+        {
+            return kind == Rhi::FrameGenKind::Off ? 0 : m_fg_max[size_t(kind) - 1];
+        }
+        Rhi::FrameGenKind FrameGeneration() const override { return m_fg_kind.load(); }
+
+        bool SetFrameGeneration(Rhi::FrameGenKind kind, uint32_t factor) override
+        {
+            if (factor < 2)
+                kind = Rhi::FrameGenKind::Off;
+            if (kind == m_fg_kind.load() && (kind == Rhi::FrameGenKind::Off || factor == m_fg_factor))
+                return true;
+            if (m_open)
+                return false; // between frames only
+            static const char* kNames[4] = {"off", "AMD FSR", "Intel XeSS", "NVIDIA DLSS"};
+            std::unique_ptr<Rhi::D3D12::FrameGenBackend> backend;
+            bool ok = true;
+            if (kind != Rhi::FrameGenKind::Off)
+            {
+                const uint32_t max = FrameGenerationMax(kind);
+                std::string error;
+                if (max == 0)
+                    error = "not available on this GPU (see the start of the log)";
+                else
+                {
+                    const uint32_t use = std::min(factor, max);
+                    if (use < factor)
+                        LOG_GPU(WARN, "Frame generation: %ux asked for, %s allows %ux here", factor, kNames[size_t(kind)], max);
+                    switch (kind)
+                    {
+                    case Rhi::FrameGenKind::Fsr:
+                        backend = Rhi::D3D12::CreateFsrFrameGen(m_device.Get(), use, m_width, m_height, m_width, m_height,
+                                                                uint32_t(m_back_format), m_hdr, error);
+                        break;
+                    case Rhi::FrameGenKind::Xess:
+                        backend = Rhi::D3D12::CreateXessFrameGen(m_device.Get(), m_queue.Get(), use, error);
+                        break;
+                    default:
+                        backend = Rhi::D3D12::CreateDlssFrameGen(m_streamline.get(), use, error);
+                        break;
+                    }
+                }
+                if (backend == nullptr)
+                {
+                    LOG_GPU(WARN, "Frame generation: %s not started: %s", kNames[size_t(kind)], error.c_str());
+                    ok = false;
+                    if (m_fg_kind == Rhi::FrameGenKind::Off)
+                        return false; // nothing to change
+                }
+            }
+            ReleaseSwapChain();
+            {
+                std::lock_guard lock(m_fg_mutex);
+                m_framegen = std::move(backend);
+            }
+            if (m_framegen != nullptr && (!MakeSwapChain(m_width, m_height) || !CreateBackBufferViews()))
+            {
+                LOG_GPU(ERROR, "Frame generation: %s could not make its swap chain; the plain swap chain instead", kNames[size_t(kind)]);
+                ReleaseSwapChain();
+                ok = false;
+            }
+            if (m_framegen == nullptr && (!MakeSwapChain(m_width, m_height) || !CreateBackBufferViews()))
+            {
+                LOG_GPU(ERROR, "D3D12: the swap chain could not be made again");
+                return false;
+            }
+            m_fg_kind = m_framegen != nullptr ? kind : Rhi::FrameGenKind::Off;
+            m_fg_factor = m_framegen != nullptr ? factor : 0;
+            m_fg_present_id = 0;
+            m_fg_inputs_set = false;
+            m_fg_stats.last_present_count = 0; // a new swap chain counts its presents from 0
+            if (m_framegen != nullptr)
+                LOG_GPU(INFO, "Frame generation: %s on, %ux (%u generated per rendered frame), %ux%u", m_framegen->Name().c_str(),
+                        m_framegen->Factor(), m_framegen->Factor() - 1, m_width, m_height);
+            else
+                LOG_GPU(INFO, "Frame generation: off (the plain swap chain)");
+            return ok;
+        }
+
+        void SetFrameGenerationInputs(const Rhi::FrameGenInputs* inputs) override
+        {
+            m_fg_inputs_set = inputs != nullptr;
+            if (inputs != nullptr)
+                m_fg_inputs = *inputs;
+        }
+
+        bool TakeFrameGenerationStats(Rhi::FrameGenStats& stats) override
+        {
+            stats = Rhi::FrameGenStats{};
+            stats.rendered = m_fg_stats.rendered;
+            stats.latency_ms = m_fg_stats.latency_n != 0 ? m_fg_stats.latency_sum / double(m_fg_stats.latency_n) : 0.0;
+            stats.present_ms = m_fg_stats.rendered != 0 ? m_fg_stats.present_sum / double(m_fg_stats.rendered) : 0.0;
+            uint64_t displayed = 0;
+            if (m_framegen != nullptr && m_framegen->TakeDisplayed(displayed))
+                stats.displayed = displayed;
+            else
+            {
+                // The swap chain's own count of presents (frame statistics), where it keeps one.
+                DXGI_FRAME_STATISTICS fs{};
+                if (m_swap_chain != nullptr && SUCCEEDED(m_swap_chain->GetFrameStatistics(&fs)))
+                {
+                    if (m_fg_stats.last_present_count != 0 && fs.PresentCount >= m_fg_stats.last_present_count)
+                        stats.displayed = fs.PresentCount - m_fg_stats.last_present_count;
+                    m_fg_stats.last_present_count = fs.PresentCount;
+                }
+            }
+            const uint64_t keep = m_fg_stats.last_present_count;
+            m_fg_stats = FrameGenCounters{};
+            m_fg_stats.last_present_count = keep;
+            return true;
+        }
+
+    private:
+        // The frame's frame generation inputs (RecordFrameGeneration), into the open list before
+        // it closes: the HUD-less colour drawn into a back-buffer-sized texture the way the
+        // frame is presented (the black bars outside `rect`), then the SDK's per-frame work.
+        void RecordFrameGeneration(const D3D12_VIEWPORT& vp, const void* blit_constants, uint32_t blit_size)
+        {
+            Rhi::D3D12::FrameGenFrame frame;
+            const Rhi::D3D12::FrameGenFrame* pass = nullptr;
+            const Rhi::FrameGenInputs& in = m_fg_inputs;
+            PIXScopedEvent event(m_list.Get(), "Frame generation: inputs");
+            if (m_fg_inputs_set && in.hudless != nullptr && in.depth != nullptr && in.motion != nullptr && vp.Width >= 1.0f &&
+                vp.Height >= 1.0f)
+            {
+                if (m_fg_hudless == nullptr || m_fg_hudless->Width() != m_width || m_fg_hudless->Height() != m_height ||
+                    static_cast<D3D12Texture&>(*m_fg_hudless).resource->GetDesc().Format != m_back_format)
+                {
+                    Rhi::TextureDesc td;
+                    td.width = m_width;
+                    td.height = m_height;
+                    td.format = m_hdr ? Rhi::Format::R10G10B10A2_UNORM : Rhi::Format::R8G8B8A8_UNORM;
+                    td.render_target = true;
+                    td.clear_color[3] = 1.0f; // cleared to black (the bars)
+                    td.name = "Frame generation: HUD-less colour (back buffer size)";
+                    m_fg_hudless = CreateTexture(td);
+                }
+                if (m_fg_hudless != nullptr)
+                {
+                    auto& target = static_cast<D3D12Texture&>(*m_fg_hudless);
+                    auto& hudless = static_cast<D3D12Texture&>(*in.hudless);
+                    auto& depth = static_cast<D3D12Texture&>(*in.depth);
+                    auto& motion = static_cast<D3D12Texture&>(*in.motion);
+                    {
+                        PIXScopedEvent blit(m_list.Get(), "Frame generation: HUD-less colour");
+                        Use(target, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        // The present pass's constants with the HUD-less colour as the source.
+                        std::vector<uint8_t> constants(static_cast<const uint8_t*>(blit_constants),
+                                                       static_cast<const uint8_t*>(blit_constants) + blit_size);
+                        const uint32_t texture = TextureIndex(hudless, Rhi::Swizzle{});
+                        std::memcpy(constants.data(), &texture, sizeof(texture));
+                        TransitionPending();
+                        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(uint32_t(target.rtv));
+                        const float black[4] = {0, 0, 0, 1};
+                        m_list->ClearRenderTargetView(rtv, black, 0, nullptr);
+                        m_list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+                        const D3D12_RECT sc{0, 0, LONG(m_width), LONG(m_height)};
+                        m_list->RSSetViewports(1, &vp);
+                        m_list->RSSetScissorRects(1, &sc);
+                        m_list->SetPipelineState(m_blit.Get());
+                        m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        SetConstants(Rhi::ConstantBlock::Shared, constants.data(), blit_size);
+                        m_list->DrawInstanced(3, 1, 0, 0);
+                    }
+                    constexpr D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    Use(target, read);
+                    Use(depth, read);
+                    Use(motion, read);
+                    frame.hudless = target.resource.Get();
+                    frame.depth = depth.resource.Get();
+                    frame.motion = motion.resource.Get();
+                    frame.rect[0] = uint32_t(std::lround(vp.TopLeftX));
+                    frame.rect[1] = uint32_t(std::lround(vp.TopLeftY));
+                    frame.rect[2] = std::min(uint32_t(std::lround(vp.Width)), m_width - frame.rect[0]);
+                    frame.rect[3] = std::min(uint32_t(std::lround(vp.Height)), m_height - frame.rect[1]);
+                    frame.back_width = m_width;
+                    frame.back_height = m_height;
+                    frame.inputs = &in;
+                    pass = &frame;
+                }
+            }
+            m_fg_frame_id = m_fg_kind == Rhi::FrameGenKind::Fsr ? ++m_fg_present_id : m_latency_frame.load();
+            {
+                PIXScopedEvent sdk(m_list.Get(), pass != nullptr ? "Frame generation: SDK inputs" : "Frame generation: paused (no 3D scene)");
+                m_framegen->Frame(m_list.Get(), pass, m_fg_frame_id);
+            }
+            BindRootState();
+            m_fg_inputs_set = false;
+        }
+
+        // Present markers: Reflex / PC Latency through Streamline, or XeLL while XeSS frame
+        // generation runs.
+        void MarkPresent(Rhi::LatencyMarker marker, uint64_t frame)
+        {
+            if (m_streamline != nullptr)
+                m_streamline->Mark(marker, frame);
+            std::lock_guard lock(m_fg_mutex);
+            if (m_framegen != nullptr && m_framegen->OwnsLatency())
+                m_framegen->MarkLatency(marker, frame);
+        }
+
+    public:
 
         std::string AdapterName() const override { return m_adapter_name; }
         Rhi::RenderCaps Capabilities() const override { return m_caps; }
@@ -977,13 +1263,21 @@ namespace
         // yet does not leave the game thread waiting on a slot that will not come.
         void LatencySleep(uint64_t frame) override
         {
-            if (m_present_slot != nullptr && m_slot_waits < m_presents.load() + kMaxFrameLatency)
+            if (HANDLE slot = m_present_slot.load(); slot != nullptr && m_slot_waits < m_presents.load() + kMaxFrameLatency)
             {
                 m_slot_waits++;
-                if (WaitForSingleObjectEx(m_present_slot, 1000, TRUE) == WAIT_TIMEOUT && !m_slot_timeout_logged)
+                if (WaitForSingleObjectEx(slot, 1000, TRUE) == WAIT_TIMEOUT && !m_slot_timeout_logged)
                 {
                     m_slot_timeout_logged = true;
                     LOG_GPU(WARN, "D3D12: no present slot after 1 s (frame %llu); continuing", static_cast<unsigned long long>(frame));
+                }
+            }
+            {
+                std::lock_guard lock(m_fg_mutex);
+                if (m_framegen != nullptr && m_framegen->OwnsLatency())
+                {
+                    m_framegen->LatencySleep(frame); // XeLL in place of Reflex / Anti-Lag 2
+                    return;
                 }
             }
             if (m_streamline != nullptr)
@@ -995,8 +1289,9 @@ namespace
         {
             if (marker == Rhi::LatencyMarker::RenderSubmitEnd)
                 m_latency_frame = frame;
-            if (m_streamline != nullptr)
-                m_streamline->Mark(marker, frame);
+            if (marker == Rhi::LatencyMarker::SimulationStart)
+                m_sim_start[frame % m_sim_start.size()] = {frame, std::chrono::steady_clock::now()};
+            MarkPresent(marker, frame);
         }
 
         void TagHudLessColour(Rhi::Texture& colour, uint64_t frame) override
@@ -1038,24 +1333,34 @@ namespace
                 return false;
             const uint32_t back = m_swap_chain->GetCurrentBackBufferIndex();
             ID3D12Resource* back_buffer = m_back_buffers[back].Get();
+            D3D12_VIEWPORT fg_vp{};
+            struct
+            {
+                uint32_t texture, sampler;
+                float paper_white, peak;
+                float color[12];
+            } constants{};
             {
                 PIXScopedEvent event(m_list.Get(), "Present");
                 Barrier(back_buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 const D3D12_CPU_DESCRIPTOR_HANDLE rtv = Rtv(back);
                 const float black[4] = {0, 0, 0, 1};
-                m_list->ClearRenderTargetView(rtv, black, 0, nullptr);
-                if (present != nullptr && present->Width() != 0 && present->Height() != 0)
+                const bool picture = present != nullptr && present->Width() != 0 && present->Height() != 0;
+                // Fit with the aspect ratio kept.
+                const float sx = picture ? float(m_width) / float(present->Width()) : 1.0f;
+                const float sy = picture ? float(m_height) / float(present->Height()) : 1.0f;
+                const float s = std::min(sx, sy);
+                const float w = picture ? float(present->Width()) * s : 0.0f, h = picture ? float(present->Height()) * s : 0.0f;
+                // Black where the picture does not cover (bars, or no picture yet). Only then:
+                // the frame generation SDKs' back buffers have no optimised clear colour.
+                if (!picture || std::lround(w) < LONG(m_width) || std::lround(h) < LONG(m_height))
+                    m_list->ClearRenderTargetView(rtv, black, 0, nullptr);
+                if (picture)
                 {
-                    // Fit with the aspect ratio kept.
-                    const float sx = float(m_width) / float(present->Width()), sy = float(m_height) / float(present->Height());
-                    const float s = std::min(sx, sy);
-                    const float w = float(present->Width()) * s, h = float(present->Height()) * s;
-                    struct
-                    {
-                        uint32_t texture, sampler;
-                        float paper_white, peak;
-                        float color[12];
-                    } constants{TextureIndex(*present, Rhi::Swizzle{}), m_linear_clamp, m_paper_white, m_peak, {}};
+                    constants.texture = TextureIndex(*present, Rhi::Swizzle{});
+                    constants.sampler = m_linear_clamp;
+                    constants.paper_white = m_paper_white;
+                    constants.peak = m_peak;
                     std::memcpy(constants.color, m_color, sizeof(m_color));
                     constants.color[7] = m_hdr ? m_hdr_black : 0.0f;               // g_Color1.w
                     constants.color[11] = m_hdr && m_test_pattern ? 1.0f : 0.0f; // g_Color2.w
@@ -1069,6 +1374,7 @@ namespace
                     m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     SetConstants(Rhi::ConstantBlock::Shared, &constants, sizeof(constants));
                     m_list->DrawInstanced(3, 1, 0, 0);
+                    fg_vp = vp;
                 }
                 if (m_overlay_data != nullptr && m_overlay_data->CmdListsCount > 0)
                     DrawOverlay(rtv);
@@ -1082,6 +1388,8 @@ namespace
                 else
                     Barrier(back_buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
             }
+            if (m_framegen != nullptr)
+                RecordFrameGeneration(fg_vp, &constants, uint32_t(sizeof(constants)));
             PIXEndEvent(m_list.Get()); // "Frame"
             if (m_timestamps != nullptr)
             {
@@ -1096,14 +1404,28 @@ namespace
             ID3D12CommandList* lists[] = {m_list.Get()};
             m_queue->ExecuteCommandLists(1, lists);
             const uint64_t latency_frame = m_latency_frame.load();
-            if (m_streamline != nullptr)
-                m_streamline->Mark(Rhi::LatencyMarker::PresentStart, latency_frame);
+            MarkPresent(Rhi::LatencyMarker::PresentStart, latency_frame);
+            if (m_framegen != nullptr)
+                m_framegen->BeforePresent(m_fg_frame_id);
+            const auto present_start = std::chrono::steady_clock::now();
             const HRESULT result =
                 m_swap_chain->Present(sync_interval, sync_interval == 0 && m_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+            const auto present_end = std::chrono::steady_clock::now();
             DrainDebugMessages();
             m_presents.fetch_add(1);
-            if (m_streamline != nullptr)
-                m_streamline->Mark(Rhi::LatencyMarker::PresentEnd, latency_frame);
+            MarkPresent(Rhi::LatencyMarker::PresentEnd, latency_frame);
+            // Frame generation statistics (TakeFrameGenerationStats): rendered frames, the
+            // Present call's time and the time from the frame's simulation start to its present.
+            m_fg_stats.rendered++;
+            m_fg_stats.present_sum += std::chrono::duration<double, std::milli>(present_end - present_start).count();
+            {
+                const auto& start = m_sim_start[latency_frame % m_sim_start.size()];
+                if (start.first == latency_frame && start.second.time_since_epoch().count() != 0)
+                {
+                    m_fg_stats.latency_sum += std::chrono::duration<double, std::milli>(present_end - start.second).count();
+                    m_fg_stats.latency_n++;
+                }
+            }
             Frame& f = m_frames[m_frame_slot];
             f.fence_value = ++m_fence_counter;
             m_queue->Signal(m_fence.Get(), f.fence_value);
@@ -1249,6 +1571,27 @@ namespace
                 return true;
             if (m_open)
                 return false; // only between frames
+            if (m_framegen != nullptr)
+            {
+                // Frame generation: the SDK's swap chain made again at the new size (DLSS-G and
+                // XeSS-FG want generation off around a resize; FSR's context has the size).
+                // The plain swap chain is made at the new size, so that it is right if the SDK
+                // then refuses.
+                const Rhi::FrameGenKind kind = m_fg_kind.load();
+                const uint32_t factor = m_fg_factor;
+                const uint32_t old_width = m_width, old_height = m_height;
+                m_width = width;
+                m_height = height;
+                if (!SetFrameGeneration(Rhi::FrameGenKind::Off, 0))
+                {
+                    m_width = old_width;
+                    m_height = old_height;
+                    return false;
+                }
+                SetFrameGeneration(kind, factor);
+                LOG_GPU(INFO, "D3D12 back buffers resized to %ux%u (frame generation swap chain made again)", width, height);
+                return true;
+            }
             WaitIdle();
             for (auto& b : m_back_buffers)
                 b.Reset();
@@ -4376,7 +4719,26 @@ namespace
         std::atomic<float> m_gpu_frame_ms{0.0f};
         // Frame pacing (LatencySleep): the swap chain's frame-latency waitable object, presents
         // made (GPU thread) and waits on it (game thread).
-        HANDLE m_present_slot = nullptr;
+        std::atomic<HANDLE> m_present_slot{nullptr};
+        std::vector<HANDLE> m_old_present_slots; // replaced by MakeSwapChain; closed with the device
+        bool m_hdr_space_set = false;
+        // Frame generation (SetFrameGeneration): the SDK, guarded by m_fg_mutex where the game
+        // thread reaches it (LatencySleep, MarkLatency); swapped on the GPU thread between frames.
+        std::unique_ptr<Rhi::D3D12::FrameGenBackend> m_framegen;
+        std::mutex m_fg_mutex;
+        std::atomic<Rhi::FrameGenKind> m_fg_kind{Rhi::FrameGenKind::Off}; // read by the game thread too
+        uint32_t m_fg_factor = 0;
+        uint32_t m_fg_max[3] = {}; // FSR, XeSS, DLSS
+        Rhi::FrameGenInputs m_fg_inputs{};
+        bool m_fg_inputs_set = false;
+        std::unique_ptr<Rhi::Texture> m_fg_hudless;
+        uint64_t m_fg_present_id = 0, m_fg_frame_id = 0;
+        struct FrameGenCounters
+        {
+            uint64_t rendered = 0, latency_n = 0, last_present_count = 0;
+            double present_sum = 0, latency_sum = 0;
+        } m_fg_stats;
+        std::array<std::pair<uint64_t, std::chrono::steady_clock::time_point>, 16> m_sim_start{};
         std::atomic<uint64_t> m_presents{0};
         uint64_t m_slot_waits = 0;
         bool m_slot_timeout_logged = false;

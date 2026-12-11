@@ -1100,7 +1100,8 @@ the same calls (`Rhi::Device::SetLowLatency` and `LatencySleep`), implemented by
   - Its frame-rate limiter is not used (0); the port's own limiter stays in charge.
 - **Modes.** Off, or On. Anti-Lag 2 has no Boost, so On + Boost is On.
 - **Not used:** `MarkEndOfFrameRendering` and `SetFrameGenFrameType`, which are for frame
-  generation only (the SDK's header). There is no frame generation yet.
+  generation only (the SDK's header). Frame generation came later ("Frame generation" below);
+  these two calls are still not made (docs/open-items.md).
 
 ### Verification
 
@@ -1762,3 +1763,143 @@ Verified (2026-12-10, scratch config, RTX 3080 Ti):
 Not yet seen: the automatic switch with a real DualSense in the hand (no PlayStation pad was
 connected to the test PC), and the X / Y / focused / trigger prompts on screen. Those were
 drawn and checked from the package, not in game.
+
+## Frame generation (DLSS, FSR, XeSS)
+
+Added 2026-12-11 (CLAUDE.md §5.5). The files come from the SDK releases already pinned
+(`tools/fetch_sdks.py`, commit f5a93fa; licences in docs/third-party-licenses.md).
+
+### What it does
+
+- **Setting.** graphics.ini `FrameGeneration`: `off` (the default), or `fsr`, `xess` or `dlss`
+  with `_2x`, `_3x`, `_4x` or `_6x` (e.g. `dlss_4x`). Also on PC Settings > Graphics >
+  "Frame generation". The row offers Off plus each SDK this GPU runs, at each multiple it
+  allows, from the device's check at start. Changes apply between frames.
+- **Where.** Behind the RHI: `Rhi::Device::SetFrameGeneration`, `FrameGenerationMax`,
+  `SetFrameGenerationInputs` and `TakeFrameGenerationStats` (rhi.h). The D3D12 backend owns one
+  `FrameGenBackend` (d3d12_frame_generation.h):
+  - FSR: d3d12_framegen_fsr.cpp;
+  - XeSS: d3d12_framegen_xess.cpp;
+  - DLSS: in d3d12_streamline.cpp.
+
+  Vulkan reports none: no Vulkan frame generation is pinned.
+- **Swap chain.** Turning it on, off, or to another SDK remakes the swap chain:
+  - GPU idle, generation off, back buffers and swap chain released, then the SDK;
+  - FSR and XeSS make their own replacement swap chains, from a native DXGI factory and the
+    native queue. With Streamline loaded, the queue is Streamline's proxy, and DXGI crashed
+    presenting from it, so the native queue comes from `slGetNativeInterface`;
+  - DLSS loads its Streamline plugin and the swap chain is made through Streamline's factory
+    proxy, as usual. The plugin is unloaded again while DLSS frame generation is off
+    (Streamline's DLSS-G guide, section 18);
+  - a window resize remakes it the same way.
+- **Inputs, each frame with the 3D scene** (`CommandProcessor::SetFrameGenerationInputs`):
+  - the scene buffers' depth and motion vectors (render size, pixels, no jitter), the jitter
+    offset, the camera, the near plane and the field of view;
+  - the HUD-less colour from the element masks: the frame before the HUD is drawn. The masks
+    are built whenever frame generation is on, whatever `MaskBuffers` says;
+  - the device draws the HUD-less colour into a back-buffer-sized texture, the way the frame
+    is presented, with the same aspect fit, black bars and colour filter. Each SDK finds the
+    HUD and the performance overlay as the difference from it, so they are not warped:
+    - FSR: HUD-less colour and generation rectangle;
+    - XeSS: `UI_MODE_BACKBUFFER_HUDLESS`;
+    - DLSS: HUD-less colour and back buffer area tags.
+- **Frames without the 3D scene** (menus, loading screens, a debug view) pause generation, and
+  the next frame with the scene starts afresh.
+- **Latency.**
+  - DLSS frame generation turns Reflex on while it runs: Streamline requires it.
+  - XeSS frame generation requires Intel's Xe Low Latency (XeLL). The device routes the
+    game thread's sleep and the latency markers to XeLL in place of Reflex or Anti-Lag 2.
+- **VSync.** The setting is kept. The SDKs pace the generated frames between the rendered
+  ones, and with VSync on the rendered rate is capped at half the refresh rate.
+- **PIX markers:** "Frame generation: inputs", "...: HUD-less colour", "...: SDK inputs" or
+  "...: paused (no 3D scene)".
+- **PSO pre-build:**
+  - XeSS builds its pipelines when its context is made (`xefgSwapChainD3D12BuildPipelines`,
+    non-blocking);
+  - FSR and DLSS keep theirs inside the SDK;
+  - the HUD-less draw reuses the present pass's pipeline.
+- **Statistics:** every 10 s the log has "Frame generation on/off: rendered fps, displayed fps,
+  simulation start to present, Present". It is logged with frame generation off as well,
+  for comparison.
+- **Testing flag:** `--fg-generated-only` makes FSR and XeSS present only their generated
+  frames, so that a screen capture shows them.
+
+### Hardware
+
+On this PC (RTX 3080 Ti), the start-up check logs:
+
+- FSR: available, up to 2x (FSR 3.1.6 frame generation generates one frame on any GPU);
+- XeSS: available, up to 2x (XeSS-FG 1.3.1; more than one generated frame needs Intel Arc);
+- DLSS: unavailable, `eErrorNoSupportedAdapterFound` (it needs a GeForce RTX 40 or later). The
+  menu does not offer it, and `FrameGeneration = dlss_2x` in graphics.ini is logged and left
+  off.
+
+### Measured (2026-12-11, RTX 3080 Ti, 1728x720 window, 144 Hz, HDR10)
+
+Each line is a 10 s average from the log, in the opening alley after the intro, with the
+same scripted run each time. "Latency" is from the frame's simulation start to its Present
+returning.
+
+| FrameGeneration | Low latency | Rendered fps | Displayed fps | Latency | Present call |
+|---|---|---|---|---|---|
+| off | Reflex On | 69.7 | 69.7 | 41.8 ms | 0.28 ms |
+| fsr_2x | Reflex On | 66.5 | 132.9 | 43.8 ms | 0.27 ms |
+| xess_2x | XeLL | 64.0 | 128.1 | 31.2 ms | 0.90 ms |
+
+In the intro cutscene, with VSync on and the 144 Hz cap:
+
+| FrameGeneration | Rendered fps | Displayed fps | Latency |
+|---|---|---|---|
+| off | 144 | 144 | 8.8 ms |
+| fsr_2x | 72 | 144 | 54 ms |
+| xess_2x | 72 | 144 | 22 ms |
+
+How to read these numbers:
+
+- Generation costs about 5 to 8 % of the rendered rate here.
+- The latency figure does not include the time an SDK holds a rendered frame back to show the
+  generated one first (about half a rendered frame). The real added latency is that much
+  higher.
+- FSR's figure at the VSync cap rises because its swap chain blocks the game's present: 7.4 ms
+  Present calls.
+- XeSS with XeLL had the lowest latency of the three in gameplay.
+
+### Verification
+
+- **Debug layer** (`--gpu-validation`), gameplay with FSR and with XeSS:
+  - no errors or warnings from the port's own calls;
+  - XeSS's own start-up gives five "CreatePlacedResource: Ignoring InitialState" notes
+    (ID 1328, inside the SDK);
+  - the back buffer is now cleared only where the picture does not cover it, as the SDKs'
+    back buffers have no optimised clear colour (ID 820).
+- **Generated frames:** captured from the screen with `--fg-generated-only` in gameplay, with
+  the performance overlay on. For FSR and for XeSS, the health HUD and the overlay text were
+  sharp, with no doubling or smearing.
+- **Switching from the menu**, at run time: Off → AMD FSR 2x → Intel XeSS 2x → AMD FSR 2x →
+  Off. Each change remade the swap chain within a frame, with no crash.
+- **Window resize** with frame generation on, by switching borderless full screen (F11) on and
+  off in gameplay, between 1728x720 and 3440x1440, for FSR and for XeSS:
+  - the SDK's swap chain was remade at each size, with no crash;
+  - generation was back at 2x within about 15 s of the switch (the next full 10 s interval).
+- **Started in borderless 3440x1440:** both SDKs showed twice the rendered rate (FSR 61.5 →
+  122.8, XeSS 60.5 → 121.0, with frame generation off 66.6).
+- **Build and tests:** a clean build with no new warnings; ctest 14/14.
+
+### Limits
+
+- **DLSS frame generation is untested.** It needs an RTX 40 or 50, so neither the Multi Frame
+  Generation multiples (3x/4x/6x) nor Dynamic Multi Frame Generation were run. The code
+  follows Streamline's DLSS-G guide (v2.14.16):
+  - common constants;
+  - depth, motion, HUD-less colour and back buffer tags;
+  - `slDLSSGSetOptions` with the frame count;
+  - Reflex on;
+  - the plugin unloaded while off.
+- **No UI alpha for DLSS.** DLSS is given the HUD-less colour but not a UI alpha image. The
+  element masks mark where the HUD is, but not its alpha.
+- **Moving scenes.** The generated-frame captures were taken with the camera still. Fast
+  camera turns were not captured.
+- **Anti-Lag 2 with FSR frame generation** on AMD GPUs needs `SetFrameGenFrameType`, which is
+  not called. That was not testable here (NVIDIA GPU).
+- **XeLL without frame generation** (the LowLatency setting on Intel GPUs) is not offered.
+- **No Vulkan frame generation.

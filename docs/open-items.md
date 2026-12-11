@@ -269,13 +269,16 @@ pinned. Nothing below was attempted.
 | DLSS 5 | NVIDIA's DLSS 5 interface in Streamline, and an RTX 50 | Slot and masks ready. No public interface, so nothing is guessed. |
 | Neural textures, NRC on non-NVIDIA GPUs | An AMD or Intel GPU | NTC decoding (and the BC7 encode) should run on any D3D12 GPU; unchecked. NRC is NVIDIA-only (CUDA). |
 | Neural textures with a cold driver cache | Clearing the driver's shader cache (outside the repository) | The BC7 warm-up's 3 s first compile is moved to start-up, but that was not re-measured cold |
+| DLSS Frame Generation, and Multi Frame Generation (3x/4x/6x) | A GeForce RTX 40 (2x) or RTX 50 (more) | Added, untested: unavailable on the RTX 3080 Ti (docs/phase4-modern.md "Frame generation") |
+| DLSS Frame Generation UI alpha | A UI alpha image from the element masks | Not added: DLSS gets the HUD-less colour only |
+| Anti-Lag 2 frame types with FSR frame generation | An AMD GPU | Not added: `SetFrameGenFrameType` / `MarkEndOfFrameRendering` are not called |
+| XeSS Low Latency without frame generation | An Intel GPU to check it | Not added: XeLL runs only with XeSS frame generation |
 
 **Downloads that are not pinned**
 
 | Item | Needs | State |
 |---|---|---|
-| Frame generation (DLSS, FSR, XeSS), up to Multi Frame Generation | The SDKs' frame-generation files (the pinned files cover upscaling only); an RTX 50 for more than 2x | Not added (docs/phase4-wrapup.md) |
-| XeSS Low Latency | The XeSS low-latency library, and an Intel GPU to check it | Not added |
+| Frame generation on Vulkan | Vulkan frame generation SDK files (none pinned) | Not added |
 
 **Other systems**
 

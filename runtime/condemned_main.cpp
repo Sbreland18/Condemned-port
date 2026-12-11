@@ -226,6 +226,8 @@ int main(int argc, char** argv)
         }
         else if (strcmp(argv[i], "--no-pause-unfocused") == 0)
             Port::SetIgnoreFocus(true), consumed = 1;
+        else if (strcmp(argv[i], "--fg-generated-only") == 0)
+            Port::SetFrameGenGeneratedOnly(true), consumed = 1;
         else if (strcmp(argv[i], "--dump-xui-schema") == 0 && i + 1 < argc)
         {
             const std::string arg = argv[i + 1];

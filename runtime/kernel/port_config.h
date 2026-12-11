@@ -178,6 +178,19 @@ namespace Port
         // checklist asks. graphics.ini LowLatency (Reflex, its earlier name, is read too).
         enum class LowLatency : unsigned char { Off, On, Boost };
         LowLatency low_latency = LowLatency::On;
+        // Frame generation (docs/phase4-modern.md "Frame generation"; DirectX 12): the SDK's
+        // swap chain presents generated frames between the rendered ones, frame_gen_factor
+        // frames shown per rendered one (2, 3, 4 or 6; more than 2 only where the GPU allows
+        // it, else the most it allows, logged). graphics.ini FrameGeneration: off, or fsr, xess
+        // or dlss with an optional _2x/_3x/_4x/_6x (e.g. dlss_4x). DLSS turns Reflex on while it
+        // runs, XeSS uses Intel XeSS Low Latency in its place. Read each frame (the swap chain
+        // is remade between frames).
+        enum class FrameGen : unsigned char { Off, Fsr, Xess, Dlss };
+        FrameGen frame_gen = FrameGen::Off;
+        unsigned char frame_gen_factor = 2;
+        // The element masks are built when asked for or when frame generation needs their
+        // HUD-less colour.
+        bool MasksWanted() const { return mask_buffers || frame_gen != FrameGen::Off; }
         // Colour filter for colour vision deficiency (CLAUDE.md §5.5), applied as the picture is
         // presented (presenter.cpp): colours a protan, deutan or tritan viewer confuses are moved
         // towards ones they tell apart. graphics.ini ColorFilter; takes effect at once.
@@ -270,6 +283,17 @@ namespace Port
     };
     void SetHdrDisplay(const HdrDisplay& hdr);
     HdrDisplay GetHdrDisplay();
+
+    // Frame generation on this GPU, as the presenter found it at start: per SDK (Config's
+    // FrameGen order: fsr, xess, dlss) the most frames shown per rendered one, 0 where it is not
+    // available; for the PC Settings > Graphics choices.
+    struct FrameGenSupport
+    {
+        bool known = false; // set by the presenter (false before, and on Vulkan: none)
+        unsigned char max_factor[3] = {};
+    };
+    void SetFrameGenSupport(const FrameGenSupport& support);
+    FrameGenSupport GetFrameGenSupport();
     // The HDR calibration page has the focus (patches/xui_menu_input.cpp): the presenter draws
     // the test marks.
     void SetHdrCalibrating(bool on);
@@ -296,6 +320,10 @@ namespace Port
     bool WindowFocused();
     // --no-pause-unfocused (tests, scripted runs): keep running at full rate without focus.
     void SetIgnoreFocus(bool ignore);
+    // --fg-generated-only (testing): frame generation presents only its generated frames, so
+    // that a screen capture shows them (FSR onlyPresentGenerated, XeSS's debug feature).
+    void SetFrameGenGeneratedOnly(bool only);
+    bool FrameGenGeneratedOnly();
 
     // --dump-xui-schema NAMES@OUT (development, tools/xui_mod.py): when the first XUI scene is
     // shown, patches/xui_schema_dump.cpp looks up each class name listed in NAMES and writes the

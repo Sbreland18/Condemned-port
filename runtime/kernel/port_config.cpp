@@ -27,6 +27,7 @@ namespace Port
         std::atomic<bool> g_menu_active{false};
         std::mutex g_hdr_mutex;
         HdrDisplay g_hdr_display;
+        FrameGenSupport g_frame_gen_support; // under g_hdr_mutex
         std::atomic<bool> g_hdr_calibrating{false};
         std::atomic<int> g_prompt_set{0};
 
@@ -202,6 +203,13 @@ DynamicResolution = off
 # Lower input latency: NVIDIA Reflex on NVIDIA GPUs, AMD Anti-Lag 2 on AMD GPUs. off, on, or boost
 # (also keeps the GPU clocks up: a little lower latency, more power).
 LowLatency = on
+
+# Frame generation (DirectX 12): off, or fsr (AMD FSR), xess (Intel XeSS), both on any DirectX 12
+# GPU, or dlss (NVIDIA DLSS, GeForce RTX 40 and later), each optionally with _2x, _3x, _4x or _6x:
+# the frames shown per frame the game renders (e.g. dlss_4x; plain fsr is fsr_2x). Above 2x only
+# where the GPU allows it (DLSS on GeForce RTX 50, XeSS on Intel Arc). The HUD is kept sharp; it
+# adds a little latency, so DLSS turns Reflex on and XeSS uses XeSS Low Latency while it runs.
+FrameGeneration = off
 
 # Colour filter for colour vision deficiency: off, protanopia, deuteranopia or tritanopia.
 # Colours that are hard to tell apart with that deficiency are shifted towards ones that are not.
@@ -517,6 +525,32 @@ Preset = auto
                             c.dynamic_res_fps = v;
                     }
                 }
+                else if (Is(name, "FrameGeneration"))
+                {
+                    // off, or <sdk>[_<n>x] with n = 2, 3, 4 or 6.
+                    std::string sdk = value, factor = "2";
+                    if (const size_t u = value.find('_'); u != std::string::npos)
+                    {
+                        sdk = value.substr(0, u);
+                        factor = value.substr(u + 1);
+                        if (!factor.empty() && (factor.back() == 'x' || factor.back() == 'X'))
+                            factor.pop_back();
+                    }
+                    const bool factor_ok = factor == "2" || factor == "3" || factor == "4" || factor == "6";
+                    ok = factor_ok;
+                    if (Is(sdk, "off") && value.find('_') == std::string::npos)
+                        c.frame_gen = Config::FrameGen::Off;
+                    else if (Is(sdk, "fsr"))
+                        c.frame_gen = Config::FrameGen::Fsr;
+                    else if (Is(sdk, "xess"))
+                        c.frame_gen = Config::FrameGen::Xess;
+                    else if (Is(sdk, "dlss"))
+                        c.frame_gen = Config::FrameGen::Dlss;
+                    else
+                        ok = false;
+                    if (ok)
+                        c.frame_gen_factor = static_cast<unsigned char>(factor[0] - '0');
+                }
                 else if (Is(name, "LowLatency") || Is(name, "Reflex"))
                 {
                     ok = true;
@@ -603,6 +637,19 @@ Preset = auto
     void SetIgnoreFocus(bool ignore)
     {
         g_ignore_focus = ignore;
+    }
+
+    namespace
+    {
+        std::atomic<bool> g_fg_generated_only{false};
+    }
+    void SetFrameGenGeneratedOnly(bool only)
+    {
+        g_fg_generated_only = only;
+    }
+    bool FrameGenGeneratedOnly()
+    {
+        return g_fg_generated_only.load();
     }
 
     void SetXuiSchemaDump(const std::string& names_path, const std::string& out_path)
@@ -798,6 +845,18 @@ Preset = auto
     {
         std::lock_guard lock(g_hdr_mutex);
         g_hdr_display = hdr;
+    }
+
+    void SetFrameGenSupport(const FrameGenSupport& support)
+    {
+        std::lock_guard lock(g_hdr_mutex);
+        g_frame_gen_support = support;
+    }
+
+    FrameGenSupport GetFrameGenSupport()
+    {
+        std::lock_guard lock(g_hdr_mutex);
+        return g_frame_gen_support;
     }
 
     HdrDisplay GetHdrDisplay()

@@ -210,6 +210,16 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
             LOG_GPU(INFO, "Ray tracing is available but RenderTier = raster: every ray-traced effect stays off");
     }
     ApplyHdrLevels();
+    {
+        // Frame generation on this GPU, for the PC Settings row (most frames shown per
+        // rendered one, per SDK; 0: unavailable, the reason logged by the device).
+        Port::FrameGenSupport support;
+        support.known = true;
+        support.max_factor[0] = uint8_t(std::min(m_device->FrameGenerationMax(Rhi::FrameGenKind::Fsr), 255u));
+        support.max_factor[1] = uint8_t(std::min(m_device->FrameGenerationMax(Rhi::FrameGenKind::Xess), 255u));
+        support.max_factor[2] = uint8_t(std::min(m_device->FrameGenerationMax(Rhi::FrameGenKind::Dlss), 255u));
+        Port::SetFrameGenSupport(support);
+    }
     m_overlay = std::make_unique<PerfOverlay>(*m_device);
     m_achievement_popup = std::make_unique<AchievementPopup>();
     m_achievement_list = std::make_unique<AchievementList>(*m_achievement_popup);
@@ -294,7 +304,10 @@ void Presenter::SetCaptures(const std::string& prefix, std::vector<double> secon
 // simulation starts.
 void Presenter::OnSwapIssued(uint64_t index)
 {
-    const auto mode = Port::Config::Get().low_latency;
+    auto mode = Port::Config::Get().low_latency;
+    // DLSS Frame Generation runs with Reflex on (Streamline's DLSS-G guide, 8.0).
+    if (m_device->FrameGeneration() == Rhi::FrameGenKind::Dlss && mode == Port::Config::LowLatency::Off)
+        mode = Port::Config::LowLatency::On;
     m_device->MarkLatency(Rhi::LatencyMarker::SimulationEnd, index);
     if (!m_low_latency_set || mode != m_low_latency)
     {
@@ -339,4 +352,41 @@ void Presenter::OnSwap(const Video::SwapInfo& swap, Rhi::Texture* frame)
     // Between frames: apply a resize the main thread saw.
     if (const uint32_t w = m_pending_width.exchange(0), h = m_pending_height.exchange(0); w != 0 && h != 0)
         m_device->Resize(w, h);
+    ApplyFrameGeneration();
+}
+
+// graphics.ini FrameGeneration, applied between frames when it changed (the device remakes
+// the swap chain), and its statistics logged every 10 seconds: rendered and
+// displayed frames per second, the time from a frame's simulation start to its present, and
+// the Present call's own time (with it off too, to compare). A setting the GPU does not allow is logged once and left off.
+void Presenter::ApplyFrameGeneration()
+{
+    const Port::Config& c = Port::Config::Get();
+    const uint32_t factor = c.frame_gen == Port::Config::FrameGen::Off ? 0 : c.frame_gen_factor;
+    if (!m_frame_gen_set || c.frame_gen != m_frame_gen || factor != m_frame_gen_factor)
+    {
+        m_frame_gen_set = true;
+        m_frame_gen = c.frame_gen;
+        m_frame_gen_factor = factor;
+        const Rhi::FrameGenKind kind = c.frame_gen == Port::Config::FrameGen::Fsr    ? Rhi::FrameGenKind::Fsr
+                                       : c.frame_gen == Port::Config::FrameGen::Xess ? Rhi::FrameGenKind::Xess
+                                       : c.frame_gen == Port::Config::FrameGen::Dlss ? Rhi::FrameGenKind::Dlss
+                                                                                     : Rhi::FrameGenKind::Off;
+        if (!m_device->SetFrameGeneration(kind, factor))
+            LOG_GPU(WARN, "Frame generation: graphics.ini FrameGeneration could not be applied; it stays %s",
+                    m_device->FrameGeneration() == Rhi::FrameGenKind::Off ? "off" : "as it was");
+        m_device->TakeFrameGenerationStats(m_frame_gen_stats_scratch); // the counters start afresh
+        m_frame_gen_stats_ns = SDL_GetTicksNS();
+    }
+    const uint64_t now = SDL_GetTicksNS();
+    if (now - m_frame_gen_stats_ns >= 10 * SDL_NS_PER_SECOND)
+    {
+        Rhi::FrameGenStats stats;
+        const double seconds = double(now - m_frame_gen_stats_ns) / double(SDL_NS_PER_SECOND);
+        m_frame_gen_stats_ns = now;
+        if (m_device->TakeFrameGenerationStats(stats))
+            LOG_GPU(INFO, "Frame generation %s: %.1f rendered fps, %.1f displayed fps, %.1f ms simulation start to present, Present %.2f ms",
+                    m_device->FrameGeneration() == Rhi::FrameGenKind::Off ? "off" : "on", double(stats.rendered) / seconds,
+                    double(stats.displayed) / seconds, stats.latency_ms, stats.present_ms);
+    }
 }

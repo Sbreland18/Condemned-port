@@ -410,6 +410,11 @@ private:
     bool m_upscaler_reset = true;      // no history for the next upscale
     uint64_t m_upscaled_frames = 0;
     std::chrono::steady_clock::time_point m_last_upscale{};
+    // Frame generation's inputs (SetFrameGenerationInputs), at each swap.
+    void SetFrameGenerationInputs(uint64_t swap_index, bool debug_view);
+    std::chrono::steady_clock::time_point m_last_fg_frame{};
+    uint64_t m_fg_frames = 0;
+    bool m_fg_reset = true;
     // Dynamic resolution (graphics.ini DynamicResolution = target fps): at each swap, the
     // render size moves between the upscaler's size for the mode (m_mode_render_size) and the
     // smallest it takes (m_min_render_size), in steps of kDrsStep of the mode's size per axis,

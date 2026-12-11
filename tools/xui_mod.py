@@ -616,12 +616,13 @@ PC_NOTE = None
 # The Graphics page (PC Settings > Graphics, frontEnd_PCFx.xur): the upscaler, then the game's
 # own effects, each on or off (patches/post_fx.cpp).
 FX_ROWS = [
-    ('FX_Preset', 'list', 'Preset'),
-    ('FX_Detected', 'list', 'Detected GPU'),
-    ('FX_Upscaler', 'list', 'Upscaler'),
+    ('FX_Preset', 'list_inline', 'Preset'),
+    ('FX_Detected', 'list_inline', 'GPU'),
+    ('FX_Upscaler', 'list_inline', 'Upscaler'),
     ('FX_UpscalerMode', 'list', 'Upscaler mode'),
     ('FX_DynamicRes', 'list', 'Dynamic resolution'),
     ('FX_LowLatency', 'list', 'Low latency'),
+    ('FX_FrameGen', 'list', 'Frame generation'),
     ('FX_HeadBob', 'check', 'Head bob'),
     ('FX_CameraShake', 'check', 'Camera kick when hit'),
     ('FX_DamageBlur', 'check', 'Blur when hit'),
@@ -836,7 +837,8 @@ def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note
     bx, by, bz = vec(button_proto, 'Position')
     bpx, bpy, bpz = vec(button_proto, 'Pivot')
     # One line per checkbox; a choice list takes two: its label, then the chooser where the
-    # Options page has Difficulty's (the notepad is too narrow for both on one line).
+    # Options page has Difficulty's (the notepad is too narrow for both on one line), except
+    # 'list_inline' rows, whose short label fits left of the chooser on one line.
     # Lines are 34 units apart, as on the Options page, which leaves room for 13 above the
     # select / back hints; a page with more lines (a note is one) has them closer together, so
     # that the last stays above the hints.
@@ -891,12 +893,15 @@ def make_pc_scene(options_blob, schema, title='PC Settings', row_defs=None, note
             label = ed.clone(label_proto, rid + 'Label')
             ed.set(label, 'Text', text)
             ed.set(label, 'Position', (lx, y + 9.5, lz))
-            ed.set(label, 'Width', 330.0)
+            ed.set(label, 'Width', 330.0 if kind == 'list' else 150.0)
             rows.append(label)
-            y += step
+            # Inline: the chooser's text sits 2 units lower in its box than the label's.
+            chooser_y = y + 11.5 if kind == 'list_inline' else y + step
+            if kind == 'list':
+                y += step
             c = ed.clone(list_proto, rid)
             ed.remove(c, 'ClassOverride')  # filled by patches/xui_pc_settings.cpp
-            ed.set(c, 'Position', (ix, y, iz))
+            ed.set(c, 'Position', (ix, chooser_y, iz))
         ed.set(c, 'NavUp', up)
         ed.set(c, 'NavDown', down)
         rows.append(c)
