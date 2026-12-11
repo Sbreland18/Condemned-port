@@ -199,3 +199,36 @@ CheckFeatureSupport1".
 * The reported capabilities are unchanged: DXR 1.2, shader model 6.9, SER and OMM yes, LinAlg
   no.
 * ctest passes 14 of 14.
+
+## Pixel shaders that failed to compile
+
+Left open in docs/phase4-modern.md: 12 of the shader library's 424 pixel-shader variants failed
+in DXC at the start-up prebuild. Two causes in the translator, both fixed in XenosRecomp
+(`tools/XenosRecomp`, this port's fork):
+
+* **9 variants, `undeclared identifier 'i31'`.** These are two shaders of 174 and 198 dwords,
+  each with 3 interpolator counts and other variants. They loop on a loop constant the title
+  sets at run time with `SetPixelShaderConstantI`; pixel shaders use i16 to i31. The
+  translator only declares `int4 iN` for loop constants the shader defines itself.
+  * Now a loop on any other constant reads `xenosLoopCount(N)`.
+  * The shader header (`runtime/gpu/xenos_shader_common.h`) gives it from
+    `g_LoopConstants`, at c20 to c27 of the shared constant block. Under SPIR-V it is a raw
+    load at byte 320 onward.
+  * Each draw copies the 32 loop-constant registers (`SHADER_CONSTANT_LOOP_00`, 0x4908 onward)
+    there. The count is bits 0 to 7, the field the translator's own loops already use.
+* **3 variants, `undeclared identifier 'oDepth'`.** A 33-dword shader exports depth. The
+  microcode container described every pixel shader as writing colour 0 only, so `oDepth` was
+  never declared.
+  * The container now sets the outputs from the shader's ALU exports: colours 0 to 3 and
+    depth.
+  * A temporary dump of its exports showed the depth export is the *scalar* half of an
+    instruction whose vector destination is register 61 (PSDepth), with an empty vector
+    mask. So an export's scalar half counts towards `vectorDest`.
+
+**Verified.**
+* D3D12 prebuild: "424 variants: 3 compiled now, 421 already cached, 0 failed". It was 12
+  failed. The other 421 shaders' HLSL is unchanged: they were still in the cache.
+* Vulkan with `--gpu-validation`: "424 compiled now ... 0 failed", with 0 validation messages.
+* Level 1 looks as before.
+* ctest passes 14 of 14.
+* No run has yet drawn these shaders, so their picture is not checked.

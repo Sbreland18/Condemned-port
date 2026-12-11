@@ -23,11 +23,14 @@ constexpr char kXenosShaderCommon[] = R"HLSL(
 #define FLT_MIN asfloat(0xff7fffff)
 #define FLT_MAX asfloat(0x7f7fffff)
 
-// c16-c19 of SharedConstants.
+// c16-c27 of SharedConstants.
 //   g_SpecConstantsValue  SPEC_CONSTANT_* bits for this draw
 //   g_NdcScale/Offset     Xenos viewport transform folded into clip space (xyz)
 //   g_VteFlags            PA_CL_VTE_CNTL formats: 1 = xy not divided by w, 2 = z not divided
 //                         by w, 4 = w holds 1/w
+//   g_LoopConstants       c20-c27: the 32 loop constants (SHADER_CONSTANT_LOOP_00-31, count in
+//                         bits 0-7), for loops whose count the shader does not define itself
+//                         (xenosLoopCount, emitted by XenosRecomp)
 #define DEFINE_SHARED_CONSTANTS() \
     uint g_Booleans : packoffset(c16.x); \
     uint g_SwappedTexcoords : packoffset(c16.y); \
@@ -36,7 +39,8 @@ constexpr char kXenosShaderCommon[] = R"HLSL(
     uint g_SpecConstantsValue : packoffset(c17.y); \
     uint g_VteFlags : packoffset(c17.z); \
     float4 g_NdcScale : packoffset(c18); \
-    float4 g_NdcOffset : packoffset(c19);
+    float4 g_NdcOffset : packoffset(c19); \
+    uint4 g_LoopConstants[8] : packoffset(c20);
 
 #ifdef __spirv__
 // The constant blocks' buffer addresses, pushed for each draw (XenosRecomp's SPIR-V branch reads
@@ -57,7 +61,11 @@ struct PushConstants
 #define g_VteFlags vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 280)
 #define g_NdcScale vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 288, 16)
 #define g_NdcOffset vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 304, 16)
+#define g_LoopConstant(i) vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 320 + 4 * (i))
+#else
+#define g_LoopConstant(i) g_LoopConstants[(i) / 4][(i) % 4]
 #endif
+#define xenosLoopCount(i) int(g_LoopConstant(i) & 0xFF)
 
 #define g_SpecConstants() g_SpecConstantsValue
 

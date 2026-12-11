@@ -985,7 +985,11 @@ void CommandProcessor::RenderDraw(uint32_t opcode, const uint32_t* data, uint32_
 
     // Shared constants: texture and sampler indices for s0-s15, then c16-c19
     // (xenos_shader_common.h).
-    uint32_t shared[80] = {};
+    uint32_t shared[112] = {};
+    // c20-c27: the 32 loop constants, for loops whose count the shader reads at run time
+    // (xenosLoopCount, xenos_shader_common.h).
+    for (uint32_t i = 0; i < 32; i++)
+        shared[80 + i] = R(0x4908 + i); // SHADER_CONSTANT_LOOP_00 + i
     bool reads_resolved = false; // a resolve target is sampled (post-processing, element_masks.h)
     std::vector<uint32_t> fetches = vs.translation.texture_fetches;
     fetches.insert(fetches.end(), ps.translation.texture_fetches.begin(), ps.translation.texture_fetches.end());

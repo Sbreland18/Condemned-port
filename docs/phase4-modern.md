@@ -1529,9 +1529,8 @@ with a scratch save folder and scratch settings files.
   draws, not compile throughput, so the pool stays at 4.
 - **Warm launch.** A launch with the cache in place logs `0 compiled now, 412 already cached ...;
   22 ms`.
-- **Pixel shaders that fail.** 12 library pixel-shader variants (3 shaders) fail in DXC:
-  `undeclared identifier 'i31'`, a translator limit with high interpolator registers. No run
-  has drawn them; a draw that does compiles and logs them as before.
+- **Pixel shaders that fail.** 12 library pixel-shader variants failed in DXC. Fixed later:
+  all 424 compile (docs/open-items.md, "Pixel shaders that failed to compile").
 - **Build and tests.** No warnings. `ctest --test-dir build` passes 8 of 8. The machine's own
   `shader_cache` was moved aside for the cold runs and put back afterwards.
 
