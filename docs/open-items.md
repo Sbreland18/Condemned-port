@@ -159,3 +159,43 @@ writer was checked:
 | PC Settings > VSync turned off, quit about 150 frames later | the scratch graphics.ini says `VSync = off` |
 
 ctest passes 14 of 14.
+
+## D3D12 debug-layer warnings (ID 820, ID 989)
+
+Left open in docs/phase5-rt.md: with `--gpu-validation`, five ID 820 warnings per run ("clear
+values do not match those passed to resource creation"). Five ID 989 warnings also appeared
+("CheckFeatureSupport is superseded by ID3D12Device16::CheckFeatureSupport1").
+
+**ID 820.** Every render target was created with transparent black as its optimized clear
+value. Two kinds of target were first cleared to *opaque* black:
+* each resolve target, at creation;
+* the eDRAM colour target, at creation.
+
+A temporary log of every mismatched clear showed that the title's own clears after each
+resolve (`RB_COLOR_CLEAR`) are transparent black on the eDRAM target. So:
+* `Rhi::TextureDesc` gains `clear_color`, which D3D12 uses as the optimized value. The resolve
+  targets ask for opaque black, as they are cleared.
+* The eDRAM target keeps transparent black, and its first clear is now transparent black too.
+  Its contents before the title's first draw are undefined on the console as well.
+
+**ID 989.** The device's feature checks go through `CheckFeatureSupport1` with the Agility SDK
+version (`D3D12_SDK_VERSION`, 621) where the runtime has `ID3D12Device16`. They fall back to
+the old call otherwise. The log says which: "D3D12: feature checks through
+CheckFeatureSupport1".
+* `d3d12_device.cpp` alone now compiles against the Agility SDK's `d3d12.h` (the runtime it
+  ships with). The Windows SDK's header has no `ID3D12Device16`.
+* Three 989 warnings remain. None comes from our code: all of its calls go through the new
+  path, and a temporary log showed no fallback. They come from a library loaded at startup
+  (Streamline and NVIDIA's DLLs load even without an upscaler, for Reflex).
+
+**Verified** (`--gpu-validation`, D3D12, DLSS Quality, level 1, 130 s):
+
+| | Before | After |
+| --- | --- | --- |
+| ID 820 | 5 | 0 |
+| ID 989, with DLSS | 5 | 3 (NVIDIA's) |
+| ID 989, no upscaler | 5 | 3 |
+
+* The reported capabilities are unchanged: DXR 1.2, shader model 6.9, SER and OMM yes, LinAlg
+  no.
+* ctest passes 14 of 14.

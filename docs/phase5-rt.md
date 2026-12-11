@@ -186,8 +186,8 @@ Fixes (`d3d12_device.cpp`):
 - **971 (cache):** a library lookup for a name the library does not hold warns. Only names
   listed in the manifest are looked up now.
 - **820/821 (clears):** render targets and depth buffers are now created with an optimized clear
-  value (black; depth 1, stencil 0). Five clears per run still use another colour (the game's
-  own clear colours), so they still warn. This is a performance hint only, and it is left.
+  value (black; depth 1, stencil 0). Five clears per run still used another colour; fixed later
+  (docs/open-items.md, "D3D12 debug-layer warnings").
 - **1328 (ray tracing):** the acceleration-structure scratch buffer was created in the
   unordered-access state, which D3D12 ignores for buffers. It is now created in the common
   state.

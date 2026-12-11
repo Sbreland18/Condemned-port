@@ -237,6 +237,10 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_ntc.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
+    # The device itself compiles against the Agility SDK's d3d12.h (the runtime it ships with),
+    # for interfaces newer than the Windows SDK's (ID3D12Device16::CheckFeatureSupport1).
+    set_source_files_properties(gpu/d3d12/d3d12_device.cpp PROPERTIES INCLUDE_DIRECTORIES
+                                "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/agility/build/native/include")
     # Upscaler SDKs (tools/fetch_sdks.py fetches the pinned files into git-ignored folders;
     # docs/third-party-licenses.md). Each is compiled in only when its files are present.
     set(FSR_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/fidelityfx")

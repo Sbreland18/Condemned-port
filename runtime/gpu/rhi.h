@@ -105,6 +105,9 @@ namespace Rhi
         bool render_target = false;
         bool depth_stencil = false; // format D32_FLOAT_S8
         bool unordered_access = false; // written by compute work (an upscaler's output)
+        // Render targets: the colour they are usually cleared to (D3D12's optimized clear
+        // value; clears to another colour are slower and the debug layer warns, ID 820).
+        float clear_color[4] = {0, 0, 0, 0};
         const char* name = "";
     };
 

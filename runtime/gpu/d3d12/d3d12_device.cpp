@@ -268,6 +268,7 @@ namespace
         Rhi::TextureKind kind = Rhi::TextureKind::Texture2D;
         int32_t rtv = -1;
         int32_t dsv = -1;
+
         int32_t uav = -1;                                     // compute output view (heap slot), made on first use
         std::vector<std::pair<Rhi::Swizzle, uint32_t>> views; // bindless SRV indices
         std::weak_ptr<D3D12Device*> owner;                     // expires with the device
@@ -555,21 +556,21 @@ namespace
                                                : Rhi::GpuVendor::Other;
             c.ray_tracing = m_device5 != nullptr;
             D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
-            if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))))
+            if (SUCCEEDED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))))
                 c.dxr_tier = uint32_t(o5.RaytracingTier);
             // The highest shader model: ask for the newest this code knows, then lower until the
             // runtime accepts the question (an older runtime rejects models it has not heard of).
             for (uint32_t model = 0x6A; model >= 0x60 && c.shader_model == 0; model--)
             {
                 D3D12_FEATURE_DATA_SHADER_MODEL sm{static_cast<D3D_SHADER_MODEL>(model)};
-                if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))))
+                if (SUCCEEDED(CheckFeature(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))))
                     c.shader_model = uint32_t(sm.HighestShaderModel);
             }
             struct LinAlgSupport
             {
                 UINT tier; // D3D12_LINEAR_ALGEBRA_TIER
             } linalg{};
-            if (SUCCEEDED(m_device->CheckFeatureSupport(static_cast<D3D12_FEATURE>(77), &linalg, sizeof(linalg))))
+            if (SUCCEEDED(CheckFeature(static_cast<D3D12_FEATURE>(77), &linalg, sizeof(linalg))))
                 c.linalg_tier = linalg.tier;
             struct Options22
             {
@@ -577,7 +578,7 @@ namespace
                 UINT max_1d_dispatch, max_1d_dispatch_mesh;
             } o22{};
             c.ser = c.omm = c.dxr_tier >= 12; // DXR 1.2: both are part of the tier
-            if (c.ser && SUCCEEDED(m_device->CheckFeatureSupport(static_cast<D3D12_FEATURE>(65), &o22, sizeof(o22))))
+            if (c.ser && SUCCEEDED(CheckFeature(static_cast<D3D12_FEATURE>(65), &o22, sizeof(o22))))
                 c.ser_reorders = o22.ser_actually_reorders != FALSE;
             // DXR 1.2 in use (graphics.ini OpacityMicromaps, RtSer; next start). Ray queries
             // that may meet triangles with opacity micromaps must be made with
@@ -1864,7 +1865,7 @@ namespace
         void InitRayTracing()
         {
             D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5{};
-            if (FAILED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))) ||
+            if (FAILED(CheckFeature(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof(o5))) ||
                 o5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1 || FAILED(m_device.As(&m_device5)) || FAILED(m_list.As(&m_list4)))
             {
                 LOG_GPU(INFO, "D3D12: no DXR 1.1 (ray tracing tier %d): ray tracing is off", int(o5.RaytracingTier));
@@ -1949,7 +1950,7 @@ namespace
             }
             LOG_GPU(INFO, "D3D12: DXR ray tracing tier %d.%d available", int(o5.RaytracingTier) / 10, int(o5.RaytracingTier) % 10);
             D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_5};
-            m_ray_query_shaders = SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+            m_ray_query_shaders = SUCCEEDED(CheckFeature(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
                                   sm.HighestShaderModel >= D3D_SHADER_MODEL_6_5;
             if (!m_ray_query_shaders)
                 LOG_GPU(INFO, "D3D12: no shader model 6.5: the scene's shaders cannot trace rays (no ray-traced reflections)");
@@ -2882,8 +2883,8 @@ namespace
             }
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-            // Optimized clear values (the debug layer warns about clears without one): black
-            // for colour, depth 1 and stencil 0 for depth.
+            // Optimized clear values (the debug layer warns about clears without one): the
+            // descriptor's colour (transparent black unless set), depth 1 and stencil 0.
             D3D12_CLEAR_VALUE clear{};
             const bool has_clear = desc.render_target || desc.depth_stencil;
             if (desc.depth_stencil)
@@ -2892,13 +2893,17 @@ namespace
                 clear.DepthStencil = {1.0f, 0};
             }
             else
+            {
                 clear.Format = rd.Format;
+                std::copy(std::begin(desc.clear_color), std::end(desc.clear_color), std::begin(clear.Color));
+            }
             if (rd.Format == DXGI_FORMAT_UNKNOWN ||
                 !Check(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
                                                          has_clear ? &clear : nullptr, IID_PPV_ARGS(&t->resource)),
                        "CreateCommittedResource (texture)"))
                 return nullptr;
             t->resource->SetName(Widen(desc.name).c_str());
+
             t->owner = m_self;
             if (desc.depth_stencil)
             {
@@ -4283,6 +4288,29 @@ namespace
         // Ray tracing (InitRayTracing): DXR 1.1 interfaces, the compute root signature, the bound
         // stream-output buffer (SetStreamOutput).
         ComPtr<ID3D12Device5> m_device5;
+        ComPtr<ID3D12Device16> m_device16; // CheckFeatureSupport1, where the runtime has it
+
+        // CheckFeatureSupport through ID3D12Device16::CheckFeatureSupport1 with the Agility SDK
+        // version (the debug layer marks the old call superseded, ID 989, and the new one
+        // reports no capability newer than that version). Without it, or if the runtime
+        // refuses the version (Windows's own runtime), the old call.
+        HRESULT CheckFeature(D3D12_FEATURE feature, void* data, UINT size)
+        {
+            if (m_device16 == nullptr && !m_device16_checked)
+            {
+                m_device16_checked = true;
+                m_device.As(&m_device16);
+                LOG_GPU(INFO, "D3D12: feature checks through %s", m_device16 ? "CheckFeatureSupport1 (Agility SDK version)" : "CheckFeatureSupport");
+            }
+            if (m_device16 != nullptr)
+            {
+                const HRESULT hr = m_device16->CheckFeatureSupport1(feature, data, size, D3D12_SDK_VERSION);
+                if (SUCCEEDED(hr) || hr != E_INVALIDARG)
+                    return hr;
+            }
+            return m_device->CheckFeatureSupport(feature, data, size);
+        }
+        bool m_device16_checked = false;
         ComPtr<ID3D12GraphicsCommandList4> m_list4;
         ComPtr<ID3D12RootSignature> m_compute_root;
         // D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS while

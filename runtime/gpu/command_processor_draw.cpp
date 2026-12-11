@@ -1551,6 +1551,7 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
         td.height = height;
         td.format = Rhi::Format::R8G8B8A8_UNORM;
         td.render_target = true;
+        td.clear_color[3] = 1; // cleared to opaque black below
         td.name = "resolved texture";
         rt.texture = m_device->CreateTexture(td);
         if (rt.texture == nullptr)
@@ -2451,7 +2452,7 @@ bool CommandProcessor::EnsureTargets()
     td.height = RenderHeight();
     td.format = Rhi::Format::R8G8B8A8_UNORM;
     td.render_target = true;
-    td.name = "eDRAM colour (logical)";
+    td.name = "eDRAM colour (logical)"; // the title clears it to 0 (RB_COLOR_CLEAR), the optimized value
     auto rt = m_device->CreateTexture(td);
     td.format = Rhi::Format::D32_FLOAT_S8;
     td.render_target = false;
@@ -2461,8 +2462,9 @@ bool CommandProcessor::EnsureTargets()
     if (rt == nullptr || m_depth == nullptr)
         return false;
     m_rt = std::move(rt);
-    const float black[4] = {0, 0, 0, 1};
-    m_device->ClearTexture(*m_rt, black);
+    // Zero, as the title's own clears after each resolve (eDRAM starts undefined on the console).
+    const float zero[4] = {0, 0, 0, 0};
+    m_device->ClearTexture(*m_rt, zero);
     if (m_object_motion && !m_object_motion_failed)
     {
         td.format = Rhi::Format::R16G16B16A16_FLOAT;
