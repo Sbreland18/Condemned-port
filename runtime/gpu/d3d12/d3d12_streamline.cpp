@@ -163,6 +163,22 @@ struct Rhi::D3D12::Streamline::State
     PFun_slDLSSGGetState* dlssg_get_state = nullptr;
 #endif
     uint32_t failures = 0;
+    // The frame whose common constants were set last (slSetConstants): they are set once per
+    // frame token, by DLSS Super Resolution / Ray Reconstruction when it runs, and DLSS Frame
+    // Generation uses those. A second slSetConstants for the same token is refused when any
+    // value differs (on an RTX 5090: every frame from a window resize on, which stopped
+    // generation, and at the 3D scene's first frames).
+    std::atomic<uint64_t> constants_frame{~uint64_t(0)};
+
+    bool SetConstants(const sl::Constants& c, const sl::FrameToken& token, const sl::ViewportHandle& viewport, uint64_t frame,
+                      sl::Result& result)
+    {
+        result = set_constants(c, token, viewport);
+        if (result != sl::Result::eOk)
+            return false;
+        constants_frame = frame;
+        return true;
+    }
 
     sl::FrameToken* Token(uint64_t frame)
     {
@@ -624,7 +640,7 @@ namespace
             sl::Constants c{};
             FillConstants(p.camera, p.jitter, p.render_width, p.render_height, p.near_plane, p.fov_y, p.reset, c);
             const Rhi::UpscaleCamera& cam = p.camera != nullptr ? *p.camera : NoCamera();
-            if (const sl::Result rc = m_s.set_constants(c, *token, m_viewport); rc != sl::Result::eOk)
+            if (sl::Result rc; !m_s.SetConstants(c, *token, m_viewport, p.frame, rc))
                 return Fail("slSetConstants failed", rc);
             if (ray_reconstruction)
             {
@@ -777,10 +793,14 @@ namespace
                 sl::FrameToken* token = m_s.Token(present_id);
                 if (token == nullptr)
                     return Fail("slGetNewFrameToken", sl::Result::eErrorInvalidParameter);
-                sl::Constants c{};
-                FillConstants(in.camera, in.jitter, in.render_width, in.render_height, in.near_plane, in.fov_y, in.reset, c);
-                if (const sl::Result r = m_s.set_constants(c, *token, m_viewport); r != sl::Result::eOk)
-                    return Fail("slSetConstants", r);
+                // The frame's common constants, unless DLSS set them for this token already.
+                if (m_s.constants_frame.load() != present_id)
+                {
+                    sl::Constants c{};
+                    FillConstants(in.camera, in.jitter, in.render_width, in.render_height, in.near_plane, in.fov_y, in.reset, c);
+                    if (sl::Result r; !m_s.SetConstants(c, *token, m_viewport, present_id, r))
+                        return Fail("slSetConstants", r);
+                }
                 constexpr uint32_t read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 sl::Resource depth(sl::ResourceType::eTex2d, frame->depth, read);
                 sl::Resource motion(sl::ResourceType::eTex2d, frame->motion, read);
@@ -821,14 +841,31 @@ namespace
             return true;
         }
 
-        bool TakeDisplayed(uint64_t& displayed) override
+        // slDLSSGGetState's numFramesActuallyPresented counts only the latest present(s), not the
+        // frames since the statistics were last taken (a once-per-10-s read gave "0.2 displayed
+        // fps" at 2x and "0.6" at 6x on an RTX 5090). So it is read before every present, on the
+        // present thread (as Streamline asks), and summed for TakeDisplayed.
+        void BeforePresent(uint64_t present_id) override
         {
+            (void)present_id;
             sl::DLSSGState state{};
             if (m_s.dlssg_get_state(m_viewport, state, nullptr) != sl::Result::eOk)
-                return false;
-            displayed = state.numFramesActuallyPresented;
+            {
+                m_state_ok = false;
+                return;
+            }
+            m_state_ok = true;
+            m_displayed += state.numFramesActuallyPresented;
             if (state.status != sl::DLSSGStatus::eOk && m_status_logged++ < 4)
                 LOG_GPU(WARN, "DLSS Frame Generation: status 0x%X (see sl_dlss_g.h DLSSGStatus)", unsigned(state.status));
+        }
+
+        bool TakeDisplayed(uint64_t& displayed) override
+        {
+            if (!m_state_ok)
+                return false;
+            displayed = m_displayed;
+            m_displayed = 0;
             return true;
         }
 
@@ -856,6 +893,8 @@ namespace
         std::string m_name;
         bool m_enabled = false;
         uint64_t m_frames = 0;
+        uint64_t m_displayed = 0; // frames presented (rendered + generated) since TakeDisplayed
+        bool m_state_ok = false;  // slDLSSGGetState answered at the last present
         uint32_t m_failures = 0, m_status_logged = 0;
     };
 }
