@@ -10,6 +10,17 @@ export struct DiagRow {
     level: int,
 }
 
+export struct ModRow {
+    name: string,
+    active: bool,
+}
+
+export struct ModuleRow {
+    name: string,
+    available: bool,
+    on: bool,
+}
+
 export struct BuildStep {
     name: string,
     // 0 waiting, 1 running, 2 done, 3 skipped (already there), 4 failed
@@ -210,9 +221,26 @@ export component AppWindow inherits Window {
     callback launch-game();
     callback refresh-build();
 
+    // Tools page
+    in property <[ModuleRow]> module-rows;
+    in property <string> dlss5-text;
+    in property <[ModRow]> mod-rows;
+    in property <string> tools-status;
+    in property <bool> steam-found;
+    callback set-module(int, bool);
+    callback dlss5-pick();
+    callback dlss5-clear();
+    callback mod-toggle(int, bool);
+    callback mod-move(int, int);
+    callback mod-remove(int);
+    callback mod-add-folder();
+    callback mod-add-zip();
+    callback add-to-steam();
+    callback save-logs();
+
     // Keyboard: Left/Right or 1-3 pick a step, F1 the About screen, Esc closes it, F5 re-checks.
     // A controller's D-pad and buttons reach the same functions from Rust (main.rs).
-    public function next-step() { root.step = Math.min(2, root.step + 1); }
+    public function next-step() { root.step = Math.min(3, root.step + 1); }
     public function previous-step() { root.step = Math.max(0, root.step - 1); }
     public function back() {
         if (root.about-open) { root.about-open = false; }
@@ -224,7 +252,7 @@ export component AppWindow inherits Window {
         key-pressed(event) => {
             if (event.text == Key.RightArrow) { root.next-step(); return accept; }
             if (event.text == Key.LeftArrow) { root.previous-step(); return accept; }
-            if (event.text == "1" || event.text == "2" || event.text == "3") {
+            if (event.text == "1" || event.text == "2" || event.text == "3" || event.text == "4") {
                 root.step = event.text.to-float() - 1;
                 return accept;
             }
@@ -274,6 +302,7 @@ export component AppWindow inherits Window {
                         StepTab { index: 1; title: "HARDWARE DIAGNOSTIC"; active: root.step == 0; clicked => { root.step = 0; } }
                         StepTab { index: 2; title: "LOCATE EVIDENCE"; active: root.step == 1; clicked => { root.step = 1; } }
                         StepTab { index: 3; title: "RECONSTRUCT & LAUNCH"; active: root.step == 2; clicked => { root.step = 2; } }
+                        StepTab { index: 4; title: "CASE TOOLS"; active: root.step == 3; clicked => { root.step = 3; } }
                         Rectangle { }
                         Text { text: "PROFILE"; font-family: Theme.mono; font-size: 12px; letter-spacing: 2px; color: Theme.amber; }
                         ComboBox {
@@ -296,7 +325,7 @@ export component AppWindow inherits Window {
                         CheckBox { text: "Reduced motion"; checked <=> Theme.reduced-motion; }
                         CheckBox { text: "High contrast"; checked <=> Theme.high-contrast; }
                         Text {
-                            text: "← → or 1-3: steps   F1: about   F5: re-check";
+                            text: "← → or 1-4: pages   F1: about   F5: re-check";
                             font-family: Theme.mono; font-size: 11px; color: Theme.dim; wrap: word-wrap;
                         }
                     }
@@ -392,6 +421,58 @@ export component AppWindow inherits Window {
                             text: root.disk-text;
                             font-family: Theme.mono; font-size: 12px;
                             color: root.disk-level == 0 ? Theme.dim : root.disk-level == 1 ? Theme.amber : Theme.crimson;
+                        }
+                    }
+                    if root.step == 3: VerticalLayout {
+                        padding: 26px;
+                        spacing: 8px;
+                        Text { text: "CASE TOOLS"; font-size: 26px; font-weight: 700; letter-spacing: 2px; color: Theme.text; }
+                        Text { text: "UPSCALER MODULES"; font-family: Theme.mono; font-size: 12px; letter-spacing: 2px; color: Theme.amber; }
+                        for m[i] in root.module-rows: CheckBox {
+                            text: m.name + (m.available ? "" : "  (not in this build)");
+                            checked: m.on;
+                            enabled: m.available;
+                            toggled => { root.set-module(i, self.checked); }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "DLSS 5 slot: " + root.dlss5-text; font-family: Theme.mono; font-size: 12px; color: Theme.dim; vertical-alignment: center; overflow: elide; }
+                            Button { text: "Add my own files..."; clicked => { root.dlss5-pick(); } }
+                            Button { text: "Empty"; clicked => { root.dlss5-clear(); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "MODS (FIRST WINS)"; font-family: Theme.mono; font-size: 12px; letter-spacing: 2px; color: Theme.amber; vertical-alignment: center; }
+                            Text { text: "drop folders or .zip files on the window"; font-family: Theme.mono; font-size: 11px; color: Theme.dim; vertical-alignment: center; }
+                            Rectangle { }
+                            Button { text: "Add folder"; clicked => { root.mod-add-folder(); } }
+                            Button { text: "Add .zip"; clicked => { root.mod-add-zip(); } }
+                        }
+                        Rectangle {
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            min-height: 120px;
+                            ScrollView {
+                                VerticalLayout {
+                                    padding: 6px;
+                                    if root.mod-rows.length == 0: Text { text: "No mods yet."; font-family: Theme.mono; font-size: 12px; color: Theme.dim; }
+                                    for m[i] in root.mod-rows: HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 6px;
+                                        CheckBox { text: m.name; checked: m.active; toggled => { root.mod-toggle(i, self.checked); } }
+                                        Rectangle { }
+                                        Button { text: "▲"; enabled: m.active && i > 0; clicked => { root.mod-move(i, -1); } }
+                                        Button { text: "▼"; enabled: m.active && i + 1 < root.mod-rows.length && root.mod-rows[i + 1].active; clicked => { root.mod-move(i, 1); } }
+                                        Button { text: "Remove"; clicked => { root.mod-remove(i); } }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button { text: "Add to Steam"; enabled: root.steam-found; clicked => { root.add-to-steam(); } }
+                            Button { text: "Save All Logs"; clicked => { root.save-logs(); } }
+                            Text { text: root.tools-status; font-family: Theme.mono; font-size: 12px; color: Theme.text; vertical-alignment: center; wrap: word-wrap; }
                         }
                     }
                     if root.step == 2: VerticalLayout {

@@ -299,3 +299,68 @@ The game gained `--prebuild-shaders` for the last step (commit b29ee8e).
 * The source tree has to be a checkout with its submodules and SDK downloads. M6's update
   channels will fetch it.
 * The headless build does not record the copy as checked; only step 2 does.
+
+## M5: Case Tools: modules, mods, Steam, logs (done)
+
+A fourth page, **04 CASE TOOLS** (`launcher/src/tools_ui.rs`):
+
+* **Upscaler modules** (`modules.rs`): checkboxes for DLSS 4.5 / Streamline (with Reflex),
+  FSR 4.1 and XeSS 2.
+  * At the end of each build, the launcher keeps a copy of each module's runtime files in
+    `builds\current\modules\<id>`.
+  * Off removes the files from beside the game; on copies them back. The choice is saved
+    (launcher.ini `Module_<id>`) and applied again after a rebuild.
+  * The game handles a missing runtime itself. M4 showed it boots, logs the missing file and
+    draws without that upscaler.
+  * The launcher downloads nothing: the files come from the build's pinned SDK downloads.
+* **DLSS 5 slot:** "Add my own files..." copies the `.dll` files of a folder the player picks
+  into `dlss5` beside the game, the folder runtime/gpu/dlss5_slot.h reads. "Empty" removes
+  it. None are supplied.
+* **Mods** (`mods.rs`):
+  * The library is `<data>\mods\<name>`. A folder or `.zip` dropped on the window, or added
+    with the buttons, is copied in.
+    * Zip entries that would leave the folder are skipped.
+    * A zip with one top folder uses that folder's contents.
+  * Checkboxes and ▲/▼ set each profile's `mods.txt` (load order, first wins). Remove moves a
+    mod to `<data>\trash`.
+  * At launch, the profile's `active-mods` folder is rebuilt: the build's menu package, then
+    the mods from last to first, so the first mod's files win. Files are hard links where the
+    drive allows, otherwise copies.
+* **Add to Steam** (`steam.rs`): adds a non-Steam shortcut named "Condemned" to each
+  account's `userdata\<id>\config\shortcuts.vdf`.
+  * The shortcut runs the launcher with `--launch`.
+  * The file is a binary key-value list; the parser keeps other shortcuts byte for byte.
+  * An existing "Condemned" entry is replaced. The old file is kept as
+    `shortcuts.vdf.condemned-backup-<time>`.
+  * It refuses while Steam is running, because Steam rewrites the list when it exits.
+  * `--steam-vdf FILE` points it at another file, for tests.
+* **Save All Logs** (`logs.rs`): writes a `.zip` to the Desktop with:
+  * `diagnostic.txt`: the hardware diagnostic, profiles, modules and mod order;
+  * `<data>\logs`;
+  * each profile's graphics, bindings and audio ini and mods.txt;
+  * crash dumps beside the game.
+
+  Saves and game files are left out.
+* **`--launch`** assembles the profile's mods and starts the game with its folders and a log
+  in `<data>\logs\game-<time>.log`, then exits. If nothing is built, it opens the window
+  instead. The LAUNCH button does the same.
+
+**Verified:**
+
+* `cargo test --release` passes 20 tests, plus one ignored test run by hand. The new ones:
+  * modules on/off;
+  * the DLSS 5 slot refuses a folder without `.dll` files;
+  * mod add from a folder and a zip, including an escaping entry;
+  * load order wins both ways, with the library untouched;
+  * shortcuts.vdf round trip, add, replace and new file;
+  * the CRC-32 check value;
+  * the log bundle has no saves.
+* Add to Steam on a **copy** of the owner's real shortcuts.vdf (ignored test `real_copy`):
+  it parsed, round-tripped byte for byte, and one shortcut was added. The SHA-256 of the
+  original was checked before and after, and it was unchanged. Steam's own file was never
+  written.
+* The scratch rebuild kept all 14 module files (8 DLSS, 5 FSR, 1 XeSS).
+* `--launch` on the scratch build assembled the profile's active-mods and the game mounted
+  it ("2 files override the disc"). The menu package was served from it. I then stopped the
+  game.
+* The Tools page snapshot shows the modules, the slot and the mod list. No warnings.

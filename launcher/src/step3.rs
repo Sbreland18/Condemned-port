@@ -150,6 +150,7 @@ pub fn install(app: &AppWindow, root: PathBuf) {
         c.store(false, Ordering::Relaxed);
         let paths = paths(&r);
         let (weak, cancel, child) = (app.as_weak(), c.clone(), ch.clone());
+        let root_copy: PathBuf = (*r).clone();
         std::thread::spawn(move || {
             let mut report = UiReport { weak: weak.clone(), last_progress: std::time::Instant::now() };
             let result = pipeline::build(&paths, &copy, &mut report, cancel, child);
@@ -158,6 +159,8 @@ pub fn install(app: &AppWindow, root: PathBuf) {
                 let Some(app) = weak.upgrade() else { return };
                 app.set_building(false);
                 app.set_can_launch(built);
+                crate::tools_ui::apply_saved_modules(&root_copy);
+                crate::tools_ui::refresh(&app, &root_copy);
                 app.set_build_status(match result {
                     Ok(log) => format!("Built. Log: {}", log.display()).into(),
                     Err((step, why)) => format!("{} failed: {why}", pipeline::STEPS[step]).into(),
@@ -177,12 +180,8 @@ pub fn install(app: &AppWindow, root: PathBuf) {
     let (weak, r) = (app.as_weak(), root.clone());
     app.on_launch_game(move || {
         let Some(app) = weak.upgrade() else { return };
-        let p = paths(&r);
-        let profile = setup::active_profile(&r);
-        let args = setup::game_args(&r, &profile);
-        let active_mods = setup::profile_dir(&r, &profile).join("active-mods");
-        match pipeline::launch(&p, &args, &active_mods) {
-            Ok(_) => app.set_build_status(format!("Started with profile \"{profile}\".").into()),
+        match launch(&r) {
+            Ok(text) => app.set_build_status(text.into()),
             Err(e) => app.set_build_status(format!("Could not start the game: {e}").into()),
         }
     });
@@ -193,6 +192,24 @@ pub fn install(app: &AppWindow, root: PathBuf) {
             refresh(&app, &root);
         }
     });
+}
+
+/// Starts the game with the active profile: its active-mods folder made afresh (the build's
+/// menu package, then the profile's mods in load order), its config and save folders, and a
+/// log in `<data>\logs`.
+pub fn launch(root: &Path) -> std::io::Result<String> {
+    let p = paths(root);
+    if !p.built() {
+        return Err(std::io::Error::other("nothing is built yet (step 3)"));
+    }
+    let profile = setup::active_profile(root);
+    let dir = setup::profile_dir(root, &profile);
+    let files = crate::mods::assemble(&dir.join("active-mods"), &pipeline::built_mods(&p), root, &dir)?;
+    let mods = crate::mods::active(&dir, root);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let log = root.join("logs").join(format!("game-{stamp}.log"));
+    pipeline::launch(&p, &setup::game_args(root, &profile), &log)?;
+    Ok(format!("Started with profile \"{profile}\" ({} mods, {files} mod files). Log: {}", mods.len(), log.display()))
 }
 
 /// `--build-headless`: the same build with no window, for tests. Progress goes to the log.

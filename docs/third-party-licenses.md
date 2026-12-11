@@ -259,20 +259,20 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   * Slint may not be distributed on its own, outside the application.
   * The application may not expose Slint's APIs.
   * Licence notices in Slint's source may not be removed.
-* **Crates.** All are pinned by `launcher/Cargo.lock` (333 crates for Windows, with their
+* **Crates.** All are pinned by `launcher/Cargo.lock` (339 crates for Windows, with their
   checksums). Licences, from `cargo metadata`:
 
 | Licence | Crates |
 |---|---|
-| MIT and/or Apache-2.0, in their various spellings | 222 |
-| MIT | 40 |
+| MIT and/or Apache-2.0, in their various spellings | 225 |
+| MIT (including `zip`, for Save All Logs and mod archives) | 41 |
 | Unicode-3.0 (the ICU4X data crates) | 27 |
 | Slint's three licences (the `i-slint-*` crates), used under Royalty-free 2.0 | 13 |
-| Apache-2.0 | 11 |
+| Apache-2.0 (including `zopfli`) | 12 |
 | Zlib, or Zlib among options | 13 |
 | BSD-3-Clause, or among options | 7 |
 | BSL-1.0 (`clipboard-win`, `error-code`) | 2 |
-| Unlicense OR MIT, ISC, BSD-2-Clause, CC0 OR Apache, 0BSD among options | 6 |
+| Unlicense OR MIT, ISC, BSD-2-Clause, CC0 OR Apache, 0BSD among options | 7 |
 
 * Apart from Slint's own option, there is nothing copyleft. `bindgen` and `clang-sys` are
   build-time only.

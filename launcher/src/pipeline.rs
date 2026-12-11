@@ -552,34 +552,32 @@ pub fn build(paths: &Paths, copy: &Candidate, report: &mut dyn Report, cancel: A
         })
     });
 
+    // The upscaler modules' files, kept so the Tools page can take them away and put them back.
+    if let Err(e) = crate::modules::capture(&paths.port().join("runtime"), &paths.work) {
+        r.line(&format!("warning: modules not kept: {e}"));
+    }
     let _ = fs::write(paths.work.join("build.ok"), format!("source = {}\ncopy = {}\nfinished = {stamp}\n", paths.source.display(), copy.path.display()));
     r.line("Build finished.");
     Ok(log_path)
 }
 
-/// Starts the game with a profile's folders. The profile's `active-mods` folder gets the
-/// build's own mods (the PC Settings menu package) first; M5 adds the player's mods.
-pub fn launch(paths: &Paths, profile_args: &[String], active_mods: &Path) -> io::Result<Child> {
-    let built_mods = paths.port().join("runtime").join("mods");
-    if built_mods.is_dir() {
-        copy_tree(&built_mods, active_mods)?;
-    }
-    fs::create_dir_all(active_mods)?;
-    Command::new(paths.game_exe()).arg(paths.xex()).arg("--game-dir").arg(paths.game_dir()).args(profile_args).current_dir(paths.port().join("runtime")).spawn()
+/// The build's own mods folder (the PC Settings menu package).
+pub fn built_mods(paths: &Paths) -> PathBuf {
+    paths.port().join("runtime").join("mods")
 }
 
-pub fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
+/// Starts the game with a profile's folders (setup::game_args), logging to `log`. The caller
+/// assembles the profile's active-mods folder first (mods::assemble).
+pub fn launch(paths: &Paths, profile_args: &[String], log: &Path) -> io::Result<Child> {
+    Command::new(paths.game_exe())
+        .arg(paths.xex())
+        .arg("--game-dir")
+        .arg(paths.game_dir())
+        .args(profile_args)
+        .arg("--log")
+        .arg(log)
+        .current_dir(paths.port().join("runtime"))
+        .spawn()
 }
 
 #[cfg(test)]

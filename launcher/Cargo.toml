@@ -14,7 +14,8 @@ name = "CondemnedLauncher"
 path = "src/main.rs"
 
 [dependencies]
-slint = "=1.19.1"
+slint = { version = "=1.19.1", features = ["unstable-winit-030"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 sha2 = "=0.11.3"
 rfd = "=0.18.0"
 

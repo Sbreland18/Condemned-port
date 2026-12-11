@@ -12,6 +12,8 @@
 //!   --no-relaunch     after Install, stay in this copy instead of starting the installed one
 //!   --choose install|portable|later   press that choice at start (tests)
 //!   --start-build MS  press Reconstruct MS milliseconds after start (tests)
+//!   --steam-vdf FILE  Add to Steam writes FILE in place of Steam's own lists (tests)
+//!   --launch          start the game with the active profile and exit (the Steam shortcut)
 //!   --build-headless COPY   build from COPY with no window into the data folder, then exit
 //!                     (0 built, 1 a step failed: logs\headless-failure.txt, 2 not a copy)
 
@@ -24,6 +26,11 @@ mod setup;
 mod setup_ui;
 mod pipeline;
 mod step3;
+mod logs;
+mod mods;
+mod modules;
+mod steam;
+mod tools_ui;
 mod step2;
 
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
@@ -82,6 +89,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let args: Vec<String> = std::env::args().collect();
     let arg_value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
 
+    if args.iter().any(|a| a == "--launch") {
+        let local_app_data = arg_value("--local-appdata").map(std::path::PathBuf::from).or_else(|| std::env::var_os("LOCALAPPDATA").map(Into::into)).unwrap_or_default();
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+        let layout = setup::detect(&exe_dir, &local_app_data);
+        if step3::launch(&layout.root).is_ok() {
+            return Ok(());
+        }
+        // Nothing built yet: open the launcher instead.
+    }
     if let Some(copy) = arg_value("--build-headless") {
         let local_app_data = arg_value("--local-appdata").map(std::path::PathBuf::from).or_else(|| std::env::var_os("LOCALAPPDATA").map(Into::into)).unwrap_or_default();
         let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
@@ -94,7 +110,7 @@ fn main() -> Result<(), slint::PlatformError> {
     app.set_grain(grain_tile());
     apply_diagnostic(&app);
     if let Some(step) = arg_value("--step").and_then(|s| s.parse::<i32>().ok()) {
-        app.set_step((step - 1).clamp(0, 2));
+        app.set_step((step - 1).clamp(0, 3));
     }
     app.set_about_open(args.iter().any(|a| a == "--about"));
     app.global::<Theme>().set_high_contrast(args.iter().any(|a| a == "--high-contrast"));
@@ -121,6 +137,7 @@ fn main() -> Result<(), slint::PlatformError> {
         _ => {}
     }
     step3::install(&app, layout.root.clone());
+    tools_ui::install(&app, layout.root.clone(), tools_ui::Options { steam_vdf: arg_value("--steam-vdf").map(Into::into) });
     let step2 = step2::install(&app, layout.root.clone());
     if let Some(path) = arg_value("--verify-path") {
         step2::pick(&app, &step2, path.into());
