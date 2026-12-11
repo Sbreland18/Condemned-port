@@ -93,6 +93,24 @@ fn make_tree(root: &Path) -> io::Result<()> {
 
 /// Install: copies `exe` into the install folder and makes the shortcuts. Returns what it did,
 /// one line each. `shortcut_dirs` are the Start Menu Programs and Desktop folders.
+/// The launcher's own file. Inside an AppImage, `current_exe` is the binary in the read-only
+/// mount (`/tmp/.mount_*/usr/bin`), which goes away when the launcher exits, so use the
+/// AppImage file itself (the runtime puts its path in `$APPIMAGE`): Install copies it,
+/// Run Portable keeps its data beside it, and Steam and shortcuts start it.
+pub fn launcher_exe() -> PathBuf {
+    if cfg!(target_os = "linux") {
+        if let Some(image) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+            return image;
+        }
+    }
+    std::env::current_exe().unwrap_or_default()
+}
+
+/// The folder that holds `launcher_exe()`.
+pub fn launcher_dir() -> PathBuf {
+    launcher_exe().parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
 pub fn install(layout: &Layout, exe: &Path, shortcut_dirs: &[PathBuf]) -> io::Result<Vec<String>> {
     let mut done = Vec::new();
     fs::create_dir_all(&layout.install_dir)?;

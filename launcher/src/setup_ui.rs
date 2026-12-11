@@ -44,10 +44,10 @@ pub fn install(app: &AppWindow, layout: Layout, options: Options) -> Rc<Layout> 
     let relaunch = options.relaunch;
     app.on_do_install(move || {
         let Some(app) = weak.upgrade() else { return };
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(e) => return app.set_setup_status(format!("{e}").into()),
-        };
+        let exe = setup::launcher_exe();
+        if exe.as_os_str().is_empty() {
+            return app.set_setup_status("Could not find the launcher's own file".into());
+        }
         match setup::install(&l, &exe, &shortcut_dirs) {
             Ok(done) => {
                 app.set_setup_status(done.join("; ").into());

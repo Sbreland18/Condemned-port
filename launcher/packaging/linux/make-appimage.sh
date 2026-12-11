@@ -5,6 +5,10 @@
 # download: put it on PATH or point APPIMAGETOOL at it. Run from launcher/:
 #     cargo build --release --locked
 #     APPIMAGETOOL=/path/to/appimagetool-x86_64.AppImage sh packaging/linux/make-appimage.sh
+# APPIMAGETOOL may also be a small wrapper script, for example one that adds
+# --runtime-file <type2 runtime> when appimagetool cannot download the runtime itself.
+# Inside the AppImage the launcher uses $APPIMAGE as its own file (setup::launcher_exe), so
+# Install copies the AppImage and Run Portable keeps its data beside it.
 # The launcher links against the system's fontconfig, X11/xkbcommon and (at run time, through
 # the loader) libvulkan.so.1; those come from the user's distribution, not the AppImage.
 set -eu
