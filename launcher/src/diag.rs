@@ -24,6 +24,8 @@ struct Gpu {
     feature_level: u32, // 0xC2 = 12_2, 0 = no D3D12 device
     shader_model: u32,  // 0x60 = 6.0 ... 0x69 = 6.9
     dxr_tier: u32,      // 10 = 1.0, 11 = 1.1, 12 = 1.2
+    vulkan: u32,        // outside Windows: the device's Vulkan version (VK_MAKE_API_VERSION), 0 = none
+    ray_query: bool,    // outside Windows: VK_KHR_ray_query and VK_KHR_acceleration_structure
     error: String,
 }
 
@@ -70,7 +72,10 @@ pub fn run() -> Report {
         row("Video memory", format!("{:.1} GB", gpu.vram_mb as f64 / 1024.0), if gpu.vram_mb < 2048 { 1 } else { 0 });
     }
     row("System memory", format!("{:.1} GB", ram_mb as f64 / 1024.0), if ram_mb < 8 * 1024 { 1 } else { 0 });
-    row("Windows", windows.0, if windows.1 { 0 } else { 1 });
+    row(if cfg!(windows) { "Windows" } else { "System" }, windows.0, if windows.1 { 0 } else { 1 });
+    if !cfg!(windows) {
+        return vulkan_report(gpu, rows);
+    }
     let d3d12 = gpu.feature_level >= 0xB0;
     row(
         "Direct3D 12",
@@ -112,6 +117,39 @@ pub fn run() -> Report {
         )
     } else {
         ("TIER 3: RASTER".into(), "No DXR 1.1: the original renderer, with the PC improvements.".into(), 1)
+    };
+    Report { rows, tier_title, tier_body, tier_level }
+}
+
+/// Outside Windows the game runs on Vulkan 1.3 (docs/phase6-vulkan.md): the same tiers, from
+/// what Vulkan reports.
+fn vulkan_report(gpu: Gpu, mut rows: Vec<Row>) -> Report {
+    let (major, minor, patch) = (gpu.vulkan >> 22, (gpu.vulkan >> 12) & 0x3FF, gpu.vulkan & 0xFFF);
+    let vulkan = gpu.vulkan >= (1 << 22 | 3 << 12);
+    rows.push(Row {
+        label: "Vulkan".into(),
+        value: if gpu.vulkan == 0 {
+            format!("not available ({})", gpu.error)
+        } else if vulkan {
+            format!("{major}.{minor}.{patch}")
+        } else {
+            format!("{major}.{minor}.{patch} (the game needs 1.3)")
+        },
+        level: if vulkan { 0 } else { 2 },
+    });
+    if vulkan {
+        rows.push(Row {
+            label: "Ray tracing".into(),
+            value: if gpu.ray_query { "VK_KHR_ray_query".into() } else { "no ray queries".into() },
+            level: if gpu.ray_query { 0 } else { 1 },
+        });
+    }
+    let (tier_title, tier_body, tier_level) = if !vulkan {
+        ("CANNOT RUN".to_string(), "The game needs a Vulkan 1.3 GPU and driver.".to_string(), 2)
+    } else if gpu.ray_query {
+        ("TIER 2: RAY TRACED".into(), format!("{}: hybrid ray tracing on Vulkan (no upscalers on Linux yet).", gpu.vendor()), 0)
+    } else {
+        ("TIER 3: RASTER".into(), "No ray queries: the original renderer, with the PC improvements.".into(), 1)
     };
     Report { rows, tier_title, tier_body, tier_level }
 }
@@ -261,14 +299,68 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::Gpu;
+    use ash::vk;
+
+    /// The first discrete GPU (else the first GPU) Vulkan lists: name, vendor, device-local
+    /// memory, version and ray-query support. The loader is opened at run time
+    /// (libvulkan.so.1); without it the row says so.
     pub fn gpu() -> Gpu {
-        Gpu { error: "the diagnostic is Windows-only for now".into(), ..Default::default() }
+        match query() {
+            Ok(g) => g,
+            Err(e) => Gpu { error: e, ..Default::default() },
+        }
     }
+
+    fn query() -> Result<Gpu, String> {
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("no Vulkan loader: {e}"))?;
+        let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
+        let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }
+            .map_err(|e| format!("vkCreateInstance: {e}"))?;
+        let result = (|| {
+            let devices = unsafe { instance.enumerate_physical_devices() }.map_err(|e| format!("no Vulkan GPU: {e}"))?;
+            let props: Vec<_> = devices.iter().map(|&d| (d, unsafe { instance.get_physical_device_properties(d) })).collect();
+            let (device, p) = props
+                .iter()
+                .find(|(_, p)| p.device_type == vk::PhysicalDeviceType::DISCRETE_GPU)
+                .or_else(|| props.first())
+                .copied()
+                .ok_or_else(|| "no Vulkan GPU".to_string())?;
+            let memory = unsafe { instance.get_physical_device_memory_properties(device) };
+            let vram: u64 = memory.memory_heaps[..memory.memory_heap_count as usize]
+                .iter()
+                .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .map(|h| h.size)
+                .sum();
+            let extensions = unsafe { instance.enumerate_device_extension_properties(device) }.unwrap_or_default();
+            let has = |name: &std::ffi::CStr| extensions.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name));
+            Ok(Gpu {
+                name: p.device_name_as_c_str().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                vendor_id: p.vendor_id,
+                vram_mb: vram >> 20,
+                vulkan: p.api_version,
+                ray_query: has(ash::khr::ray_query::NAME) && has(ash::khr::acceleration_structure::NAME),
+                ..Default::default()
+            })
+        })();
+        unsafe { instance.destroy_instance(None) };
+        result
+    }
+
+    /// MemTotal from /proc/meminfo.
     pub fn ram_mb() -> u64 {
-        0
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|t| t.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+            .map_or(0, |kb| kb / 1024)
     }
+
+    /// PRETTY_NAME from /etc/os-release (fine whatever it is).
     pub fn windows_version() -> (String, bool) {
-        ("not Windows".into(), false)
+        let name = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|t| t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string())))
+            .unwrap_or_else(|| std::env::consts::OS.to_string());
+        (name, true)
     }
     pub struct Pad {
         pub slot: u32,

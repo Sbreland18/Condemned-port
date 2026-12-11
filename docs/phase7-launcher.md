@@ -540,3 +540,41 @@ rim and crosshair, and faint scanlines. It is drawn from geometry in `tools/icon
   * The real compile, link and AppImage are for a Linux machine. It needs fontconfig and
     the usual X11/Wayland development packages.
   * No `.desktop` shortcut yet.
+
+## Linux polish (after the first Linux build check)
+
+The coordinator's cloud check of 00b0caa (Ubuntu 24.04) built it with no warnings and
+passed the tests. It also found three things that still behaved as on Windows. All three
+are now fixed:
+
+* **Install adds an application-menu entry.** Instead of `.lnk` files, Install writes
+  `condemned-launcher.desktop` to `$XDG_DATA_HOME/applications` (else
+  `~/.local/share/applications`). The entry sets `Exec`, `Path`, `Icon` and
+  `StartupWMClass=CondemnedLauncher`. Its icon, `condemned.png`, is written beside the
+  installed launcher. Uninstall finds the entry by its `Exec=` target, as it does with the
+  Windows shortcuts, and removes the icon too. The install dialog's text names the menu entry
+  and says no root is needed.
+* **The hardware page checks Vulkan.** It loads `libvulkan.so.1` at run time through `ash`,
+  which was already in the lock file through Slint. The rows show:
+  * the discrete GPU's name, vendor and device-local memory;
+  * its Vulkan version, which the game needs to be 1.3;
+  * ray queries (`VK_KHR_ray_query` plus `VK_KHR_acceleration_structure`);
+  * RAM from `/proc/meminfo`, and the distribution from `/etc/os-release`.
+
+  The tiers are: Vulkan 1.3 with ray queries is Tier 2 (no upscalers on Linux yet). Without
+  ray queries it is Tier 3. CANNOT RUN appears only with no Vulkan 1.3 device.
+* **"Error watching for xdg desktop settings"** comes from Slint's winit backend when there is
+  no session bus, as under Xvfb as root. It isn't ours and does no harm, so it is left alone.
+
+**AppImage.** `launcher/packaging/linux/make-appimage.sh` builds an AppDir from a release build
+(binary, `.desktop` file, icon, `AppRun`). It then runs appimagetool and writes
+`dist/CondemnedLauncher-x86_64.AppImage` and its `.sha256`. It does not download appimagetool:
+put it on PATH or set `APPIMAGETOOL`.
+
+**Checked here.**
+* Windows: builds with no warnings, and tests pass 23 with 3 ignored.
+* `cargo check --all-targets` for x86_64-unknown-linux-gnu has no warnings. That includes
+  the Linux-only test `desktop_entry_round_trips`, which writes an entry for a path with
+  quotes and `$` and reads the same target back.
+* The script passes `sh -n`.
+* Running the Linux tests and the AppImage needs the cloud Linux machine.

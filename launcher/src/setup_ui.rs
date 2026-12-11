@@ -34,6 +34,7 @@ pub fn install(app: &AppWindow, layout: Layout, options: Options) -> Rc<Layout> 
     let layout = Rc::new(layout);
     app.set_mode_text(mode_text(&layout).into());
     app.set_install_path(layout.install_dir.display().to_string().into());
+    app.set_install_shortcut_text(crate::setup::shortcut_text().into());
     app.set_portable_path(layout.exe_dir.display().to_string().into());
     app.set_setup_open(layout.mode == Mode::Undecided);
     show_profiles(app, &layout);

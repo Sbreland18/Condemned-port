@@ -773,6 +773,7 @@ dependencies = [
 name = "condemned-launcher"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "rfd",
  "sha2",
  "slint",

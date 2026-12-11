@@ -21,7 +21,20 @@ pub const EXE_NAME: &str = "CondemnedLauncher.exe";
 #[cfg(not(windows))]
 pub const EXE_NAME: &str = "CondemnedLauncher";
 pub const PORTABLE_MARK: &str = "CondemnedLauncher.portable";
+#[cfg(windows)]
 pub const SHORTCUT_NAME: &str = "Condemned Launcher.lnk";
+/// Outside Windows: an application-menu entry (freedesktop .desktop file).
+#[cfg(not(windows))]
+pub const SHORTCUT_NAME: &str = "condemned-launcher.desktop";
+
+/// What Install adds, for the install dialog.
+pub fn shortcut_text() -> &'static str {
+    if cfg!(windows) {
+        "adds Start Menu and Desktop shortcuts. Your user only: no admin rights, no UAC prompt."
+    } else {
+        "adds an application-menu entry (~/.local/share/applications). Your user only: no root, no sudo."
+    }
+}
 const SETTINGS: &str = "launcher.ini";
 pub const DEFAULT_PROFILE: &str = "Default";
 
@@ -151,6 +164,7 @@ pub fn remove_after_exit(layout: &Layout) -> io::Result<()> {
     if !cfg!(windows) {
         // Elsewhere a running program's file can be unlinked straight away.
         fs::remove_file(&exe)?;
+        let _ = fs::remove_file(layout.install_dir.join("condemned.png")); // the menu entry's icon
         let _ = fs::remove_dir(&layout.install_dir);
         return Ok(());
     }
@@ -180,7 +194,8 @@ pub fn prepare(layout: &Layout) -> io::Result<()> {
     make_tree(&layout.root)
 }
 
-/// The Start Menu Programs and Desktop folders of this user.
+/// The Start Menu Programs and Desktop folders of this user (outside Windows, the
+/// applications folder of the menu).
 pub fn shortcut_dirs() -> Vec<PathBuf> {
     platform::shortcut_dirs()
 }
@@ -354,16 +369,69 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
+    use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
-    pub fn make_shortcut(_: &Path, _: &Path, _: &Path, _: &str) -> io::Result<()> {
-        Err(io::Error::other("shortcuts are Windows-only for now"))
+
+    /// The icon (tools/icon/condemned-256.png), written beside the launcher for the entry.
+    const ICON: &[u8] = include_bytes!("../../tools/icon/condemned-256.png");
+
+    fn quote(path: &Path) -> String {
+        // Desktop Entry Exec quoting: double quotes, with \ " ` $ escaped.
+        let mut out = String::from("\"");
+        for c in path.display().to_string().chars() {
+            if matches!(c, '"' | '`' | '$' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+        out
     }
-    pub fn shortcut_target(_: &Path) -> io::Result<PathBuf> {
-        Err(io::Error::other("shortcuts are Windows-only for now"))
+
+    /// An application-menu entry: `link` is a .desktop file.
+    pub fn make_shortcut(link: &Path, target: &Path, work_dir: &Path, description: &str) -> io::Result<()> {
+        let icon = work_dir.join("condemned.png");
+        fs::write(&icon, ICON)?;
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nVersion=1.0\nName=Condemned Launcher\nComment={description}\n\
+             Exec={}\nPath={}\nIcon={}\nTerminal=false\nCategories=Game;\nStartupWMClass=CondemnedLauncher\n",
+            quote(target),
+            work_dir.display(),
+            icon.display()
+        );
+        fs::write(link, text)
     }
+
+    /// The Exec= program of a .desktop file.
+    pub fn shortcut_target(link: &Path) -> io::Result<PathBuf> {
+        let text = fs::read_to_string(link)?;
+        let exec = text.lines().find_map(|l| l.strip_prefix("Exec=")).ok_or_else(|| io::Error::other("no Exec= line"))?;
+        let exec = exec.trim();
+        let path = if let Some(rest) = exec.strip_prefix('"') {
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => out.extend(chars.next()),
+                    '"' => break,
+                    c => out.push(c),
+                }
+            }
+            out
+        } else {
+            exec.split_whitespace().next().unwrap_or("").to_string()
+        };
+        Ok(PathBuf::from(path))
+    }
+
+    /// $XDG_DATA_HOME/applications, else ~/.local/share/applications.
     pub fn shortcut_dirs() -> Vec<PathBuf> {
-        Vec::new()
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .map(|d| vec![d.join("applications")])
+            .unwrap_or_default()
     }
 }
 
@@ -372,7 +440,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(windows)] // shortcuts are Windows-only
     fn uninstall_keeps_or_removes_profiles() {
         let t = std::env::temp_dir().join("condemned_launcher_uninstall");
         let _ = fs::remove_dir_all(&t);
@@ -401,6 +468,7 @@ mod tests {
 
         uninstall(&installed, &dirs, false).unwrap();
         assert!(!installed.root.join("profiles").exists() && !installed.root.join("launcher.ini").exists());
+        #[cfg(windows)]
         assert!(installed.install_dir.join(EXE_NAME).is_file(), "the exe goes after exit");
 
         let portable = Layout { mode: Mode::Portable, ..installed };
@@ -412,6 +480,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn desktop_entry_round_trips() {
+        let t = temp("desktop");
+        let target = t.join("odd \"dir\" $x").join(EXE_NAME);
+        let link = t.join(SHORTCUT_NAME);
+        platform::make_shortcut(&link, &target, &t, "Condemned").unwrap();
+        let text = fs::read_to_string(&link).unwrap();
+        assert!(text.starts_with("[Desktop Entry]\n") && text.contains("Icon=") && text.contains("Categories=Game;"));
+        assert!(t.join("condemned.png").is_file());
+        assert_eq!(platform::shortcut_target(&link).unwrap(), target);
     }
 
     #[test]
@@ -432,7 +513,6 @@ mod tests {
         assert!(downloads.join("profiles").join(DEFAULT_PROFILE).join("saves").is_dir());
     }
 
-    #[cfg(windows)]
     #[test]
     fn install_copies_and_makes_shortcuts() {
         let t = temp("install");
