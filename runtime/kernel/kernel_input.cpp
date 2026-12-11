@@ -8,8 +8,9 @@
 // (u16), +4 XINPUT_GAMEPAD (12 bytes), +16 XINPUT_VIBRATION (two u16 motor speeds).
 //
 // Debug input script (--press, runner.cpp): timed button presses on user 0, so a debug run
-// can get past the front end before real input exists. It is a debugging aid only: it is
-// off unless given on the command line, and every scripted press is logged.
+// can get past the front end before real input exists, and stick pushes (LSLEFT, RSRIGHT, ...:
+// the stick held fully that way), so a test can move or turn the camera. It is a debugging aid
+// only: it is off unless given on the command line, and every scripted press is logged.
 //
 // XamInputGetState(user_index, flags, XINPUT_STATE* state) -> Win32 error code. XINPUT_STATE
 // (big-endian, 16 bytes, Xenia xam_input.cc / the XInput SDK): +0 packet number (u32),
@@ -73,10 +74,24 @@ namespace
         {"X", 0x4000, 0x5802},    {"Y", 0x8000, 0x5803},
     };
 
+    // Stick pushes: a stick (axis 0 LX, 1 LY, 2 RX, 3 RY, as XINPUT_GAMEPAD's thumbs) held fully one way.
+    struct StickName
+    {
+        const char* name;
+        int axis;
+        int16_t value;
+    };
+    constexpr StickName kSticks[] = {
+        {"LSLEFT", 0, -32767}, {"LSRIGHT", 0, 32767}, {"LSDOWN", 1, -32767}, {"LSUP", 1, 32767},
+        {"RSLEFT", 2, -32767}, {"RSRIGHT", 2, 32767}, {"RSDOWN", 3, -32767}, {"RSUP", 3, 32767},
+    };
+
     struct Press
     {
         std::string spec;
         uint16_t buttons = 0;
+        int16_t axes[4] = {};
+        bool axis_set[4] = {};
         double start_s = 0, end_s = 0;
         bool logged_down = false, logged_up = false;
         uint16_t keys_down = 0, keys_up = 0; // buttons already reported as keystrokes
@@ -94,8 +109,9 @@ namespace
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
     }
 
-    // Buttons held by the script now (logs each press and release once).
-    uint16_t ScriptedButtons()
+    // Buttons held by the script now (logs each press and release once), and into `pad`, if
+    // given, the sticks it pushes now.
+    uint16_t ScriptedButtons(Kernel::PadState* pad = nullptr)
     {
         std::lock_guard lock(g_mutex);
         const double now = Seconds();
@@ -105,6 +121,13 @@ namespace
             if (now >= p.start_s && now < p.end_s)
             {
                 buttons |= p.buttons;
+                if (pad != nullptr)
+                {
+                    int16_t* const thumbs[4] = {&pad->thumb_lx, &pad->thumb_ly, &pad->thumb_rx, &pad->thumb_ry};
+                    for (int a = 0; a < 4; a++)
+                        if (p.axis_set[a])
+                            *thumbs[a] = p.axes[a];
+                }
                 if (!p.logged_down)
                 {
                     LOG_KERNEL(INFO, "INPUT SCRIPT: press %s at %.2f s (user 0)", p.spec.c_str(), now);
@@ -145,6 +168,9 @@ namespace Kernel
             for (const auto& b : kButtons)
                 if (_stricmp(name.c_str(), b.name) == 0)
                     p.buttons |= b.bit, found = true;
+            for (const auto& s : kSticks)
+                if (_stricmp(name.c_str(), s.name) == 0)
+                    p.axes[s.axis] = s.value, p.axis_set[s.axis] = true, found = true;
             if (!found)
             {
                 LOG_KERNEL(ERROR, "--press %s: unknown button \"%s\"", spec, name.c_str());
@@ -188,7 +214,7 @@ namespace
         if (provider != nullptr && !provider->GetPad(user, pad))
             return false;
         if (user == 0)
-            pad.buttons |= ScriptedButtons();
+            pad.buttons |= ScriptedButtons(&pad);
         return true;
     }
 
