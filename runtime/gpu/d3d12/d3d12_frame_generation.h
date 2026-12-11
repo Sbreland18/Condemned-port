@@ -58,6 +58,10 @@ namespace Rhi::D3D12
         virtual const std::string& Name() const = 0;
         // Frames shown per rendered one, as the SDK was set up (2 = one generated).
         virtual uint32_t Factor() const = 0;
+        // A new factor for the running backend, where the SDK takes one without a new swap chain
+        // (true; it applies from the next frame with inputs). False: the device makes a new
+        // backend and swap chain instead.
+        virtual bool SetFactor(uint32_t factor) { (void)factor; return false; }
         // Whether CreateSwapChain makes the swap chain (FSR, XeSS); else (DLSS) the device makes
         // it as usual, through Streamline's factory proxy.
         virtual bool OwnsSwapChain() const { return true; }

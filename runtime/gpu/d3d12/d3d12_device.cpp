@@ -612,6 +612,8 @@ namespace
             WaitIdle();
             if (m_framegen != nullptr)
                 m_framegen->Shutdown();
+            // Frames this swap chain showed since the statistics were last taken, kept for them.
+            m_fg_stats.displayed_before += CountDisplayed();
             for (auto& b : m_back_buffers)
                 b.Reset();
             m_swap_chain.Reset();
@@ -637,6 +639,18 @@ namespace
             if (m_open)
                 return false; // between frames only
             static const char* kNames[4] = {"off", "AMD FSR", "Intel XeSS", "NVIDIA DLSS"};
+            // Same SDK, other factor: changed in place where the backend allows (DLSS).
+            if (kind != Rhi::FrameGenKind::Off && kind == m_fg_kind.load() && m_framegen != nullptr)
+            {
+                const uint32_t use = std::min(factor, FrameGenerationMax(kind));
+                if (use < factor)
+                    LOG_GPU(WARN, "Frame generation: %ux asked for, %s allows %ux here", factor, kNames[size_t(kind)], use);
+                if (m_framegen->SetFactor(use))
+                {
+                    m_fg_factor = factor;
+                    return true;
+                }
+            }
             std::unique_ptr<Rhi::D3D12::FrameGenBackend> backend;
             bool ok = true;
             if (kind != Rhi::FrameGenKind::Off)
@@ -714,20 +728,7 @@ namespace
             stats.rendered = m_fg_stats.rendered;
             stats.latency_ms = m_fg_stats.latency_n != 0 ? m_fg_stats.latency_sum / double(m_fg_stats.latency_n) : 0.0;
             stats.present_ms = m_fg_stats.rendered != 0 ? m_fg_stats.present_sum / double(m_fg_stats.rendered) : 0.0;
-            uint64_t displayed = 0;
-            if (m_framegen != nullptr && m_framegen->TakeDisplayed(displayed))
-                stats.displayed = displayed;
-            else
-            {
-                // The swap chain's own count of presents (frame statistics), where it keeps one.
-                DXGI_FRAME_STATISTICS fs{};
-                if (m_swap_chain != nullptr && SUCCEEDED(m_swap_chain->GetFrameStatistics(&fs)))
-                {
-                    if (m_fg_stats.last_present_count != 0 && fs.PresentCount >= m_fg_stats.last_present_count)
-                        stats.displayed = fs.PresentCount - m_fg_stats.last_present_count;
-                    m_fg_stats.last_present_count = fs.PresentCount;
-                }
-            }
+            stats.displayed = m_fg_stats.displayed_before + CountDisplayed();
             const uint64_t keep = m_fg_stats.last_present_count;
             m_fg_stats = FrameGenCounters{};
             m_fg_stats.last_present_count = keep;
@@ -735,6 +736,24 @@ namespace
         }
 
     private:
+        // Frames shown since the last call: the SDK's count where it keeps one (DLSS), else the
+        // swap chain's own count of presents (frame statistics, where it keeps one). A new swap
+        // chain counts from 0 (last_present_count is set to 0 with it).
+        uint64_t CountDisplayed()
+        {
+            uint64_t displayed = 0;
+            if (m_framegen != nullptr && m_framegen->TakeDisplayed(displayed))
+                return displayed;
+            DXGI_FRAME_STATISTICS fs{};
+            if (m_swap_chain != nullptr && SUCCEEDED(m_swap_chain->GetFrameStatistics(&fs)))
+            {
+                if (fs.PresentCount >= m_fg_stats.last_present_count)
+                    displayed = fs.PresentCount - m_fg_stats.last_present_count;
+                m_fg_stats.last_present_count = fs.PresentCount;
+            }
+            return displayed;
+        }
+
         // The frame's frame generation inputs (RecordFrameGeneration), into the open list before
         // it closes: the HUD-less colour drawn into a back-buffer-sized texture the way the
         // frame is presented (the black bars outside `rect`), then the SDK's per-frame work.
@@ -4736,6 +4755,7 @@ namespace
         struct FrameGenCounters
         {
             uint64_t rendered = 0, latency_n = 0, last_present_count = 0;
+            uint64_t displayed_before = 0; // shown by swap chains released since the last statistics
             double present_sum = 0, latency_sum = 0;
         } m_fg_stats;
         std::array<std::pair<uint64_t, std::chrono::steady_clock::time_point>, 16> m_sim_start{};

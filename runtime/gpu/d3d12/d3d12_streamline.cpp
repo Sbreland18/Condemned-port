@@ -169,6 +169,9 @@ struct Rhi::D3D12::Streamline::State
     // value differs (on an RTX 5090: every frame from a window resize on, which stopped
     // generation, and at the 3D scene's first frames).
     std::atomic<uint64_t> constants_frame{~uint64_t(0)};
+    // DLSS Frame Generation backends alive. The device makes a new backend before it destroys
+    // the old one, so the plugin is loaded with the first and unloaded with the last.
+    uint32_t dlssg_users = 0;
 
     bool SetConstants(const sl::Constants& c, const sl::FrameToken& token, const sl::ViewportHandle& viewport, uint64_t frame,
                       sl::Result& result)
@@ -761,7 +764,8 @@ namespace
     public:
         DlssFrameGen(Rhi::D3D12::Streamline::State& s, uint32_t factor) : m_s(s), m_factor(factor)
         {
-            m_s.set_feature_loaded(sl::kFeatureDLSS_G, true);
+            if (m_s.dlssg_users++ == 0)
+                m_s.set_feature_loaded(sl::kFeatureDLSS_G, true);
             sl::FeatureVersion version{};
             char name[64];
             if (m_s.feature_version(sl::kFeatureDLSS_G, version) == sl::Result::eOk)
@@ -773,10 +777,28 @@ namespace
             LOG_GPU(INFO, "DLSS Frame Generation: %s, %ux (%u generated per rendered frame)", m_name.c_str(), m_factor, m_factor - 1);
         }
         // After the swap chain was released: the plugin unloaded until it is wanted again.
-        ~DlssFrameGen() override { m_s.set_feature_loaded(sl::kFeatureDLSS_G, false); }
+        ~DlssFrameGen() override
+        {
+            if (--m_s.dlssg_users == 0)
+                m_s.set_feature_loaded(sl::kFeatureDLSS_G, false);
+        }
 
         const std::string& Name() const override { return m_name; }
         uint32_t Factor() const override { return m_factor; }
+        // slDLSSGSetOptions turns DLSS-G on or off and changes its modes (sl_dlss_g.h), so a new
+        // factor is a new numFramesToGenerate for the same swap chain, sent with the next frame
+        // that has inputs. (Remaking the swap chain for it left generation at the old factor.)
+        bool SetFactor(uint32_t factor) override
+        {
+            if (factor != m_factor)
+            {
+                m_factor = factor;
+                m_factor_changed = true;
+                LOG_GPU(INFO, "DLSS Frame Generation: %ux (%u generated per rendered frame) from the next 3D frame", m_factor,
+                        m_factor - 1);
+            }
+            return true;
+        }
         bool OwnsSwapChain() const override { return false; }
         bool CreateSwapChain(const Rhi::D3D12::FrameGenSwapChainDesc& desc, IDXGISwapChain4** out) override
         {
@@ -818,7 +840,7 @@ namespace
                     r != sl::Result::eOk)
                     return Fail("slSetTagForFrame", r);
             }
-            if (enabled != m_enabled)
+            if (enabled != m_enabled || (enabled && m_factor_changed))
             {
                 sl::DLSSGOptions options{};
                 options.mode = enabled ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
@@ -834,6 +856,8 @@ namespace
                 if (const sl::Result r = m_s.dlssg_set_options(m_viewport, options); r != sl::Result::eOk)
                     return Fail("slDLSSGSetOptions", r);
                 m_enabled = enabled;
+                if (enabled)
+                    m_factor_changed = false;
             }
             if (enabled && m_frames++ == 0)
                 LOG_GPU(INFO, "DLSS Frame Generation: first frame with inputs (VdSwap #%llu)",
@@ -888,10 +912,11 @@ namespace
         }
 
         Rhi::D3D12::Streamline::State& m_s;
-        const uint32_t m_factor;
+        uint32_t m_factor;
         sl::ViewportHandle m_viewport{uint32_t(0)};
         std::string m_name;
         bool m_enabled = false;
+        bool m_factor_changed = false; // SetFactor: options to send with the next frame with inputs
         uint64_t m_frames = 0;
         uint64_t m_displayed = 0; // frames presented (rendered + generated) since TakeDisplayed
         bool m_state_ok = false;  // slDLSSGGetState answered at the last present
