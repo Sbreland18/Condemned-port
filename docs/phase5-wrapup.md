@@ -40,7 +40,7 @@ the second table, "Additions from the updated CLAUDE.md".
 | DXR 1.2 Opacity Micromaps | Done (`OpacityMicromaps`): whole-triangle states for alpha-tested geometry. Subdivided micromaps not done | DXR 1.2 |
 | SM 6.10 LinAlg | Done: compiled with DXC 1.10 on every GPU, run and self-tested where the GPU has a LinAlg tier. The 3080 Ti has none (SM 6.9) | SM 6.10 LinAlg |
 | Neural Radiance Caching | Done (`RtNrc`) with NVIDIA's NRC 0.16 SDK. It runs on CUDA, not LinAlg, so it works on the 3080 Ti; NVIDIA GPUs only | Neural Radiance Cache |
-| Neural Texture Compression | **In progress**: next, with NTC 0.10.1 and CUDA's no-install zips (you approved) | — |
+| Neural Texture Compression | Done (`NeuralTextures`): `.ntc` material overrides, decoded on the GPU at first use with LibNTC 0.10.1's Int8 (DP4a) shader, on any D3D12 GPU. `ntc_pack` makes them on CUDA from the no-install CUDA 13.3.1 zips. Saves disk, not VRAM yet (decoded to RGBA8) | Neural Texture Compression |
 | DLSS 5 scaffold, gated on RTX 50 and your own files | Done (`Dlss5`): the `dlss5\` slot is checked and logged. Streamline 2.14.16 has no DLSS 5 interface, so nothing more is called; no leaked files, no guessed API | notes: DLSS 5 |
 | Element / exclusion masks (HUD, viewmodel) | Done (`MaskBuffers`): HUD-less colour, HUD and arms masks; `--scene-view masks` | notes: Element masks |
 | Developer controls for DLSS 5 intensity and grading | **Not done**: no interface to pass them to | — |
@@ -85,11 +85,18 @@ TLAS, NRD or cache work in the log.
 
 **ctest:** 14/14 passed.
 
+**Neural Texture Compression** (its own runs): 18 alley textures as `.ntc` decoded in game
+(about 3 ms each), with the same picture as the same textures as `.dds`. With
+`--gpu-validation`, only ID 820 and ID 989. `ntc_pack --verify`: the game's decoder is within
+7 of 255 of LibNTC's CUDA decode, at 48.9 dB against the original.
+
 ## Not done in Phase 5
 
 - **FSR Radiance Caching.** Left out on the coordinator's plan. (FSR Ray Regeneration, listed
   here at first, has since been added from the FSR SDK release already pinned.)
-- **Neural Texture Compression.** Next (see above).
+- **Neural textures in VRAM.** `.ntc` files are decoded to RGBA8 at load. A BC7 transcode would
+  bring them to BC7 size. Keeping them compressed in memory needs inference on sample, inside
+  the game's pixel shaders.
 - **DLSS 5 itself.** Waits for NVIDIA to publish a DLSS 5 interface in Streamline. The
   slot and masks are ready.
 - **LinAlg on this GPU.** The 3080 Ti reports no LinAlg tier, so the self-test has only
@@ -127,4 +134,4 @@ TLAS, NRD or cache work in the log.
 
 ## Next
 
-Neural Texture Compression, then this page again, then Phase 7 (the launcher).
+Phase 7 (the launcher).
