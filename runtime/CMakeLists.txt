@@ -597,6 +597,15 @@ if(CONDEMNED_GAME_CODE)
     endif()
 
     add_executable(Condemned condemned_main.cpp)
+    if(WIN32)
+        # The exe's icon (original art, tools/icon/make_icon.py): Explorer, shortcuts, and the
+        # window and taskbar, since SDL gives its window class the exe's first icon.
+        set(CONDEMNED_ICON_RC "${CMAKE_CURRENT_BINARY_DIR}/condemned_icon.rc")
+        file(WRITE "${CONDEMNED_ICON_RC}.in" "1 ICON \"${PROJECT_SOURCE_DIR}/tools/icon/condemned.ico\"\n")
+        configure_file("${CONDEMNED_ICON_RC}.in" "${CONDEMNED_ICON_RC}" COPYONLY)
+        target_sources(Condemned PRIVATE "${CONDEMNED_ICON_RC}")
+        set_property(SOURCE "${CONDEMNED_ICON_RC}" APPEND PROPERTY OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/tools/icon/condemned.ico")
+    endif()
     target_link_libraries(Condemned PRIVATE CondemnedGpu CondemnedRt CondemnedInput CondemnedAudio CondemnedPatches)
     # The DirectX Shader Compiler is loaded at run time from the executable's folder.
     condemned_copy_dxc(Condemned)

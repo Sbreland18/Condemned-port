@@ -105,6 +105,17 @@ bool Presenter::Init(uint32_t width, uint32_t height, int gpu_validation, bool s
         LOG_GPU(ERROR, "SDL_CreateWindow failed: %s", SDL_GetError());
         return false;
     }
+#ifndef _WIN32
+    // The window icon (on Windows the exe's icon resource does this, at every size).
+    {
+#include "window_icon_pixels.inc"
+        SDL_Surface* icon = SDL_CreateSurfaceFrom(kWindowIconSize, kWindowIconSize, SDL_PIXELFORMAT_RGBA32,
+                                                  const_cast<unsigned char*>(kWindowIconPixels), kWindowIconSize * 4);
+        if (icon == nullptr || !SDL_SetWindowIcon(m_window, icon))
+            LOG_GPU(WARN, "Window icon not set: %s", SDL_GetError());
+        SDL_DestroySurface(icon);
+    }
+#endif
     Rhi::NativeWindow native;
 #ifdef _WIN32
     native.hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(m_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);

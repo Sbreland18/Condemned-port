@@ -466,3 +466,35 @@ A fourth page, **04 CASE TOOLS** (`launcher/src/tools_ui.rs`):
 * No muteable UI click sounds; I chose not to ship audio assets.
 * The launcher does not update its own exe: the page and releases do that.
 * Update relies on Git being installed.
+
+## Follow-up: the Condemned icon
+
+The game and the launcher now share one icon, made for the port: an SCU evidence badge.
+It is a charcoal tile with a dried-rust border, a sodium-amber "C" that doubles as a case-file
+ring, and a forensic-cyan evidence marker in its opening. Larger sizes add scratches, a lens
+rim and crosshair, and faint scanlines. It is drawn from geometry in `tools/icon/make_icon.py`
+(standard library only). Nothing comes from the game or its publishers' artwork.
+
+* **Files.** `make_icon.py` writes all of these; re-run it after changing the design.
+  * `tools/icon/condemned.ico`: 16, 20, 24, 32, 40, 48, 64 and 128 px as classic DIB
+    entries, and 256 px as PNG.
+  * `condemned-256.png` and `condemned.svg`.
+  * `launcher/web/favicon.svg`.
+  * `runtime/gpu/window_icon_pixels.inc`: 64×64 RGBA.
+* **Game.** `runtime/CMakeLists.txt` adds a one-line `.rc` to `Condemned.exe`. SDL gives its
+  window class the exe's first icon, so the window, taskbar and Alt-Tab use it at every size.
+  Off Windows (Vulkan/Linux), `Presenter` calls `SDL_SetWindowIcon` with the 64 px pixels.
+* **Launcher.**
+  * `launcher/build.rs` compiles the same `.ico` with `llvm-rc` (or `rc.exe`) and links it
+    into the exe. If neither is found it warns and builds without the icon.
+  * The Slint window's `icon` is `condemned-256.png`.
+  * The Start Menu, Desktop and Steam shortcuts point at the exe, so they show the icon too.
+* **Download page:** `favicon.svg`.
+
+**Verified** (screenshots in the report):
+
+* The icons extracted from both built exes show the badge.
+* With the game and the launcher both open, the taskbar shows two badge buttons, and both
+  title bars show the badge.
+* The SVG renders in a browser.
+* Game build clean; ctest passes 14 of 14. The launcher builds with no warnings.
