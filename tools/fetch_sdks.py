@@ -33,8 +33,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 SDKS = [
     {
-        # AMD FSR SDK (FidelityFX SDK) v2.4.0: FSR upscaling and FSR Ray Regeneration (the
-        # denoiser) through the FFX API loader; the Vulkan loader and upscaler for the Vulkan
+        # AMD FSR SDK (FidelityFX SDK) v2.4.0: FSR upscaling, FSR frame generation (D3D12) and FSR
+        # Ray Regeneration (the denoiser) through the FFX API loader; the Vulkan loader and upscaler for the Vulkan
         # backend (this release has no Vulkan denoiser). The listed files are MIT-licensed
         # (Kits/FidelityFX/docs/license.md, second section, which names each).
         'name': 'AMD FSR SDK v2.4.0',
@@ -54,9 +54,15 @@ SDKS = [
             ('upscalers/include/ffx_upscale.hpp', '52066379fd629080ed5c9a2821627cd7a3b972e6592565c7f3fa54a95404bac0'),
             ('denoisers/include/ffx_denoiser.h', '64deddd5482a302903b06d1a319b83e66d1792f493447204a2356de2d48f3ca5'),
             ('denoisers/include/ffx_denoiser.hpp', '875a1f7a79ce10a0b203a3da34a83b102158775e64b4bdabd129dc9d5a70bc21'),
+            ('framegeneration/include/ffx_framegeneration.h', 'bc78a18aa95f5157b4699b0602700592b624788c5bc55d1762cb46a1b6557ca1'),
+            ('framegeneration/include/ffx_framegeneration.hpp', '43854713e6e95f28a1dab783c20879f3c6cc465281ef8ad1c1a55d81c91a4a8d'),
+            ('framegeneration/include/ffx_framegeneration_api_types.h', '396596af3df63310674e8036abd2ad0fcd061e61334e7a2c76653a2be3c686b4'),
+            ('framegeneration/include/dx12/ffx_api_framegeneration_dx12.h', '8ddb1cb78f83caf3598509df4968e84c851504cd6c00d9923261a5fc2c7ef0ed'),
+            ('framegeneration/include/dx12/ffx_api_framegeneration_dx12.hpp', 'c4a4e2d7a97e92216d66d698216dcff690babce58e92671296353f479e27139c'),
             ('signedbin/amd_fidelityfx_loader_dx12.dll', 'e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb'),
             ('signedbin/amd_fidelityfx_upscaler_dx12.dll', 'aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace'),
             ('signedbin/amd_fidelityfx_denoiser_dx12.dll', '4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c'),
+            ('signedbin/amd_fidelityfx_framegeneration_dx12.dll', 'e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6'),
             ('signedbin/amd_fidelityfx_loader_vk.dll', '38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9'),
             ('signedbin/amd_fidelityfx_upscaler_vk.dll', '4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7'),
             ('docs/license.md', '32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb'),
@@ -64,7 +70,8 @@ SDKS = [
     },
     {
         # Intel XeSS SDK v3.0.2: XeSS Super Resolution (D3D12, and Vulkan through the same
-        # libxess.dll). Intel Simplified Software
+        # libxess.dll), XeSS Frame Generation (libxess_fg.dll, D3D12) and Xe Low Latency
+        # (libxell.dll), which frame generation requires. Intel Simplified Software
         # License (binary redistribution, LICENSE.txt).
         'name': 'Intel XeSS SDK v3.0.2',
         'base': 'https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/',
@@ -76,6 +83,13 @@ SDKS = [
             ('inc/xess/xess_debug.h', '067d2ba4cc8380d83b36d4648412cd1f911f7990085b0a063ae5b4adb0cce358'),
             ('inc/xess/xess_d3d12_debug.h', 'a1c1c2a2f10fa3602fbefbbb89d567c3ce92eaacc13448587b8d9eff1f151f53'),
             ('bin/libxess.dll', '251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7'),
+            ('inc/xess_fg/xefg_swapchain.h', '39f20fc1eef0b5d3fd41e25a2c5c04734d1a2cbdcf3f3da1c86cefef181ce976'),
+            ('inc/xess_fg/xefg_swapchain_d3d12.h', '1aa9a1c31214aaefb2c4ca4fd3bce29a166c8384148466d69f679ea554cf2dbc'),
+            ('inc/xess_fg/xefg_swapchain_debug.h', '3600f2698fc747810948deb6fe568f105a8f40c003c73b6940262ae311f33aeb'),
+            ('inc/xell/xell.h', '0a65a677001edf473156e6ed1d6cf97150fa12ff9930811bbaf4613b080c11b2'),
+            ('inc/xell/xell_d3d12.h', 'e3b07f2f3adc317416a6aaa2343ae9b56c7707a34bb0e56fbefea14463a76bce'),
+            ('bin/libxess_fg.dll', 'ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27'),
+            ('bin/libxell.dll', 'd2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7'),
             ('LICENSE.txt', '784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df'),
             ('third-party-programs.txt', 'e8d8899dbfc4de0e8ca25560be9358e03c1405d7c956d20a1838c3c709b9b51c'),
         ],
@@ -93,7 +107,8 @@ SDKS = [
     },
     {
         # NVIDIA Streamline SDK v2.14.16 (commit 625db07d): DLSS Super Resolution, DLSS Ray
-        # Reconstruction (sl.dlss_d, nvngx_dlssd.dll) and Reflex. Streamline itself is MIT
+        # Reconstruction (sl.dlss_d, nvngx_dlssd.dll), DLSS Frame Generation (sl.dlss_g,
+        # nvngx_dlssg.dll; RTX 40 and later) and Reflex. Streamline itself is MIT
         # (license.txt); nvngx_dlss.dll, nvngx_dlssd.dll and the DLSS / Reflex plugins are under
         # the NVIDIA RTX SDKs License (bin/x64/nvngx_dlss.license.txt, which names the DLSS SDK
         # and NGX SDK), accepted by use. The binaries exist only in the release archive, so the archive is fetched from
@@ -111,6 +126,7 @@ SDKS = [
             ('include/sl_device_wrappers.h', 'af7741305b1a468c3a83efaa2005ecd53d2ffd7aadb8ec6868c9dcb4a8a8e3a1'),
             ('include/sl_dlss.h', 'd2c8c61fa71794c8ba424cebce5b3079ebfab8e47ed98b4b00cf8b257ecfd6b5'),
             ('include/sl_dlss_d.h', '6e51cf9815301c597d0657970a668147e34a20db5a76d0af254ec11248f5c4fe'),
+            ('include/sl_dlss_g.h', '1fc18cbe004e280df1f787276d08a1b28b8a8c4c65856fbaa659f56dff6a915d'),
             ('include/sl_helpers.h', '48629edbf25dfdb6444c91235fc278f0f9a5878243fae83204c5906ce9eacd8a'),
             ('include/sl_helpers_vk.h', '82604567d239d00ac0ac2270cec744f6f11266e1d9d5187a95d4954f76d8c41c'),
             ('include/sl_hooks.h', 'cfeff70a52e1cc012cf4c955a15cc9d0b290f7e084dcb3c0168a9af06ff8f122'),
@@ -128,6 +144,8 @@ SDKS = [
             ('bin/x64/nvngx_dlss.dll', 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'),
             ('bin/x64/sl.dlss_d.dll', '8dff36fd063094eb1f659e8d4dcd52c7423859a9c4a3df3796084c48412d60ac'),
             ('bin/x64/nvngx_dlssd.dll', 'b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee'),
+            ('bin/x64/sl.dlss_g.dll', '3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f'),
+            ('bin/x64/nvngx_dlssg.dll', '8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7'),
             ('bin/x64/nvngx_dlss.license.txt', '3027f23ca5a46dd9cb8183fbd522983a86f64d7daac5982912bf9f214671f294'),
             ('bin/x64/reflex.license.txt', 'ebf83c07fb3b2939908c3795d887afde3161c89a28ba391724efc784ce1bdabe'),
             ('license.txt', '7b6f23e7d6f3ad6292f9308d2b42cdc3d82ae4e9b2abb55f230279d83bedd43d'),

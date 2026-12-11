@@ -46,7 +46,7 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - Used by `runtime/kernel/game_archive.cpp` (files inside `Layer*.Arch00`), for the
   launch-time shader build (see `docs/phase4-modern.md`, first-run shader stutter).
 
-## AMD FSR SDK (FidelityFX SDK): FSR upscaling and FSR Ray Regeneration
+## AMD FSR SDK (FidelityFX SDK): FSR upscaling, frame generation and Ray Regeneration
 
 - Source: <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK>, release `v2.4.0`
   (commit 7539ae8b6568ad29ed78a753404351daf3b5cca7), files under `Kits/FidelityFX/` fetched
@@ -60,7 +60,12 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   `signedbin/amd_fidelityfx_loader_dx12.dll`, `signedbin/amd_fidelityfx_upscaler_dx12.dll` and
   `signedbin/amd_fidelityfx_denoiser_dx12.dll`, and for the Vulkan backend
   `signedbin/amd_fidelityfx_loader_vk.dll` and `signedbin/amd_fidelityfx_upscaler_vk.dll`
-  (about 36 MB; Spencer approved them on 2026-12-10) (Authenticode: Advanced Micro Devices),
+  (about 36 MB; Spencer approved them on 2026-12-10) (Authenticode: Advanced Micro Devices).
+  For FSR frame generation (approved 2026-12-11), the headers
+  `framegeneration/include/ffx_framegeneration*.h(pp)` and
+  `framegeneration/include/dx12/ffx_api_framegeneration_dx12.h(pp)` and
+  `signedbin/amd_fidelityfx_framegeneration_dx12.dll` (30 MB, Authenticode: Advanced Micro
+  Devices). All are
   copied next to the executable by the build. This release has no Vulkan denoiser, so FSR
   Ray Regeneration is D3D12 only.
 - License: MIT. `Kits/FidelityFX/docs/license.md` (fetched with them) lists these files
@@ -72,7 +77,7 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   and `runtime/gpu/d3d12/d3d12_ray_regeneration.cpp` (see `docs/phase5-rt.md`, FSR Ray
   Regeneration).
 
-## Intel XeSS SDK: XeSS Super Resolution
+## Intel XeSS SDK: XeSS Super Resolution, Frame Generation and Xe Low Latency
 
 - Source: <https://github.com/intel/xess>, release `v3.0.2` (commit
   8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0), files fetched from that commit by
@@ -80,8 +85,10 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
   a pinned SHA-256. No sign-in or licence click-through is involved.
 - Files: `inc/xess/xess.h`, `xess_d3d12.h`, `xess_debug.h` and `xess_d3d12_debug.h`,
   `xess_vk.h` for the Vulkan backend (approved 2026-12-10), and the
-  Intel-signed `bin/libxess.dll`, which the build copies next to the executable. Also
-  `LICENSE.txt` and `third-party-programs.txt`.
+  Intel-signed `bin/libxess.dll`, which the build copies next to the executable. For XeSS
+  Frame Generation (approved 2026-12-11), `inc/xess_fg/xefg_swapchain*.h`, `inc/xell/xell*.h`
+  and the Intel-signed `bin/libxess_fg.dll` (23 MB) and `bin/libxell.dll` (Xe Low Latency,
+  which frame generation requires). Also `LICENSE.txt` and `third-party-programs.txt`.
 - License: Intel Simplified Software License (Version October 2022), `LICENSE.txt`. Use and
   redistribution in binary form are allowed, without modification. Redistributions must
   reproduce the copyright notice and these terms. No reverse engineering is allowed, and
@@ -148,7 +155,7 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - License: Microsoft Software License Terms, DirectX Shader Compiler (`LICENSE-MS.txt`) for the
   binaries; MIT and the LLVM licence for the source.
 
-## NVIDIA Streamline SDK: DLSS Super Resolution, Ray Reconstruction (and Reflex)
+## NVIDIA Streamline SDK: DLSS Super Resolution, Ray Reconstruction, Frame Generation (and Reflex)
 
 - **Source.** <https://github.com/NVIDIA-RTX/Streamline>, release `v2.14.16`, tag commit
   625db07d4bca5abc67d781c42af7e7fb0761f1b6.
@@ -163,14 +170,16 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
     Vulkan backend (approved 2026-12-10). The DLLs are the same for D3D12 and Vulkan.
   - NVIDIA-signed DLLs from `bin/x64/`: `sl.interposer.dll`, `sl.common.dll`,
     `sl.dlss.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlss.dll`, and for Ray
-    Reconstruction `sl.dlss_d.dll` and `nvngx_dlssd.dll` (with the header `sl_dlss_d.h`).
+    Reconstruction `sl.dlss_d.dll` and `nvngx_dlssd.dll` (with the header `sl_dlss_d.h`), and
+    for DLSS Frame Generation (approved 2026-12-11; RTX 40 and later) `sl.dlss_g.dll` and
+    `nvngx_dlssg.dll` (with `sl_dlss_g.h`), from the same archive.
     The build copies those in use next to the executable.
   - Licence files: `license.txt`, `3rd-party-licenses.md`,
     `bin/x64/nvngx_dlss.license.txt` and `bin/x64/reflex.license.txt`.
 - **Licences.**
   - Streamline (the headers, the interposer and common plugin) is under the MIT licence,
     `license.txt`.
-  - The DLSS runtimes (`nvngx_dlss.dll`, `nvngx_dlssd.dll`) and the DLSS / Reflex features are under the
+  - The DLSS runtimes (`nvngx_dlss.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`) and the DLSS / Reflex features are under the
     **NVIDIA RTX SDKs License** (`bin/x64/nvngx_dlss.license.txt`, `reflex.license.txt`).
     It is accepted by use, which affirms legal age and compliance with US export law. In
     brief:
