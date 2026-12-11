@@ -109,7 +109,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     if args.iter().any(|a| a == "--launch") {
         let local_app_data = local_app_data(arg_value("--local-appdata"));
-        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+        let exe_dir = setup::launcher_dir();
         let layout = setup::detect(&exe_dir, &local_app_data);
         if step3::launch(&layout.root).is_ok() {
             return Ok(());
@@ -118,7 +118,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if let Some(copy) = arg_value("--build-headless") {
         let local_app_data = local_app_data(arg_value("--local-appdata"));
-        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+        let exe_dir = setup::launcher_dir();
         let layout = setup::detect(&exe_dir, &local_app_data);
         let _ = setup::prepare(&layout);
         std::process::exit(step3::headless(&layout.root, std::path::Path::new(&copy)));
@@ -134,7 +134,7 @@ fn main() -> Result<(), slint::PlatformError> {
     app.global::<Theme>().set_high_contrast(args.iter().any(|a| a == "--high-contrast"));
 
     let local_app_data = local_app_data(arg_value("--local-appdata"));
-    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+    let exe_dir = setup::launcher_dir();
     let mut shortcut_dirs: Vec<std::path::PathBuf> =
         args.windows(2).filter(|w| w[0] == "--shortcut-dir").map(|w| w[1].clone().into()).collect();
     if shortcut_dirs.is_empty() {
