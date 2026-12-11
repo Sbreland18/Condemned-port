@@ -309,12 +309,40 @@ RSRIGHT@148:20`), rendered / displayed fps:
   back buffer: swap-chain buffers cannot have an optimized clear colour, so it appears whenever
   bars are drawn, with or without frame generation.
 
-**Not tested, as they need Windows settings changed on that PC** (left to Spencer):
-* HDR10 output on the 4K screen: Windows HDR is off for it. Also, the port picks SDR or HDR10
-  once, at start, for the screen the window opens on. Moving the window to another screen does
-  not re-check it.
-* 120 Hz: the screen runs at 60 Hz; its 120 Hz modes are listed.
-* G-Sync (VRR): its state is set in the NVIDIA Control Panel, not checked.
+**HDR10, 175 Hz and G-Sync**, on the PC's Samsung Odyssey (3440x1440, Windows HDR on, 175 Hz,
+G-Sync on, as set by Spencer; nothing changed here). Borderless 3440x1440, HDR10 (paper
+white auto 240 nits from Windows, peak auto 400 nits = the display's), 114-174 s, camera
+turning. VRR runs: VSync off with `FrameRateLimit` at 170 / factor, so the displayed rate
+stays under the refresh rate. "Lows" are the overlay's rendered-frame 1% / 0.1% lows at 158 s.
+
+| Mode | VSync on: rendered / displayed | Latency | G-Sync, cap: rendered / displayed | Latency |
+|---|---|---|---|---|
+| Off | — | — | 71-88 / same (cap 170) | 34-42 ms |
+| DLSS 2x | 71-85 / 141-171 | 27-42 ms | 70-85 / 141-170 (cap 85) | 27-42 ms |
+| DLSS 4x | 43.7 / 175.0, lows 41 / 40 | 24 ms | 42.0 / 168.0 (cap 42) | 37-39 ms |
+| DLSS 6x | 29.2 / 175.0, lows 28 / 27 | 36 ms | 28.0 / 168.0 (cap 28) | 49-51 ms |
+| FSR 2x | 69-86 / 139-171, lows 67 / 63 | 35-42 ms | 70-85 / 139-170 (cap 85) | 27-42 ms |
+| XeSS 2x | 64-77 / 129-154, lows 61 / 56 | 26-31 ms | 65-77 / 130-155 (cap 85) | 26-31 ms |
+
+* Where the generated rate reaches the refresh rate (DLSS 4x and 6x with VSync on), it holds
+  175.0 in every window. DLSS then paces the rendered frames itself (43.7 and 29.2) at lower
+  latency than a fixed cap. Below the refresh rate (2x everywhere), VSync on and G-Sync give
+  the same numbers: the display follows the frames.
+* HDR in generated frames: captures with the HUD and overlay (DLSS 4x/6x, FSR, XeSS) show them
+  sharp and the picture as the plain HDR10 frames show it. The presented HDR10 frames (the
+  `--capture-output` back buffer, every run) peak at 240-384 nits, at most the 400-nit peak.
+* Calibration values: paper white 250 / peak 800 set in graphics.ini went into the HDR10
+  metadata (MaxMasteringLuminance 800) and stayed through every display switch below. The
+  calibration page itself was not driven from the menus in these runs.
+
+**HDR follows the window's display** (7d23f60). It is now checked between frames: a move to
+another display, or a display mode change (Windows HDR on or off), switches the output
+between SDR and HDR10. It remakes the present pipelines and the swap chain's format and
+colour space, or a frame generation SDK's swap chain. `HDR = off` stays SDR. The window was
+moved between the 2560x720 SDR screen and the Odyssey four times a run with frame generation
+off, DLSS 4x, FSR 2x and XeSS 2x. Every switch was logged, and frame generation returned to its
+rate after each one. With `--gpu-validation` there were no errors. The Vulkan backend still
+picks its output once, at start.
 
 **Others on the RTX 5090**: NRC (v0.16, CUDA) trains and runs, 63.1 fps. The DLSS 5 slot
 logs that its files are absent. The automatic preset picks Ultra, tier 1. The DLSS Frame
