@@ -4217,10 +4217,17 @@ namespace
         }
 
         // The pipeline cache when it grew, and the manifest when it changed.
+        void SaveCaches() override
+        {
+            if (m_device != VK_NULL_HANDLE)
+                SaveDiskCache();
+        }
+
         void SaveDiskCache()
         {
             if (m_cache_dir.empty())
                 return;
+            std::lock_guard save_lock(m_cache_save_mutex); // the render thread's periodic save and the exit hook's
             if (m_pipeline_cache != VK_NULL_HANDLE)
             {
                 size_t size = 0;
@@ -5382,6 +5389,7 @@ namespace
         bool m_present_wait = false;            // VK_KHR_present_wait (VsyncPace)
         bool m_present_wait_logged = false;
         uint64_t m_present_count = 0;           // present ids given on this swap chain
+        std::mutex m_cache_save_mutex;          // SaveDiskCache
         std::array<uint64_t, 8> m_present_frame{}; // present id % 8 -> its frame (submission count)
         std::mutex m_shown_mutex;
         std::condition_variable m_shown_changed;

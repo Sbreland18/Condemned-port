@@ -1802,6 +1802,8 @@ namespace
             });
         }
 
+        void SaveCaches() override { SavePipelineLibrary(); }
+
         void SavePipelineLibrary()
         {
             std::lock_guard lock(m_library_mutex);

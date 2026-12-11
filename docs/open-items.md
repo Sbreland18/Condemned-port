@@ -125,3 +125,37 @@ lost.
   twice. There were 0 validation messages and no new crash dump.
 * D3D12 with DLSS and validation also exits with 4.
 * ctest passes 14 of 14.
+
+### What is written before the program ends
+
+The question was whether ending with `TerminateProcess` loses anything written at exit. Each
+writer was checked:
+
+* **Pipeline caches.** The comments said they were "saved every 300 frames and at exit". The
+  exit save sat in the device destructors, which had never run, under `ExitProcess` either:
+  the logs of earlier runs have no "pipelines this run" line. A quit within 300 frames of new
+  pipelines lost them. `EndProcess` now runs an exit hook, set by `condemned_main.cpp` before
+  the guest starts. It calls `Rhi::Device::SaveCaches()`:
+  * D3D12: `SavePipelineLibrary()`, under its library mutex, writes the library and both
+    manifests;
+  * Vulkan: `SaveDiskCache()`, under a new save mutex, writes the cache and manifest.
+
+  A second thread ending at the same time waits, so the hook runs once.
+* **Settings** (graphics.ini, bindings.ini, audio.ini) are written whole, with a scoped
+  `std::ofstream`, when a setting changes.
+* **achievements.json** is written (temporary file, then rename) at each unlock.
+* **Game saves** go straight to `WriteFile` (`HostFile::WriteAt`), which survives the end of
+  the process.
+* **The log** is flushed after every line. Streamline's messages reach it through its
+  callback. NGX writes no log file here.
+* **NRC** keeps no state on disk.
+
+**Verified** (scratch config and save folders, the harness's):
+
+| Run | Result |
+| --- | --- |
+| Empty shader cache, Vulkan, 30 fps limit, unlock of achievement 33 at 3 s, quit at 8 s (about 200 frames) | `vulkan/pipelines.vkcache` (121 KB) and `pipelines.manifest` were written at exit; achievements.json lists achievement 33 |
+| Same with D3D12 | "D3D12: pipeline cache saved (8274 bytes ... 5 created)" at exit; the library and manifest are there |
+| PC Settings > VSync turned off, quit about 150 frames later | the scratch graphics.ini says `VSync = off` |
+
+ctest passes 14 of 14.

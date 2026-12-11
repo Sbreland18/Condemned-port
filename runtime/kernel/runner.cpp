@@ -26,6 +26,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -283,8 +285,27 @@ int Runner::ReportExit()
     LOG_KERNEL(INFO, "Guest main thread exited; distinct stubs hit: %u", Imports::UniqueImportsHit());
     return 0;
 }
+namespace
+{
+    void (*g_exit_hook)(void*) = nullptr;
+    void* g_exit_context = nullptr;
+    std::atomic<bool> g_exiting{false};
+}
+
+void Kernel::SetExitHook(void (*hook)(void*), void* context)
+{
+    g_exit_context = context;
+    g_exit_hook = hook;
+}
+
 [[noreturn]] void Kernel::EndProcess(unsigned code)
 {
+    // Once: a second thread ending the program at the same time waits for the first.
+    if (g_exiting.exchange(true))
+        for (;;)
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (g_exit_hook != nullptr)
+        g_exit_hook(g_exit_context);
     std::fflush(nullptr);
 #ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), code);

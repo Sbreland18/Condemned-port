@@ -10,7 +10,13 @@
 // aborts (vvl::GetDeviceFromKey, 0xC0000409; seen in a crash dump). Elsewhere the runtime
 // already ends with _Exit, which runs no exit handlers either (host_compat.h).
 
+// Before ending, EndProcess runs the exit hook, if one is set: the presenter's device writes
+// its pipeline cache (otherwise saved every 300 frames). Settings, achievements and game saves
+// need nothing: they are written to disk when they change.
+
 namespace Kernel
 {
     [[noreturn]] void EndProcess(unsigned code);
+    // Main thread, at start-up. The hook runs on whichever thread ends the program, once.
+    void SetExitHook(void (*hook)(void*), void* context);
 }

@@ -390,6 +390,9 @@ int main(int argc, char** argv)
             CheckFrame(presenter.GetDevice(), command_processor.FrontBuffer(), swap.index);
     });
 
+    // Every exit (Kernel::EndProcess) first writes the pipeline cache, which is otherwise
+    // saved every 300 frames.
+    Kernel::SetExitHook([](void* p) { static_cast<Presenter*>(p)->GetDevice().SaveCaches(); }, &presenter);
     if (!Kernel::StartMainThread(entry))
         return 1;
     const uint32_t timeout_ms = Runner::TimeoutMs();

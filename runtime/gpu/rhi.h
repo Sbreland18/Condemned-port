@@ -675,6 +675,10 @@ namespace Rhi
         // LatencySleep must come from one thread (the game thread). LatencySleep: at the start
         // of a frame's simulation, may wait so that the CPU does not run ahead of the GPU.
         virtual bool LowLatencyAvailable() const { return false; }
+        // Writes the pipeline cache and its manifest now, if they changed (they are otherwise
+        // written every 300 frames). Called from Kernel::EndProcess's exit hook, on another
+        // thread than the renderer's: implementations take their cache locks.
+        virtual void SaveCaches() {}
         virtual void SetLowLatency(LowLatencyMode mode) { (void)mode; }               // VERIFIED_NOOP: no low-latency SDK
         virtual void LatencySleep(uint64_t frame) { (void)frame; }                    // VERIFIED_NOOP: no low-latency SDK
         virtual void MarkLatency(LatencyMarker marker, uint64_t frame) { (void)marker, (void)frame; } // VERIFIED_NOOP: as above
