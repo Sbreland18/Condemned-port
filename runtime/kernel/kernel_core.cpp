@@ -6,6 +6,7 @@
 // whose export tables name our imports) and cross-checked against the boot-log arguments
 // where noted. Guest memory is only touched through GuestMemory's big-endian helpers.
 
+#include "process_exit.h"
 #include "game_pause.h"
 #include "guest_memory.h"
 #include "imports.h"
@@ -47,7 +48,7 @@ namespace
     {
         LOG_KERNEL(ERROR, "FATAL: %s (r3=%08X r4=%08X r5=%08X r6=%08X r7=%08X lr=%08X)", what, ctx.r3.u32, ctx.r4.u32,
                    ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, uint32_t(ctx.lr));
-        ExitProcess(5);
+        Kernel::EndProcess(5);
     }
 
     // Guest-visible id for the calling host thread. Threads are not modelled yet, so each
@@ -777,7 +778,7 @@ PPC_FUNC(__imp__XamLoaderTerminateTitle)
     (void)base;
     IMPORT_ENTER(XamLoaderTerminateTitle);
     LOG_KERNEL(ERROR, "XamLoaderTerminateTitle: the title asked to exit (lr=%08X)", uint32_t(ctx.lr));
-    ExitProcess(0);
+    Kernel::EndProcess(0);
 }
 
 PPC_FUNC(__imp__XamLoaderLaunchTitle)
@@ -786,5 +787,5 @@ PPC_FUNC(__imp__XamLoaderLaunchTitle)
     IMPORT_ENTER(XamLoaderLaunchTitle);
     LOG_KERNEL(ERROR, "XamLoaderLaunchTitle(%08X, flags %08X): the title asked to launch another executable; exiting (lr=%08X)",
                ctx.r3.u32, ctx.r4.u32, uint32_t(ctx.lr));
-    ExitProcess(0);
+    Kernel::EndProcess(0);
 }

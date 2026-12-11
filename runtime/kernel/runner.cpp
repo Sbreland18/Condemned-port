@@ -12,6 +12,7 @@
 // --exit-on-open) was reached; 1 = load failure; 2 = crash; 3 = unmapped indirect call;
 // 4 = watchdog timeout; 77 = the xex does not exist (ctest: skipped, no local game data).
 
+#include "process_exit.h"
 #include "runner.h"
 #include "achievements.h"
 #include "guest_memory.h"
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -35,7 +37,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
-#include <windows.h> // ExitProcess, FILETIME (elsewhere: host_compat.h)
+#include <windows.h> // TerminateProcess, FILETIME (elsewhere: host_compat.h)
 #endif
 
 
@@ -61,7 +63,7 @@ namespace
         (void)base;
         LOG_KERNEL(ERROR, "Indirect call to unmapped guest address ctr=%08X (lr=%08X)", ctx.ctr.u32, uint32_t(ctx.lr));
         LogContext("Aborting: unmapped indirect call");
-        ExitProcess(3);
+        Kernel::EndProcess(3);
     }
 
     // --trace-call ADDR: debugging aid. Replaces the indirect-call table entry of a guest
@@ -83,7 +85,7 @@ namespace
         if (original == nullptr)
         {
             LOG_KERNEL(ERROR, "--trace-call wrapper reached with ctr=%08X, which is not traced", target);
-            ExitProcess(3);
+            Kernel::EndProcess(3);
         }
         original(ctx, base);
     }
@@ -138,7 +140,7 @@ namespace
                    static_cast<unsigned long long>(rip_offset));
         LogContext(what);
         Kernel::LogAllThreads();
-        ExitProcess(2);
+        Kernel::EndProcess(2);
     }
 }
 
@@ -273,11 +275,19 @@ void Runner::ReportTimeoutAndExit()
             LOG_KERNEL(ERROR, "  dump [0x%08X] = %08X", a + 4 * k, GuestMemory::Read32(a + 4 * k));
     }
     LOG_KERNEL(INFO, "Stopping after %u s", g_timeout_ms / 1000);
-    ExitProcess(4);
+    Kernel::EndProcess(4);
 }
 
 int Runner::ReportExit()
 {
     LOG_KERNEL(INFO, "Guest main thread exited; distinct stubs hit: %u", Imports::UniqueImportsHit());
     return 0;
+}
+[[noreturn]] void Kernel::EndProcess(unsigned code)
+{
+    std::fflush(nullptr);
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), code);
+#endif
+    std::_Exit(int(code));
 }

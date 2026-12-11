@@ -8,6 +8,7 @@
 //         6 = thread
 //   timeouts: be64, negative = relative in 100 ns units, positive = absolute FILETIME.
 
+#include "process_exit.h"
 #include "kernel_objects.h"
 #include "guest_memory.h"
 #include "host_os.h"
@@ -31,7 +32,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI // wingdi.h defines ERROR, which collides with LogSeverity::ERROR
-#include <windows.h> // ExitProcess, FILETIME (elsewhere: host_compat.h)
+#include <windows.h> // TerminateProcess, FILETIME (elsewhere: host_compat.h)
 #endif
 
 namespace
@@ -1000,7 +1001,7 @@ namespace
     {
         LOG_KERNEL(INFO, "Milestone reached: %s %s (thread %u); exiting with code 0", what, detail.c_str(),
                    Kernel::CurrentThreadId());
-        ExitProcess(0);
+        Kernel::EndProcess(0);
     }
 }
 

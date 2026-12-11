@@ -99,3 +99,29 @@ mean over 64 frames:
 * The frame rate is unchanged: frame 18000 was reached at the same time.
 * `--gpu-validation` gives 0 validation messages, and the run exits normally.
 * ctest passes 14 of 14.
+
+## Exit crash with Vulkan, DLSS and validation
+
+Left open in docs/phase6-vulkan.md: with `--gpu-validation`, `Backend = vulkan` and DLSS, the
+program ended with 0xC0000409 instead of its exit code.
+
+**Cause.** Read from the crash dump (`%LOCALAPPDATA%\CrashDumps`, with lldb):
+`ExitProcess` -> `LdrShutdownProcess` -> `nvngx_dlssd.dll`, whose DLL detach destroys its
+samplers -> `VkLayer_khronos_validation.dll` `vulkan_layer_chassis::DestroySampler` ->
+`vvl::GetDeviceFromKey` -> `abort`. The validation layer's own detach had already dropped the
+device, and Windows chooses the detach order.
+
+**Fix.** The runtime never tears its devices down at exit, because guest threads are still
+running. So nothing needs the DLLs' detach code. Every exit now goes through
+`Kernel::EndProcess` (`runtime/kernel/process_exit.h`): it flushes stdio, then calls
+`TerminateProcess`, which runs no DLL detach. That is the same as the existing `_Exit` outside
+Windows. The 11 `ExitProcess` calls changed are in `condemned_main.cpp`, `runner.cpp`,
+`kernel_core.cpp` and `kernel_objects.cpp`. The log is flushed after every line, so nothing is
+lost.
+
+**Verified.**
+* The same run (Vulkan, DLSS Quality with Ray Reconstruction available, Reflex,
+  `--gpu-validation`, level 1, 110 s) went from exit 0xC0000409 to exit 4, the watchdog's code,
+  twice. There were 0 validation messages and no new crash dump.
+* D3D12 with DLSS and validation also exits with 4.
+* ctest passes 14 of 14.

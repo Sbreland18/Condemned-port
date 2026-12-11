@@ -532,9 +532,8 @@ between runs, so the centre third is reported apart.
     `CmdBindDescriptorSets`, `BeginCommandBuffer`) are not supported with manual hooking. They
     are for its command-list state tracking, which is off: the backend binds its own state again
     after each evaluation.
-  - With `--gpu-validation` and Streamline loaded, `ExitProcess` ends with 0xC0000409 while
-    the validation layer unloads. Without validation the exit is clean (exit code 4 in the test
-    runs).
+  - (Fixed since) With `--gpu-validation` and Streamline loaded, `ExitProcess` ended with
+    0xC0000409 while the validation layer unloaded. See docs/open-items.md.
   - Anti-Lag 2 is untested: there is no AMD GPU here. The log says "not available (no
     VK_AMD_anti_lag ...)" on NVIDIA.
   - FSR Ray Regeneration stays D3D12-only: FSR SDK v2.4.0 has no Vulkan denoiser.

@@ -37,6 +37,7 @@
 //                      names material overrides use (runtime/gpu/material_overrides.h)
 // Closing the window ends the process with exit code 0.
 
+#include "process_exit.h"
 #include "achievements.h"
 #include "audio_sink.h"
 #include "command_processor.h"
@@ -84,7 +85,7 @@ namespace
         {
             LOG_GPU(ERROR, "Frame check at VdSwap #%llu: no frame could be read back; exiting with code 6",
                     static_cast<unsigned long long>(swap));
-            ExitProcess(6);
+            Kernel::EndProcess(6);
         }
         std::unordered_set<uint32_t> colours;
         size_t lit = 0;
@@ -100,7 +101,7 @@ namespace
         LOG_GPU(INFO, "Frame check at VdSwap #%llu: %ux%u, %zu distinct colours (need %zu), %.1f%% lit (need %.0f%%): %s",
                 static_cast<unsigned long long>(swap), frame->Width(), frame->Height(), colours.size(), kMinColours,
                 lit_fraction * 100.0, kMinLit * 100.0, pass ? "pass" : "FAIL");
-        ExitProcess(pass ? 0 : 6);
+        Kernel::EndProcess(pass ? 0 : 6);
     }
 }
 
@@ -409,7 +410,7 @@ int main(int argc, char** argv)
         if (!open)
         {
             LOG_KERNEL(INFO, "Window closed; exiting");
-            ExitProcess(0); // guest threads are still running; end them with the process
+            Kernel::EndProcess(0); // guest threads are still running; end them with the process
         }
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         for (auto it = test_achievements.begin(); it != test_achievements.end();)
