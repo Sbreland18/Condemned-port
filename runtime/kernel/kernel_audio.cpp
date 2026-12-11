@@ -78,6 +78,22 @@ namespace
                 Kernel::WaitWhileGamePaused();
                 next = std::chrono::steady_clock::now();
             }
+            if (Kernel::ClocksStopped())
+            {
+                // Photo Mode (game_pause.h): the world is frozen, so its sound is too. No
+                // callbacks: the title's voices hold where they are and the output plays
+                // silence until Photo Mode closes. Only this thread waits; the game keeps drawing.
+                const auto held_from = std::chrono::steady_clock::now();
+                LOG_AUDIO(INFO, "Photo Mode: render-driver client %u holds at callback #%llu", index,
+                          static_cast<unsigned long long>(client.callbacks.load()));
+                while (client.active.load() && Kernel::ClocksStopped() && !Kernel::GamePaused())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                next = std::chrono::steady_clock::now();
+                LOG_AUDIO(INFO, "Photo Mode: render-driver client %u resumes at callback #%llu after %.1f s", index,
+                          static_cast<unsigned long long>(client.callbacks.load()),
+                          std::chrono::duration<double>(next - held_from).count());
+                continue;
+            }
             Kernel::AudioSink* sink = g_sink.load();
             if (sink != nullptr)
             {

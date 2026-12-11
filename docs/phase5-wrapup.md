@@ -122,7 +122,7 @@ TLAS, NRD or cache work in the log.
   - (Fixed since) Blocky fireflies around emissive surfaces with path tracing and Ray
     Reconstruction: see phase5-rt.md, "Ray Reconstruction: no blur before it".
   - DirectStorage reads to memory, with no GPU decompression (GDeflate).
-  - Photo Mode does not pause sound.
+  - (Fixed since) Photo Mode does not pause sound: see docs/open-items.md.
 
 ## Open questions for you
 

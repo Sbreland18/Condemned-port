@@ -42,3 +42,19 @@ It keeps the same width of view as 16:9 and shows more above and below (Vert+). 
   cards are drawn correctly.
 * Checked on this PC's window (D3D12). The Vulkan backend uses the same sizes, but the Deck
   itself was not available.
+
+## Photo Mode pauses sound
+
+Left open in docs/phase5-wrapup.md: Photo Mode froze the world (its clocks stop,
+`Kernel::SetClocksStopped`), but its sound kept playing.
+
+`kernel_audio.cpp`'s render-driver thread now makes no callbacks into the title while the
+clocks are stopped, so the title's voices hold where they are. The output plays silence, the
+same way Pause on Focus Loss already stops sound. Only the audio thread waits: the game keeps
+drawing the frozen world for the free camera. When Photo Mode closes, the callbacks resume
+from the same point. It is logged both ways.
+
+**Verified** in level 1: F9 at 90 s, then again at 100 s. The log shows "Game clocks
+stopped (Photo Mode on)", then "render-driver client 0 holds at callback #23294", then
+"resumes at callback #23294 after 10.0 s". No title audio frame was made during Photo
+Mode. ctest passes 14 of 14.
