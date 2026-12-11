@@ -58,3 +58,44 @@ from the same point. It is logged both ways.
 stopped (Photo Mode on)", then "render-driver client 0 holds at callback #23294", then
 "resumes at callback #23294 after 10.0 s". No title audio frame was made during Photo
 Mode. ctest passes 14 of 14.
+
+## Vulkan VSync latency
+
+Left open in docs/phase6-vulkan.md: with VSync on, Reflex measured 27.7 ms from simulation
+start to GPU end on Vulkan, against 16.6 ms on D3D12.
+
+**Cause.** On D3D12 the game thread waits on the swap chain's frame latency object. That object
+releases the thread only when a present has left the display queue. On Vulkan the game thread
+waited for the GPU to *finish* frame n-2. With VSync the GPU finishes quickly, so the game
+thread was not held back by the display. Frames then queued between the game thread and the
+FIFO presents, each costing a refresh.
+
+**Fix** (`runtime/gpu/vulkan/vulkan_device.cpp`):
+* **Present ids.** With `VK_KHR_present_id` and `VK_KHR_present_wait` enabled where the GPU has
+  them, every present carries an id.
+* **The render thread waits.** After presenting frame `id`, the render thread waits
+  (`vkWaitForPresentKHR`, at most 100 ms) until frame `id - 1` is on screen. It then publishes
+  that frame as shown. The wait is made under `m_swapchain_use`: the render thread is then the
+  swap chain's only user, as the call requires. That was the earlier objection to present-wait
+  pacing, which assumed the wait had to come from the game thread.
+* **The game thread waits.** With VSync, `LatencySleep` waits until frame n-2 is *shown*, as on
+  D3D12. Without VSync, or without the extensions, it waits on the GPU timeline as before.
+  Frames that are not presented count as shown, so a minimized window never holds the game.
+* **The image wait.** Only the present pass now waits for the swap chain image (the acquire
+  semaphore waits at colour-attachment output, not all commands). The frame's own rendering
+  no longer waits for the display. That alone did not change the figures, but it is the
+  correct dependency.
+* **Log.** The swap chain log line now ends "paced by present wait".
+
+**Verified.** RTX 3080 Ti, 144 Hz, VSync on, Reflex on, level 1. Each value is the driver's
+mean over 64 frames:
+
+| | Menus (frames 3000, 6000) | Gameplay (frames 9000 to 18000) |
+| --- | --- | --- |
+| D3D12 | 15.6 / 15.0 ms | 48.2 / 48.3 / 42.6 / 42.3 ms |
+| Vulkan before | 26.8 / 26.8 ms | 57.9 / 44.3 / 43.8 / 45.3 ms |
+| Vulkan after | 14.8 / 15.0 ms | 34.8 / 33.1 / 30.2 / 30.6 ms |
+
+* The frame rate is unchanged: frame 18000 was reached at the same time.
+* `--gpu-validation` gives 0 validation messages, and the run exits normally.
+* ctest passes 14 of 14.

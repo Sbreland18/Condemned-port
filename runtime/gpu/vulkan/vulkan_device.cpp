@@ -51,6 +51,8 @@
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 
+#include <condition_variable>
+
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 
@@ -474,6 +476,52 @@ namespace
                 m_streamline->SetReflexMode(mode);
         }
 
+        // VSync pacing (FIFO). D3D12's frame latency object releases the game thread one
+        // refresh after a present is shown; here the frames could queue up to the swap chain's
+        // three images, each a refresh of latency (27 ms against 15 ms on D3D12 at 144 Hz in the
+        // menus). So after presenting frame `id`, the render thread (the swap chain's only
+        // user while it holds m_swapchain_use, as vkWaitForPresentKHR requires) waits until
+        // frame id - 1 is on screen. At most one frame then waits for the display, and the
+        // pacing in LatencySleep follows. Up to 100 ms: a minimized or covered window may never
+        // show its frames.
+        void VsyncPace(uint64_t id)
+        {
+            m_present_frame[id % m_present_frame.size()] = m_frames_submitted;
+            if (!m_present_wait || !m_vsync || id < 2)
+            {
+                FrameShown(m_frames_submitted);
+                return;
+            }
+            const VkResult r = vkWaitForPresentKHR(m_device, m_swapchain, id - 1, 100'000'000ull);
+            if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
+                m_swapchain_dirty = true;
+            else if (r != VK_SUCCESS && r != VK_TIMEOUT && !m_present_wait_logged)
+            {
+                m_present_wait_logged = true;
+                LOG_GPU(WARN, "Vulkan: vkWaitForPresentKHR returned %d; VSync pacing continues without it", int(r));
+            }
+            // On screen (or given up on): the frame of present id - 1.
+            FrameShown(m_present_frame[(id - 1) % m_present_frame.size()]);
+        }
+
+        // The last frame (submission count) known to be on screen; LatencySleep waits on it
+        // with VSync, as D3D12's game thread waits on the frame latency object.
+        void FrameShown(uint64_t frame)
+        {
+            {
+                std::lock_guard lock(m_shown_mutex);
+                if (frame <= m_frames_shown)
+                    return;
+                m_frames_shown = frame;
+            }
+            m_shown_changed.notify_all();
+        }
+
+        bool PacedByPresent() const
+        {
+            return m_present_wait && m_vsync && m_swapchain != VK_NULL_HANDLE;
+        }
+
         // Frame pacing, as the D3D12 backend's: before each frame's simulation the game thread
         // waits until the GPU has finished all but kMaxFrameLatency - 1 of the frames it started
         // (D3D12 waits on the swap chain's frame latency object; here on the timeline the
@@ -484,7 +532,21 @@ namespace
             if (m_frames_done != VK_NULL_HANDLE && m_slot_waits < m_frames_ended.load() + kMaxFrameLatency)
             {
                 const uint64_t n = ++m_slot_waits;
-                if (n > kMaxFrameLatency)
+                if (n > kMaxFrameLatency && PacedByPresent())
+                {
+                    // VSync: until frame n - kMaxFrameLatency is on screen (VsyncPace), so at
+                    // most one frame waits for the display, as on D3D12.
+                    const uint64_t value = n - kMaxFrameLatency;
+                    std::unique_lock lock(m_shown_mutex);
+                    if (!m_shown_changed.wait_for(lock, std::chrono::seconds(1), [&] { return m_frames_shown >= value; }) &&
+                        !m_slot_timeout_logged)
+                    {
+                        m_slot_timeout_logged = true;
+                        LOG_GPU(WARN, "Vulkan: frame %llu not shown after 1 s (frame %llu); continuing",
+                                static_cast<unsigned long long>(value), static_cast<unsigned long long>(frame));
+                    }
+                }
+                else if (n > kMaxFrameLatency)
                 {
                     const uint64_t value = n - kMaxFrameLatency;
                     VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
@@ -731,7 +793,11 @@ namespace
             command.commandBuffer = cb;
             VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
             wait.semaphore = f.acquired;
-            wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            // Only the present pass waits for the image (RecordPresent: its first barrier, then
+            // colour attachment writes): the frame's own rendering, recorded before it in the
+            // same submission, starts at once. Waiting at every stage held the whole frame
+            // until the display gave an image back (FIFO), adding refreshes of latency.
+            wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
             // Signalled: the frame's count on the pacing timeline (LatencySleep), and the
             // image's present semaphore.
             VkSemaphoreSubmitInfo signal[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
@@ -769,7 +835,10 @@ namespace
             if (++m_frames_since_save >= 300)
                 SaveDiskCache(), m_frames_since_save = 0;
             if (image == UINT32_MAX)
-                return true; // nothing to present (minimized, or the swap chain is being remade)
+            {
+                FrameShown(m_frames_submitted); // nothing to wait for on screen
+                return true;                    // nothing to present (minimized, or the swap chain is being remade)
+            }
 
             const uint64_t latency_frame = m_latency_frame.load();
             AntiLagUpdate(VK_ANTI_LAG_STAGE_PRESENT_AMD, latency_frame);
@@ -782,9 +851,22 @@ namespace
             info.swapchainCount = 1;
             info.pSwapchains = &m_swapchain;
             info.pImageIndices = &image;
+            // Present ids count this swap chain's presents (VsyncPace waits on them).
+            VkPresentIdKHR present_id{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+            const uint64_t id = m_present_wait ? ++m_present_count : 0;
+            if (m_present_wait)
+            {
+                present_id.swapchainCount = 1;
+                present_id.pPresentIds = &id;
+                info.pNext = &present_id;
+            }
             const VkResult r = vkQueuePresentKHR(m_queue, &info);
             if (m_streamline != nullptr)
                 m_streamline->Mark(Rhi::LatencyMarker::PresentEnd, latency_frame);
+            if (r == VK_SUCCESS)
+                VsyncPace(id);
+            else
+                FrameShown(m_frames_submitted);
             swapchain_lock.unlock();
             if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
                 m_swapchain_dirty = true;
@@ -2324,7 +2406,9 @@ namespace
                     m_derivatives_khr = has_ext(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
                     m_anti_lag = has_ext(VK_AMD_ANTI_LAG_EXTENSION_NAME); // AMD's drivers with Anti-Lag 2
                     // VK_NV_low_latency2 (Streamline adds it for Reflex) needs present ids.
-                    m_present_id = m_streamline != nullptr && has_ext(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+                    // VSync pacing (EndFrame) waits for presents by their ids (VK_KHR_present_wait).
+                    m_present_id = has_ext(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+                    m_present_wait = m_present_id && has_ext(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
                 }
             }
             if (m_adapter == VK_NULL_HANDLE)
@@ -2379,9 +2463,13 @@ namespace
             VkPhysicalDevicePresentIdFeaturesKHR supported_pid{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
             if (m_present_id)
                 chain(supported_pid);
+            VkPhysicalDevicePresentWaitFeaturesKHR supported_pw{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+            if (m_present_wait)
+                chain(supported_pw);
             vkGetPhysicalDeviceFeatures2(m_adapter, &supported);
             m_anti_lag = m_anti_lag && supported_al.antiLag;
             m_present_id = m_present_id && supported_pid.presentId;
+            m_present_wait = m_present_wait && m_present_id && supported_pw.presentWait;
             m_maintenance5 = m_maintenance5 && supported_m5.maintenance5;
             if (m_ray_tracing)
             {
@@ -2485,6 +2573,10 @@ namespace
             enable_pid.presentId = VK_TRUE;
             if (m_present_id)
                 enable_chain(enable_pid);
+            VkPhysicalDevicePresentWaitFeaturesKHR enable_pw{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+            enable_pw.presentWait = VK_TRUE;
+            if (m_present_wait)
+                enable_chain(enable_pw);
             // Private data (1.3) where the GPU has it: Streamline's and DLSS's own use.
             enable13.privateData = supported13.privateData;
             const float priority = 1.0f;
@@ -2511,6 +2603,8 @@ namespace
                 extensions.push_back(VK_AMD_ANTI_LAG_EXTENSION_NAME);
             if (m_present_id)
                 extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+            if (m_present_wait)
+                extensions.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
             VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
             ci.pNext = &enable;
             ci.queueCreateInfoCount = 1;
@@ -2984,6 +3078,7 @@ namespace
             if (!ok)
                 return false;
             m_swapchain = swapchain;
+            m_present_count = 0; // present ids start again on a new swap chain
             m_extent = extent;
             m_surface_format = format.format;
             vkGetSwapchainImagesKHR(m_device, m_swapchain, &count, nullptr);
@@ -3022,8 +3117,8 @@ namespace
                     return false;
             }
             const char* mode_name = mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "FIFO (VSync)";
-            LOG_GPU(INFO, "Vulkan swap chain: %ux%u, %u images, format %d, %s", extent.width, extent.height, count, int(format.format),
-                    mode_name);
+            LOG_GPU(INFO, "Vulkan swap chain: %ux%u, %u images, format %d, %s%s", extent.width, extent.height, count, int(format.format),
+                    mode_name, m_vsync && m_present_wait ? ", paced by present wait" : "");
             return true;
         }
 
@@ -5283,7 +5378,14 @@ namespace
         bool m_slot_timeout_logged = false;
         bool m_xess_instance = false;           // the instance has XeSS's extensions (CreateInstance)
         bool m_anti_lag = false;                // VK_AMD_anti_lag with its feature
-        bool m_present_id = false;              // VK_KHR_present_id, for Streamline's VK_NV_low_latency2
+        bool m_present_id = false;              // VK_KHR_present_id (VSync pacing; Streamline's VK_NV_low_latency2)
+        bool m_present_wait = false;            // VK_KHR_present_wait (VsyncPace)
+        bool m_present_wait_logged = false;
+        uint64_t m_present_count = 0;           // present ids given on this swap chain
+        std::array<uint64_t, 8> m_present_frame{}; // present id % 8 -> its frame (submission count)
+        std::mutex m_shown_mutex;
+        std::condition_variable m_shown_changed;
+        uint64_t m_frames_shown = 0;            // under m_shown_mutex
         std::atomic<bool> m_anti_lag_on{false}; // SetLowLatency (game thread); read where the stages are reported
         std::atomic<uint64_t> m_latency_frame{0}; // the frame of the last RenderSubmitEnd: the one presented next
         bool m_derivatives_nv = false, m_derivatives_khr = false; // compute shader derivatives: NRD's quad intrinsics

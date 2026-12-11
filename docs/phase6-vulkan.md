@@ -524,9 +524,9 @@ between runs, so the centre third is reported apart.
     more than 16.
 - **Reflex**, measured as simulation start to GPU end (NVIDIA's report):
   - VSync off: 20-21 ms on Vulkan and 21-22 ms on D3D12;
-  - VSync on: 27.7 ms on Vulkan (36 ms before the frame pacing) and 16.6 ms on D3D12. With
-    FIFO, frames wait for a swap chain image on the GPU. Present-wait cannot pace from the game
-    thread: `vkWaitForPresentKHR` needs the swap chain externally synchronised.
+  - VSync on: 27.7 ms on Vulkan (36 ms before the frame pacing) and 16.6 ms on D3D12. Fixed
+    later with present-wait pacing (docs/open-items.md): 15 ms on Vulkan against 15 ms on
+    D3D12 in the menus at 144 Hz.
 - **Known:**
   - Streamline logs that three of its Vulkan hooks (`CmdBindPipeline`,
     `CmdBindDescriptorSets`, `BeginCommandBuffer`) are not supported with manual hooking. They
