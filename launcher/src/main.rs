@@ -14,6 +14,7 @@
 //!   --start-build MS  press Reconstruct MS milliseconds after start (tests)
 //!   --steam-vdf FILE  Add to Steam writes FILE in place of Steam's own lists (tests)
 //!   --launch          start the game with the active profile and exit (the Steam shortcut)
+//!   --check-updates MS  press Check (updates) MS milliseconds after start (tests)
 //!   --build-headless COPY   build from COPY with no window into the data folder, then exit
 //!                     (0 built, 1 a step failed: logs\headless-failure.txt, 2 not a copy)
 
@@ -31,6 +32,7 @@ mod mods;
 mod modules;
 mod steam;
 mod tools_ui;
+mod updates;
 mod step2;
 
 use slint::{ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
@@ -128,7 +130,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let layout = setup_ui::install(
         &app,
         setup::detect(&exe_dir, &local_app_data),
-        setup_ui::Options { shortcut_dirs, relaunch: !args.iter().any(|a| a == "--no-relaunch") },
+        setup_ui::Options { shortcut_dirs: shortcut_dirs.clone(), relaunch: !args.iter().any(|a| a == "--no-relaunch") },
     );
     match arg_value("--choose").as_deref() {
         Some("install") => app.invoke_do_install(),
@@ -137,7 +139,15 @@ fn main() -> Result<(), slint::PlatformError> {
         _ => {}
     }
     step3::install(&app, layout.root.clone());
-    tools_ui::install(&app, layout.root.clone(), tools_ui::Options { steam_vdf: arg_value("--steam-vdf").map(Into::into) });
+    tools_ui::install(
+        &app,
+        layout.root.clone(),
+        tools_ui::Options {
+            steam_vdf: arg_value("--steam-vdf").map(Into::into),
+            layout: (*layout).clone(),
+            shortcut_dirs,
+        },
+    );
     let step2 = step2::install(&app, layout.root.clone());
     if let Some(path) = arg_value("--verify-path") {
         step2::pick(&app, &step2, path.into());
@@ -201,6 +211,16 @@ fn main() -> Result<(), slint::PlatformError> {
         build_timer.start(TimerMode::SingleShot, Duration::from_millis(ms), move || {
             if let Some(app) = weak.upgrade() {
                 app.invoke_start_build();
+            }
+        });
+    }
+
+    let check_timer = Timer::default();
+    if let Some(ms) = arg_value("--check-updates").and_then(|v| v.parse::<u64>().ok()) {
+        let weak = app.as_weak();
+        check_timer.start(TimerMode::SingleShot, Duration::from_millis(ms), move || {
+            if let Some(app) = weak.upgrade() {
+                app.invoke_check_updates();
             }
         });
     }

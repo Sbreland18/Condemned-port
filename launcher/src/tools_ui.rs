@@ -2,7 +2,9 @@
 //! on the window), Add to Steam and Save All Logs.
 
 use crate::modules::{self, MODULES};
+use crate::updates::{self, Channel};
 use crate::{AppWindow, ModRow, ModuleRow, diag, logs, mods, setup, steam, step3};
+use std::cell::RefCell;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,6 +12,47 @@ use std::rc::Rc;
 pub struct Options {
     /// Test switch --steam-vdf: this file in place of Steam's own shortcuts.vdf files.
     pub steam_vdf: Option<PathBuf>,
+    pub layout: setup::Layout,
+    pub shortcut_dirs: Vec<PathBuf>,
+}
+
+thread_local! {
+    /// The last update check's target (tag or branch), for the Update button.
+    static UPDATE_TARGET: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn channel(root: &Path) -> Channel {
+    Channel::parse(&setup::read_setting(root, "Channel").unwrap_or_default())
+}
+
+fn show_update_state(app: &AppWindow, root: &Path) {
+    let source = step3::source_tree(root);
+    let managed = updates::is_managed(root, &source);
+    app.set_channel_index(if channel(root) == Channel::Nightly { 1 } else { 0 });
+    if !managed && !updates::managed_source(root).exists() {
+        app.set_update_action_text("Get source".into());
+    } else {
+        app.set_update_action_text("".into());
+    }
+    if app.get_update_text().is_empty() {
+        app.set_update_text(
+            if managed { format!("source: the launcher's own clone ({})", updates::remote(root)) } else { format!("source: {} (updated with git, not here)", source.display()) }
+                .into(),
+        );
+    }
+}
+
+/// Runs `work` on a thread, then `done` with its result on the UI thread.
+fn in_background<T: Send + 'static>(app: &AppWindow, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&AppWindow, T) + Send + 'static) {
+    app.set_update_busy(true);
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let result = work();
+        let _ = weak.upgrade_in_event_loop(move |app| {
+            app.set_update_busy(false);
+            done(&app, result);
+        });
+    });
 }
 
 fn game_dir(root: &Path) -> PathBuf {
@@ -98,6 +141,107 @@ pub fn install(app: &AppWindow, root: PathBuf, options: Options) {
     let root = Rc::new(root);
     refresh(app, &root);
     app.set_steam_found(options.steam_vdf.is_some() || !steam::shortcut_files().is_empty());
+    show_update_state(app, &root);
+    app.set_can_uninstall(options.layout.mode == setup::Mode::Installed);
+
+    let r = root.clone();
+    app.on_channel_changed(move |i| {
+        let _ = setup::write_setting(&r, "Channel", if i == 1 { "nightly" } else { "stable" });
+    });
+
+    let (weak, r) = (app.as_weak(), root.clone());
+    app.on_check_updates(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let (root_t, root_ui) = ((*r).clone(), (*r).clone());
+        let ch = channel(&r);
+        app.set_update_text(format!("checking {}...", ch.name()).into());
+        in_background(
+            &app,
+            move || updates::check(&step3::source_tree(&root_t), ch),
+            move |app, result| {
+                let managed = updates::is_managed(&root_ui, &step3::source_tree(&root_ui));
+                match result {
+                    Err(e) => {
+                        app.set_update_text(e.into());
+                        app.set_changelog("".into());
+                    }
+                    Ok(c) => {
+                        let text = match &c.target {
+                            None => format!("{}: no release yet (no v* tag); now at {}", ch.name(), c.current),
+                            Some((t, h)) if c.up_to_date() => format!("{}: up to date at {t} ({h})", ch.name()),
+                            Some((t, h)) => format!("{}: {} new commits to {t} ({h}); now at {}", ch.name(), c.changelog.len(), c.current),
+                        };
+                        app.set_update_text(text.into());
+                        app.set_changelog(c.changelog.join("\n").into());
+                        let target = c.target.filter(|_| !c.changelog.is_empty()).map(|t| t.0);
+                        app.set_update_action_text(match (&target, managed) {
+                            (Some(t), true) => format!("Update to {t}").into(),
+                            _ => "".into(),
+                        });
+                        UPDATE_TARGET.with(|u| *u.borrow_mut() = target);
+                    }
+                }
+            },
+        );
+    });
+
+    let (weak, r) = (app.as_weak(), root.clone());
+    app.on_update_action(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let (root_t, root_ui) = ((*r).clone(), (*r).clone());
+        let target = UPDATE_TARGET.with(|u| u.borrow().clone());
+        let getting = target.is_none();
+        app.set_update_text(if getting { "cloning the source and its submodules...".into() } else { "updating the source...".into() });
+        in_background(
+            &app,
+            move || -> Result<String, String> {
+                let source = updates::managed_source(&root_t);
+                match &target {
+                    None => {
+                        updates::get_source(&root_t, &updates::remote(&root_t))?;
+                    }
+                    Some(t) => updates::apply(&root_t, &source, t)?,
+                }
+                let sdks = updates::fetch_sdks(&source)?;
+                let log = root_t.join("logs").join("update.log");
+                let _ = std::fs::write(&log, &sdks);
+                Ok(match &target {
+                    None => "source ready; SDKs fetched. Reconstruct (step 3) builds from it.".into(),
+                    Some(t) => format!("source now at {t}; SDKs fetched. Rebuild (step 3) to play it."),
+                })
+            },
+            move |app, result| {
+                app.set_update_text(match result {
+                    Ok(t) => t.into(),
+                    Err(e) => e.into(),
+                });
+                app.set_changelog("".into());
+                UPDATE_TARGET.with(|u| *u.borrow_mut() = None);
+                show_update_state(app, &root_ui);
+                step3::refresh(app, &root_ui);
+            },
+        );
+    });
+
+    let (weak, layout, dirs) = (app.as_weak(), options.layout.clone(), options.shortcut_dirs.clone());
+    app.on_uninstall(move || {
+        let Some(app) = weak.upgrade() else { return };
+        app.set_uninstall_armed(false);
+        match setup::uninstall(&layout, &dirs, app.get_keep_profiles()) {
+            Ok(done) => {
+                let _ = setup::remove_after_exit(&layout);
+                app.set_tools_status(format!("Uninstalled ({}). The launcher closes now and removes itself.", done.join("; ")).into());
+                let weak = app.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_secs(3), move || {
+                    if let Some(app) = weak.upgrade() {
+                        let _ = app.hide();
+                    }
+                    let _ = slint::quit_event_loop();
+                });
+            }
+            Err(e) => app.set_tools_status(format!("Uninstall: {e}").into()),
+        }
+    });
 
     let (weak, r) = (app.as_weak(), root.clone());
     app.on_set_module(move |i, on| {

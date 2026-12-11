@@ -276,7 +276,7 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 
 * Apart from Slint's own option, there is nothing copyleft. `bindgen` and `clang-sys` are
   build-time only.
-* A full per-crate list with licence texts will go next to the shipped launcher in M6.
+* The full per-crate list with licence texts (THIRD-PARTY-LICENSES.txt) is written next to the shipped launcher by `launcher/tools/package.py`.
 
 ## NVIDIA Neural Texture Compression (LibNTC) and the CUDA redistributable
 

@@ -236,6 +236,18 @@ export component AppWindow inherits Window {
     callback mod-add-folder();
     callback mod-add-zip();
     callback add-to-steam();
+    in-out property <int> channel-index;
+    in property <string> update-text;
+    in property <string> changelog;
+    in property <bool> update-busy;
+    in property <string> update-action-text;
+    callback channel-changed(int);
+    callback check-updates();
+    callback update-action();
+    in property <bool> can-uninstall;
+    in-out property <bool> keep-profiles: true;
+    in-out property <bool> uninstall-armed;
+    callback uninstall();
     callback save-logs();
 
     // Keyboard: Left/Right or 1-3 pick a step, F1 the About screen, Esc closes it, F5 re-checks.
@@ -442,6 +454,27 @@ export component AppWindow inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 8px;
+                            Text { text: "UPDATES"; font-family: Theme.mono; font-size: 12px; letter-spacing: 2px; color: Theme.amber; vertical-alignment: center; }
+                            ComboBox {
+                                width: 120px;
+                                model: ["Stable", "Nightly"];
+                                current-index <=> root.channel-index;
+                                selected => { root.channel-changed(self.current-index); }
+                            }
+                            Button { text: "Check"; enabled: !root.update-busy; clicked => { root.check-updates(); } }
+                            if root.update-action-text != "": Button { text: root.update-action-text; enabled: !root.update-busy; clicked => { root.update-action(); } }
+                            Text { text: root.update-text; font-family: Theme.mono; font-size: 12px; color: Theme.dim; vertical-alignment: center; overflow: elide; }
+                        }
+                        if root.changelog != "": Rectangle {
+                            height: 80px;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            ScrollView {
+                                Text { x: 6px; text: root.changelog; font-family: Theme.mono; font-size: 11px; color: Theme.text; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
                             Text { text: "MODS (FIRST WINS)"; font-family: Theme.mono; font-size: 12px; letter-spacing: 2px; color: Theme.amber; vertical-alignment: center; }
                             Text { text: "drop folders or .zip files on the window"; font-family: Theme.mono; font-size: 11px; color: Theme.dim; vertical-alignment: center; }
                             Rectangle { }
@@ -472,6 +505,14 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             Button { text: "Add to Steam"; enabled: root.steam-found; clicked => { root.add-to-steam(); } }
                             Button { text: "Save All Logs"; clicked => { root.save-logs(); } }
+                            Button {
+                                text: root.uninstall-armed ? "Confirm uninstall" : "Uninstall...";
+                                enabled: root.can-uninstall;
+                                clicked => {
+                                    if (root.uninstall-armed) { root.uninstall(); } else { root.uninstall-armed = true; }
+                                }
+                            }
+                            if root.uninstall-armed: CheckBox { text: "keep profiles & mods"; checked <=> root.keep-profiles; }
                             Text { text: root.tools-status; font-family: Theme.mono; font-size: 12px; color: Theme.text; vertical-alignment: center; wrap: word-wrap; }
                         }
                     }

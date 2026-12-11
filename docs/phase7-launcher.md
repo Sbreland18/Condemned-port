@@ -364,3 +364,105 @@ A fourth page, **04 CASE TOOLS** (`launcher/src/tools_ui.rs`):
   it ("2 files override the disc"). The menu package was served from it. I then stopped the
   game.
 * The Tools page snapshot shows the modules, the slot and the mod list. No warnings.
+
+## M6: updates, download page, uninstall, licences (done)
+
+* **Stable / Nightly** (`launcher/src/updates.rs`, the UPDATES row on Case Tools). Updates
+  change the port's *source*, which the launcher then builds. No game or port binaries are
+  downloaded.
+  * The launcher keeps its own clone in `<data>\source`. **Get source** clones launcher.ini
+    `Remote` (default: this repository) with its submodules, runs `tools/fetch_sdks.py`, and
+    points `Source` at the clone.
+  * **Nightly** is `origin/main`. **Stable** is the highest `v*` tag, in version order, so
+    v0.10 comes after v0.2. Until a tag exists, Stable says "no release yet".
+  * **Check** fetches, then shows the in-app changelog: the commits between the source and the
+    channel's target, newest first.
+  * **Update to …** checks the target out with its submodules and fetches the SDKs. Rebuild in
+    step 3 then builds it.
+  * It refuses if the clone has local changes.
+  * A source tree that is not the launcher's own clone, such as a developer checkout, is
+    checked but never changed.
+  * Git is needed for updates: Git for Windows, or the copy Visual Studio installs.
+* **Uninstall** (installed mode only) is a two-press button.
+  * It removes the Start Menu and Desktop shortcuts that point at the installed launcher;
+    another shortcut with the same name pointing elsewhere is left alone.
+  * It removes `builds`, `logs`, `trash` and `source`. Profiles (saves, settings), the mod
+    library and launcher.ini go too unless "keep profiles & mods" stays ticked (the default).
+  * The exe removes itself a few seconds after the launcher closes.
+  * A portable launcher is removed by deleting its folder.
+* **Download page** (`launcher/web/index.html`): plain HTML, CSS and a little JavaScript, no
+  build step and no web fonts.
+  * It uses the case-file theme: charcoal, cyan, amber and rust, with grain and scanlines.
+    These turn off with `prefers-reduced-motion`, `prefers-contrast` or the page's own
+    toggle.
+  * The "Bring your own copy. No game files included." notice.
+  * A Stable / Nightly toggle and OS-aware buttons. Windows gets the `.exe`. The Linux
+    `.AppImage` button is shown disabled until the Vulkan backend exists.
+  * The channel's `SHA256SUMS`, with how to check the file in PowerShell or sha256sum.
+  * Guidance on SmartScreen, antivirus and unsigned files, the three intake steps, and a
+    "Made with Slint" text badge.
+  * Downloads point at GitHub Releases: `releases/latest/download/` for Stable, and a rolling
+    `nightly` tag.
+* **Packaging** (`launcher/tools/package.py`, standard library only) writes
+  `launcher/dist/<channel>/`, which is git-ignored:
+  * the exe;
+  * `THIRD-PARTY-LICENSES.txt`;
+  * `CHANGELOG.txt`;
+  * `SHA256SUMS`;
+  * a copy of the page, with the sums beside it.
+
+  The licence file lists every crate compiled into the exe (318; build-only crates are left
+  out) with its licence, authors and source, followed by the licence and notice files each
+  ships.
+  * 31 crates ship no licence file. For them the standard texts of what they declare are
+    appended: MIT and Apache-2.0 (as shipped by adler2) and BSL-1.0 (as shipped by
+    error-code), plus a pointer to Slint's Royalty-free 2.0 terms.
+  * It publishes nothing. Uploading releases, creating the tags, hosting the page and any
+    signing are left to the owner.
+
+**Verified:**
+
+* `cargo test --release` passes 22 tests, plus the ignored `real_copy`. The new ones:
+  * channels against a scratch upstream repo: no release yet, version-order tags, changelog
+    counts, apply, refusal with local changes, a non-launcher checkout left untouched;
+  * uninstall keeping and removing profiles, with a foreign shortcut kept and portable
+    refused.
+* The update screen, on a scratch clone four commits behind this repository, showed
+  "Nightly: 4 new commits" with the four commit subjects and an Update button.
+* `package.py` built the nightly folder. The page, served locally from `dist/web`, showed the
+  channel toggle. Nightly showed the three checksums, and Stable showed "no release
+  published yet".
+* No warnings.
+
+**Not exercised end to end:**
+
+* Pressing Uninstall in a real install. Its file work is covered by the test, in scratch
+  folders. The exe's self-removal after exit was not run.
+* Update's submodule step against GitHub. It would download the submodules.
+
+## Phase 7 wrap-up
+
+| Spec item (§5.6) | Where | State |
+|---|---|---|
+| Install (per-user, no UAC) / Run Portable, shortcuts | M3 `setup.rs` | Done, tested in scratch folders |
+| Profiles: saves, achievements, configs, mod lists | M3 + M5 | Done |
+| Auto-scan Downloads/Desktop/Documents; browse to GOD, `.iso`, folder | M2 | Done |
+| SHA-256 of the dump, disk space, hardware diagnostic (GPU, VRAM, RAM, DXR, SM) | M1, M2 | Done |
+| Opt-in DLSS 4.5 / FSR 4.1 / XeSS 2 modules; DLSS 5 own-files slot | M5 | Done; files come from the build's pinned SDKs |
+| One-click build with per-step progress, PSO/shader prep | M4 | Done; full build from the GOD package verified |
+| Stable / Nightly with in-app changelog | M6 | Done (source updates); Stable needs a first `v*` tag |
+| Mods tab: drag and drop, load order | M5 | Done |
+| Add to Steam, Save All Logs | M5 | Done; Steam tested on a copy only |
+| Case-file theme, intake steps, Reduced Motion / High Contrast, keyboard and controller | M1 onwards | Done; UI sounds not added |
+| Companion page: OS-aware, Stable/Nightly, SHA256SUMS, unsigned guidance, BYO notice | M6 | Done; hosting left to the owner |
+
+**Left for the owner:** pushing; tagging a first `v*` release and uploading
+`dist/<channel>` files to GitHub Releases (and a rolling `nightly` release); hosting
+`dist/web`; code signing, if wanted.
+
+**Known gaps:**
+
+* No Linux launcher (with Phase 6's Vulkan backend).
+* No muteable UI click sounds; I chose not to ship audio assets.
+* The launcher does not update its own exe: the page and releases do that.
+* Update relies on Git being installed.

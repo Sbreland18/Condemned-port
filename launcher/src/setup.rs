@@ -104,6 +104,61 @@ pub fn make_portable(layout: &Layout) -> io::Result<()> {
     make_tree(&layout.exe_dir)
 }
 
+/// Uninstall (installed mode): removes the shortcuts that point at the installed launcher,
+/// the builds, logs, trash and the launcher's source clone, and, unless `keep_profiles`, the
+/// profiles (saves, settings), the mod library and launcher.ini. The running launcher itself
+/// is removed after it exits (see `remove_after_exit`). Returns what it did, one line each.
+pub fn uninstall(layout: &Layout, shortcut_dirs: &[PathBuf], keep_profiles: bool) -> io::Result<Vec<String>> {
+    if layout.mode == Mode::Portable {
+        return Err(io::Error::other("a portable launcher is uninstalled by deleting its folder"));
+    }
+    let mut done = Vec::new();
+    let installed_exe = layout.install_dir.join(EXE_NAME);
+    for dir in shortcut_dirs {
+        let link = dir.join(SHORTCUT_NAME);
+        if link.is_file() && platform::shortcut_target(&link).is_ok_and(|t| same_dir(&t, &installed_exe)) {
+            fs::remove_file(&link)?;
+            done.push(format!("removed shortcut {}", link.display()));
+        }
+    }
+    let mut parts = vec!["builds", "logs", "trash", "source"];
+    if !keep_profiles {
+        parts.extend(["profiles", "mods", SETTINGS]);
+    }
+    for part in parts {
+        let path = layout.install_dir.join(part);
+        if path.is_dir() {
+            fs::remove_dir_all(&path)?;
+            done.push(format!("removed {}", path.display()));
+        } else if path.is_file() {
+            fs::remove_file(&path)?;
+            done.push(format!("removed {}", path.display()));
+        }
+    }
+    if keep_profiles {
+        done.push(format!("kept profiles, mods and settings in {}", layout.install_dir.display()));
+    }
+    Ok(done)
+}
+
+/// Removes the installed launcher exe (and its folder, if then empty) a few seconds after
+/// this process exits: a running exe cannot delete itself.
+pub fn remove_after_exit(layout: &Layout) -> io::Result<()> {
+    let exe = layout.install_dir.join(EXE_NAME);
+    let script = format!(
+        "ping -n 4 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\" 2>nul",
+        exe.display(),
+        layout.install_dir.display()
+    );
+    let mut cmd = std::process::Command::new("cmd");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("/d /c \"{script}\"")).creation_flags(0x0800_0000);
+    }
+    cmd.spawn().map(|_| ())
+}
+
 /// The data folders for an undecided launcher, so the steps work before the choice.
 pub fn prepare(layout: &Layout) -> io::Result<()> {
     make_tree(&layout.root)
@@ -253,8 +308,7 @@ mod platform {
         Ok(())
     }
 
-    /// Reads a shortcut's target back (tests).
-    #[cfg(test)]
+    /// Reads a shortcut's target back.
     pub fn shortcut_target(link: &Path) -> io::Result<PathBuf> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -289,6 +343,9 @@ mod platform {
     pub fn make_shortcut(_: &Path, _: &Path, _: &Path, _: &str) -> io::Result<()> {
         Err(io::Error::other("shortcuts are Windows-only for now"))
     }
+    pub fn shortcut_target(_: &Path) -> io::Result<PathBuf> {
+        Err(io::Error::other("shortcuts are Windows-only for now"))
+    }
     pub fn shortcut_dirs() -> Vec<PathBuf> {
         Vec::new()
     }
@@ -297,6 +354,41 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uninstall_keeps_or_removes_profiles() {
+        let t = std::env::temp_dir().join("condemned_launcher_uninstall");
+        let _ = fs::remove_dir_all(&t);
+        let lad = t.join("LAD");
+        let src_dir = t.join("dl");
+        fs::create_dir_all(&src_dir).unwrap();
+        let exe = src_dir.join(EXE_NAME);
+        fs::write(&exe, b"exe").unwrap();
+        let shortcuts = vec![t.join("Start"), t.join("Desktop")];
+        let layout = detect(&src_dir, &lad);
+        install(&layout, &exe, &shortcuts).unwrap();
+        // Someone else's shortcut of the same name, pointing elsewhere, is left alone.
+        fs::create_dir_all(t.join("Other")).unwrap();
+        platform::make_shortcut(&t.join("Other").join(SHORTCUT_NAME), &exe, &src_dir, "x").unwrap();
+        let mut dirs = shortcuts.clone();
+        dirs.push(t.join("Other"));
+        let installed = detect(&layout.install_dir, &lad);
+        assert_eq!(installed.mode, Mode::Installed);
+        fs::create_dir_all(installed.root.join("builds").join("current")).unwrap();
+
+        uninstall(&installed, &dirs, true).unwrap();
+        assert!(!shortcuts[0].join(SHORTCUT_NAME).exists() && !shortcuts[1].join(SHORTCUT_NAME).exists());
+        assert!(t.join("Other").join(SHORTCUT_NAME).exists());
+        assert!(!installed.root.join("builds").exists());
+        assert!(profile_dir(&installed.root, DEFAULT_PROFILE).is_dir(), "profiles kept");
+
+        uninstall(&installed, &dirs, false).unwrap();
+        assert!(!installed.root.join("profiles").exists() && !installed.root.join("launcher.ini").exists());
+        assert!(installed.install_dir.join(EXE_NAME).is_file(), "the exe goes after exit");
+
+        let portable = Layout { mode: Mode::Portable, ..installed };
+        assert!(uninstall(&portable, &dirs, true).is_err());
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("condemned_launcher_setup_{name}"));
