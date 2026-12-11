@@ -234,6 +234,7 @@ if(CONDEMNED_RHI_D3D12)
         gpu/d3d12/d3d12_antilag.cpp
         gpu/d3d12/d3d12_direct_storage.cpp
         gpu/d3d12/d3d12_radiance_cache.cpp
+        gpu/d3d12/d3d12_ntc.cpp
     )
     target_include_directories(CondemnedGpuD3D12 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/gpu")
     # Upscaler SDKs (tools/fetch_sdks.py fetches the pinned files into git-ignored folders;
@@ -321,6 +322,67 @@ if(CONDEMNED_RHI_D3D12)
     else()
         set(CONDEMNED_HAS_NRC OFF)
         message(STATUS "NVIDIA NRC SDK: not found, the Neural Radiance Cache is left out (run tools/fetch_sdks.py)")
+    endif()
+    # NVIDIA Neural Texture Compression: LibNTC 0.10.1 from source (runtime/thirdparty/ntc,
+    # tools/fetch_sdks.py), built as its own CMake project with MSVC (nvcc needs it as host
+    # compiler), into libntc.dll: delay-loaded by the game (gpu/d3d12/d3d12_ntc.cpp) and
+    # linked by the ntc_pack tool. With the CUDA 13.3.1 redistributable zips in
+    # runtime/thirdparty/cuda (no install) LibNTC can also compress (ntc_pack); without them it
+    # only decodes. Its shaders are compiled by ShaderMake with the pinned DXC 1.10: no compiler
+    # is downloaded, and the Vulkan and Slang parts are off.
+    set(NTC_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/ntc")
+    set(CUDA_REDIST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/cuda")
+    if(EXISTS "${NTC_SOURCE_DIR}/libntc/include/libntc/ntc.h" AND EXISTS "${NTC_SOURCE_DIR}/libntc/external/libdeflate/libdeflate.h"
+       AND EXISTS "${NTC_SOURCE_DIR}/shadermake/CMakeLists.txt" AND EXISTS "${NTC_SOURCE_DIR}/directx-headers/CMakeLists.txt"
+       AND EXISTS "${CONDEMNED_DXC110_DIR}/dxc.exe")
+        # MSVC's environment for the LibNTC build (this build uses clang-cl without it):
+        # vcvars64.bat of the newest Visual Studio with the C++ tools, through a small wrapper.
+        find_program(CONDEMNED_VSWHERE vswhere HINTS "C:/Program Files (x86)/Microsoft Visual Studio/Installer")
+        if(CONDEMNED_VSWHERE)
+            execute_process(COMMAND "${CONDEMNED_VSWHERE}" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+                            -property installationPath OUTPUT_VARIABLE CONDEMNED_VS_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+        endif()
+    endif()
+    if(DEFINED CONDEMNED_VS_DIR AND EXISTS "${CONDEMNED_VS_DIR}/VC/Auxiliary/Build/vcvars64.bat")
+        include(ExternalProject)
+        set(NTC_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libntc")
+        file(TO_NATIVE_PATH "${CONDEMNED_VS_DIR}/VC/Auxiliary/Build/vcvars64.bat" NTC_VCVARS)
+        set(NTC_ENV "${CMAKE_CURRENT_BINARY_DIR}/libntc-msvc-env.cmd")
+        file(WRITE "${NTC_ENV}" "@call \"${NTC_VCVARS}\" >nul 2>&1 || exit /b 1\r\n@%*\r\n")
+        set(NTC_ARGS
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl
+            -DNTC_WITH_VULKAN=OFF -DNTC_WITH_DX12=ON -DNTC_WITH_PREBUILT_SHADERS=ON
+            -DFETCHCONTENT_FULLY_DISCONNECTED=ON
+            "-DFETCHCONTENT_SOURCE_DIR_DIRECTX-HEADERS=${NTC_SOURCE_DIR}/directx-headers"
+            "-DFETCHCONTENT_SOURCE_DIR_SHADERMAKE=${NTC_SOURCE_DIR}/shadermake"
+            -DSHADERMAKE_FIND_COMPILERS=OFF "-DSHADERMAKE_DXC_PATH=${CONDEMNED_DXC110_DIR}/dxc.exe")
+        if(EXISTS "${CUDA_REDIST_DIR}/bin/nvcc.exe" AND EXISTS "${CUDA_REDIST_DIR}/nvvm" AND EXISTS "${CUDA_REDIST_DIR}/include/cuda_runtime.h")
+            set(CONDEMNED_NTC_CUDA ON)
+            list(APPEND NTC_ARGS -DNTC_WITH_CUDA=ON "-DCMAKE_CUDA_COMPILER=${CUDA_REDIST_DIR}/bin/nvcc.exe"
+                 "-DCUDAToolkit_ROOT=${CUDA_REDIST_DIR}")
+            message(STATUS "NVIDIA LibNTC: found, with CUDA 13.3.1 (runtime/thirdparty/cuda): decoding and compressing")
+        else()
+            set(CONDEMNED_NTC_CUDA OFF)
+            list(APPEND NTC_ARGS -DNTC_WITH_CUDA=OFF)
+            message(STATUS "NVIDIA LibNTC: found, without CUDA: decoding only (ntc_pack is left out)")
+        endif()
+        ExternalProject_Add(libntc_build
+            SOURCE_DIR "${NTC_SOURCE_DIR}/libntc"
+            BINARY_DIR "${NTC_BINARY_DIR}"
+            CONFIGURE_COMMAND "${NTC_ENV}" "${CMAKE_COMMAND}" -G Ninja ${NTC_ARGS} -S <SOURCE_DIR> -B <BINARY_DIR>
+            BUILD_COMMAND "${NTC_ENV}" "${CMAKE_COMMAND}" --build <BINARY_DIR>
+            INSTALL_COMMAND ""
+            BUILD_BYPRODUCTS "${NTC_BINARY_DIR}/bin/libntc.lib" "${NTC_BINARY_DIR}/bin/libntc.dll")
+        add_library(CondemnedLibNtc INTERFACE)
+        add_dependencies(CondemnedLibNtc libntc_build)
+        target_include_directories(CondemnedLibNtc SYSTEM INTERFACE "${NTC_SOURCE_DIR}/libntc/include")
+        target_link_libraries(CondemnedLibNtc INTERFACE "${NTC_BINARY_DIR}/bin/libntc.lib")
+        set(CONDEMNED_HAS_NTC ON)
+        target_compile_definitions(CondemnedGpuD3D12 PRIVATE CONDEMNED_HAS_NTC=1)
+        target_link_libraries(CondemnedGpuD3D12 PRIVATE CondemnedLibNtc)
+    else()
+        set(CONDEMNED_HAS_NTC OFF)
+        message(STATUS "NVIDIA LibNTC: not found (run tools/fetch_sdks.py) or no Visual Studio C++ tools to build it; .ntc textures are left out")
     endif()
     target_include_directories(CondemnedGpuD3D12 SYSTEM PRIVATE "${XENOS_RECOMP_DIR}/thirdparty/dxc-bin/inc"
                                                         "${XENOS_RECOMP_DIR}/thirdparty/xxHash")
@@ -554,6 +616,12 @@ if(CONDEMNED_GAME_CODE)
         add_custom_command(TARGET Condemned POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${NRC_DLL_PATHS} "$<TARGET_FILE_DIR:Condemned>")
     endif()
+    if(CONDEMNED_HAS_NTC)
+        # LibNTC, built above; delay-loaded, so the game starts without it.
+        target_link_options(Condemned PRIVATE "/DELAYLOAD:libntc.dll")
+        add_custom_command(TARGET Condemned POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${NTC_BINARY_DIR}/bin/libntc.dll" "$<TARGET_FILE_DIR:Condemned>")
+    endif()
     if(CONDEMNED_HAS_DIRECTSTORAGE)
         # Microsoft's DirectStorage DLLs (redistributable), loaded at run time.
         add_custom_command(TARGET Condemned POST_BUILD
@@ -610,6 +678,16 @@ add_test(NAME present_shaders COMMAND PresentShaderTest WORKING_DIRECTORY "$<TAR
 add_executable(MaterialOverridesTest gpu/material_overrides_test.cpp)
 target_link_libraries(MaterialOverridesTest PRIVATE CondemnedGpu)
 add_test(NAME material_overrides COMMAND MaterialOverridesTest)
+# ntc_pack (tools/ntc_pack.cpp): makes material overrides' .ntc files with LibNTC on CUDA and
+# checks them against the game's own D3D12 decoder (--verify). Only with the CUDA zips.
+if(CONDEMNED_HAS_NTC AND CONDEMNED_NTC_CUDA)
+    add_executable(ntc_pack tools/ntc_pack.cpp gpu/d3d12/d3d12_ntc.cpp)
+    target_compile_definitions(ntc_pack PRIVATE CONDEMNED_HAS_NTC=1)
+    target_include_directories(ntc_pack PRIVATE gpu)
+    target_link_libraries(ntc_pack PRIVATE CondemnedGpu CondemnedLibNtc d3d12 dxgi)
+    add_custom_command(TARGET ntc_pack POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${NTC_BINARY_DIR}/bin/libntc.dll" "$<TARGET_FILE_DIR:ntc_pack>")
+endif()
 # PlayStation button prompts (gpu/button_glyphs.h): PNG and package reading, the drawn symbols.
 add_executable(ButtonGlyphsTest gpu/button_glyphs_test.cpp)
 target_link_libraries(ButtonGlyphsTest PRIVATE CondemnedGpu CondemnedZlib)

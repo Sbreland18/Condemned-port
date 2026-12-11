@@ -58,6 +58,8 @@ __pycache__/
 /runtime/thirdparty/agility/
 /runtime/thirdparty/dxc-1.10/
 /runtime/thirdparty/nrc/
+/runtime/thirdparty/ntc/
+/runtime/thirdparty/cuda/
 # The NRC SDK writes its log to the working folder.
 nrc_session_log.txt
 /runtime/thirdparty/vulkan/

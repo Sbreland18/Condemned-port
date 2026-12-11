@@ -53,8 +53,10 @@ public:
     void SetShaderDumpDir(std::string dir) { m_shader_dump_dir = std::move(dir); }
     // PBR material overrides (material_overrides.h): from <mods_dir>\materials, used while
     // graphics.ini MaterialOverrides is on; dump_dir (--dump-textures) receives every texture.
-    // direct_storage: read the replacements asynchronously (graphics.ini DirectStorage).
-    void ConfigureMaterials(const std::filesystem::path& mods_dir, const std::filesystem::path& dump_dir, bool direct_storage)
+    // direct_storage: read the replacements asynchronously (graphics.ini DirectStorage);
+    // neural_textures: decode <identity>.ntc replacements on the GPU (graphics.ini NeuralTextures).
+    void ConfigureMaterials(const std::filesystem::path& mods_dir, const std::filesystem::path& dump_dir, bool direct_storage,
+                            bool neural_textures)
     {
         m_materials.Configure(mods_dir, dump_dir);
         // The PlayStation prompts are drawn from the menu package the build puts in the mods
@@ -63,8 +65,17 @@ public:
             m_glyphs.Load(mods_dir / "global" / "ui" / "XUI" / "assets.xzp");
         if (direct_storage && m_materials.HasOverrides() && m_device != nullptr)
             m_materials.SetStreamer(m_device->CreateFileStreamer());
+        if (neural_textures && m_materials.HasOverrides() && m_device != nullptr)
+            m_materials.SetNeuralDecoder([device = m_device](const std::vector<uint8_t>& file, MaterialOverrides::Image& out, std::string& error) {
+                out.format = Rhi::Format::R8G8B8A8_UNORM;
+                if (!device->DecodeNeuralTexture(file.data(), file.size(), out.width, out.height, out.data, error))
+                    return false;
+                out.row_pitch = out.width * 4;
+                return true;
+            });
         if (m_materials.HasOverrides())
-            LOG_GPU(INFO, "Material overrides: replacement textures read by %s", m_materials.StreamerName());
+            LOG_GPU(INFO, "Material overrides: replacement textures read by %s%s", m_materials.StreamerName(),
+                    neural_textures ? "; .ntc files decoded on the GPU (NeuralTextures)" : "");
     }
     // Debugging (--scene-view): present a scene buffer (scene_buffers.h) instead of the frame.
     void SetSceneDebugView(SceneBuffers::DebugView view) { m_scene.SetDebugView(view); }

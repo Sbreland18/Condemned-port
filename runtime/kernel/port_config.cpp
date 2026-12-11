@@ -135,6 +135,8 @@ RtRayRegeneration = on
 MaterialOverrides = on
 # Read the replacement textures with DirectStorage, in the background (applied at the next start).
 DirectStorage = on
+# Decode material overrides' .ntc files (NVIDIA Neural Texture Compression) on the GPU (next start).
+NeuralTextures = on
 # Path tracing: the ray-traced GI (turned on with it, with ReSTIR) follows each light path for
 # RtBounces bounces (1-8) and adds the specular reflection of glossy materials. Heavier than the
 # hybrid RT above, which stays the default.
@@ -398,6 +400,8 @@ Preset = auto
                     ok = ParseBool(value, c.material_overrides);
                 else if (Is(name, "DirectStorage"))
                     ok = ParseBool(value, c.direct_storage);
+                else if (Is(name, "NeuralTextures"))
+                    ok = ParseBool(value, c.neural_textures);
                 else if (Is(name, "RtSoftShadows"))
                     ok = ParseBool(value, c.rt_soft_shadows);
                 else if (Is(name, "RtLightRadius"))

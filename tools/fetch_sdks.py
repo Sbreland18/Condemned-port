@@ -13,7 +13,9 @@ and checked against the SHA-256 recorded here, so a changed or corrupted downloa
 Source trees (TREES: NVIDIA NRD and the two libraries its build uses; the Vulkan headers,
 volk and VMA; the Vulkan validation layers and what they build with) are pinned to the
 SHA-256 of their GitHub source archive and unpacked whole; a stamp file in the folder records
-the archive's hash.
+the archive's hash. Several archives may unpack into one folder (the CUDA redistributable
+pieces make one toolkit folder): each then names its own stamp file ('stamp'), and its
+top-level LICENSE is kept as LICENSE.<piece> ('license_as').
 
 The build works without them: CMake compiles an SDK's integration only when its files are
 present (see runtime/CMakeLists.txt), and the game then offers only the upscalers it has.
@@ -328,6 +330,102 @@ TREES = [
         'prefix': 'mimalloc-d4881d338125e1cb7c47ba4cfb398d6f7c0c8d45/',
         'dest': 'runtime/thirdparty/vulkan-layers/mimalloc',
     },
+    {
+        # NVIDIA RTXNTC-Library (LibNTC) 0.10.1, the commit RTXNTC v0.10.1-beta pins:
+        # Neural Texture Compression, built by runtime/CMakeLists.txt. NVIDIA RTX SDKs License
+        # (LICENSE.txt), accepted by use.
+        'name': 'NVIDIA LibNTC 0.10.1 (a8dca62)',
+        'archive': 'https://github.com/NVIDIA-RTX/RTXNTC-Library/archive/a8dca629c51708273560c08e9df771a496e49011.zip',
+        'archive_sha256': '8580d8ec296af2807c25280e87cd86c2014c447529f5718c04774f8f248dc3b8',
+        'prefix': 'RTXNTC-Library-a8dca629c51708273560c08e9df771a496e49011/',
+        'dest': 'runtime/thirdparty/ntc/libntc',
+    },
+    {
+        # libdeflate at the commit LibNTC's submodule names (NVIDIA's fork, with GDeflate).
+        # MIT (COPYING).
+        'name': 'NVIDIA libdeflate e1b0f79 (LibNTC submodule)',
+        'archive': 'https://github.com/NVIDIA/libdeflate/archive/e1b0f799d7da8bb9e022a91e3632ca194a8e41e6.zip',
+        'archive_sha256': '6269c542972390e5541fab9478c5f8b6776dc7974fb4f4ccd132cd98b5f3d6f2',
+        'prefix': 'libdeflate-e1b0f799d7da8bb9e022a91e3632ca194a8e41e6/',
+        'dest': 'runtime/thirdparty/ntc/libntc/external/libdeflate',
+    },
+    {
+        # DirectX-Headers v1.722.0-preview, as LibNTC's CMakeLists.txt names it. MIT (LICENSE).
+        'name': 'Microsoft DirectX-Headers v1.722.0-preview (for LibNTC)',
+        'archive': 'https://github.com/microsoft/DirectX-Headers/archive/refs/tags/v1.722.0-preview.zip',
+        'archive_sha256': '9012a7b68a121f59c5575ac53bd12a779bb5db9ce8b95b1ca490a550d81cdc2f',
+        'prefix': 'DirectX-Headers-1.722.0-preview/',
+        'dest': 'runtime/thirdparty/ntc/directx-headers',
+    },
+    {
+        # ShaderMake 5daebdb, as LibNTC's CMakeLists.txt names it: compiles LibNTC's shaders
+        # with the pinned DXC 1.10 (no compiler download). MIT (LICENSE.txt).
+        'name': 'NVIDIA ShaderMake 5daebdb (for LibNTC)',
+        'archive': 'https://github.com/NVIDIA-RTX/ShaderMake/archive/5daebdbef45088fc2369d441391ecab0eba25e54.zip',
+        'archive_sha256': 'd0257352174055397bb79d14069aebd1793af5c2882cc98cf7977a89ba4b26c1',
+        'prefix': 'ShaderMake-5daebdbef45088fc2369d441391ecab0eba25e54/',
+        'dest': 'runtime/thirdparty/ntc/shadermake',
+    },
+    {
+        # CUDA 13.3.1 redistributable: cuda_nvcc 13.3.73, the compiler driver (nvcc, ptxas, fatbinary). No installer: the zip from
+        # NVIDIA's redist folder (redistrib_13.3.1.json gives the SHA-256). Builds LibNTC's
+        # compressor; nothing of it ships. CUDA Toolkit EULA (LICENSE).
+        'name': 'NVIDIA CUDA 13.3.1 cuda_nvcc 13.3.73',
+        'archive': 'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.3.73-archive.zip',
+        'archive_sha256': '270214eaee58e49f8fca52a910a46afbfab227858e70897cba8afae10826280b',
+        'prefix': 'cuda_nvcc-windows-x86_64-13.3.73-archive/',
+        'dest': 'runtime/thirdparty/cuda',
+        'stamp': '.fetched-cuda_nvcc',
+        'license_as': 'cuda_nvcc',
+    },
+    {
+        # CUDA 13.3.1 redistributable: cuda_crt 13.3.73, the device runtime headers nvcc includes. No installer: the zip from
+        # NVIDIA's redist folder (redistrib_13.3.1.json gives the SHA-256). Builds LibNTC's
+        # compressor; nothing of it ships. CUDA Toolkit EULA (LICENSE).
+        'name': 'NVIDIA CUDA 13.3.1 cuda_crt 13.3.73',
+        'archive': 'https://developer.download.nvidia.com/compute/cuda/redist/cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.3.73-archive.zip',
+        'archive_sha256': '9227ec7c80db10b7cb0d4ee71ed62ec7ae36e67890216413ab6f9afa35d577f0',
+        'prefix': 'cuda_crt-windows-x86_64-13.3.73-archive/',
+        'dest': 'runtime/thirdparty/cuda',
+        'stamp': '.fetched-cuda_crt',
+        'license_as': 'cuda_crt',
+    },
+    {
+        # CUDA 13.3.1 redistributable: cuda_cudart 13.3.29, the CUDA runtime (LibNTC links it statically). No installer: the zip from
+        # NVIDIA's redist folder (redistrib_13.3.1.json gives the SHA-256). Builds LibNTC's
+        # compressor; nothing of it ships. CUDA Toolkit EULA (LICENSE).
+        'name': 'NVIDIA CUDA 13.3.1 cuda_cudart 13.3.29',
+        'archive': 'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.3.29-archive.zip',
+        'archive_sha256': '1feb7dd266813ffe8dbc24e115183a5ac35a4795c8d34aca0df85ab616b64d9c',
+        'prefix': 'cuda_cudart-windows-x86_64-13.3.29-archive/',
+        'dest': 'runtime/thirdparty/cuda',
+        'stamp': '.fetched-cuda_cudart',
+        'license_as': 'cuda_cudart',
+    },
+    {
+        # CUDA 13.3.1 redistributable: cccl 13.3.3.4.1, libcu++, CUB and Thrust headers. No installer: the zip from
+        # NVIDIA's redist folder (redistrib_13.3.1.json gives the SHA-256). Builds LibNTC's
+        # compressor; nothing of it ships. CCCL EULA (Apache-2.0 with LLVM exception) (LICENSE).
+        'name': 'NVIDIA CUDA 13.3.1 cccl 13.3.3.4.1',
+        'archive': 'https://developer.download.nvidia.com/compute/cuda/redist/cccl/windows-x86_64/cccl-windows-x86_64-13.3.3.4.1-archive.zip',
+        'archive_sha256': '48fab83097a636c4119da28bd3c9c9af9327e34c1efed17a14449cc2956ca6d1',
+        'prefix': 'cccl-windows-x86_64-13.3.3.4.1-archive/',
+        'dest': 'runtime/thirdparty/cuda',
+        'stamp': '.fetched-cccl',
+        'license_as': 'cccl',
+    },
+    {
+        # CUDA 13.3.1 redistributable: libnvvm 13.3.73, the NVVM compiler nvcc runs. No installer: the zip from
+        # NVIDIA's redist folder (redistrib_13.3.1.json gives the SHA-256). Builds LibNTC's
+        # compressor; nothing of it ships. CUDA Toolkit EULA (LICENSE).
+        'name': 'NVIDIA CUDA 13.3.1 libnvvm 13.3.73',
+        'archive': 'https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.3.73-archive.zip',
+        'archive_sha256': 'ca8f11d5173ac16a166be8fafefbf9676542a097de1fce61b3f17696dffc1f27',
+        'prefix': 'libnvvm-windows-x86_64-13.3.73-archive/',
+        'dest': 'runtime/thirdparty/cuda',
+        'stamp': '.fetched-libnvvm',
+        'license_as': 'libnvvm',
+    },
 ]
 STAMP = '.fetched-sha256'
 
@@ -381,7 +479,7 @@ def fetch_archive(url, digest, cache):
 def fetch_tree(tree, check, cache):
     """Unpacks a pinned source archive into its folder; the number of problems (0 or 1)."""
     dest = os.path.join(ROOT, *tree['dest'].split('/'))
-    stamp = os.path.join(dest, STAMP)
+    stamp = os.path.join(dest, tree.get('stamp', STAMP))
     if os.path.isfile(stamp) and open(stamp).read().strip() == tree['archive_sha256']:
         print('  ok       ' + tree['dest'])
         return 0
@@ -397,6 +495,8 @@ def fetch_tree(tree, check, cache):
                 if not info.filename.startswith(tree['prefix']) or info.is_dir():
                     continue
                 rel = info.filename[len(tree['prefix']):]
+                if rel == 'LICENSE' and 'license_as' in tree:
+                    rel = 'LICENSE.' + tree['license_as']
                 path = os.path.normpath(os.path.join(dest, *rel.split('/')))
                 if not path.startswith(os.path.normpath(dest) + os.sep):
                     print('  REFUSED  ' + info.filename + ' (outside the folder)')

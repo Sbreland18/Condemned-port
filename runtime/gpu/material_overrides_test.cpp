@@ -1,5 +1,6 @@
 // material_overrides.h: DDS files written and read back, material .ini text, texture
-// identities. Portable, no game data needed. Exit code 0 on success.
+// identities, streamed reads, .ntc files handed to the neural decoder. Portable, no game data
+// or GPU needed. Exit code 0 on success.
 
 #include "material_overrides.h"
 
@@ -142,6 +143,51 @@ int main()
         Expect(overrides.Poll(id) && !e.pending && e.replacement != nullptr && e.replacement->data == bc1,
                "ready with the file's texels once the read is done");
         Expect(overrides.Poll(id), "an identity with nothing in flight polls ready");
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // Neural Texture Compression files: given to the decoder when no .dds replaces the texture.
+    {
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "condemned_material_overrides_ntc_test";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir / "materials", ec);
+        const std::vector<uint8_t> ntc = {'N', 'T', 'C', 1, 2, 3};
+        auto write = [&](uint64_t id, const char* ext, const std::vector<uint8_t>& bytes) {
+            std::ofstream out(dir / "materials" / (MaterialOverrides::IdentityText(id) + ext), std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        };
+        write(1, ".ntc", ntc);  // only an .ntc
+        write(2, ".ntc", ntc);  // both: the .dds wins
+        write(2, ".dds", file);
+        write(3, ".ntc", {0});  // the decoder refuses it
+        int calls = 0;
+        MaterialOverrides overrides;
+        overrides.Configure(dir, {});
+        overrides.SetNeuralDecoder([&](const std::vector<uint8_t>& bytes, MaterialOverrides::Image& out, std::string& why) {
+            calls++;
+            if (bytes != ntc)
+            {
+                why = "not an NTC file";
+                return false;
+            }
+            out.format = Rhi::Format::R8G8B8A8_UNORM;
+            out.width = out.height = 2;
+            out.row_pitch = 8;
+            out.data.assign(16, 0x7F);
+            return true;
+        });
+        const MaterialOverrides::Entry& one = overrides.Find(1);
+        Expect(one.replacement != nullptr && one.replacement->format == Rhi::Format::R8G8B8A8_UNORM && one.replacement->width == 2 &&
+                   one.replacement->data.size() == 16 && calls == 1,
+               "an .ntc file is decoded into the replacement");
+        const MaterialOverrides::Entry& two = overrides.Find(2);
+        Expect(two.replacement != nullptr && two.replacement->format == Rhi::Format::BC1_UNORM && calls == 1, "a .dds wins over an .ntc");
+        const MaterialOverrides::Entry& three = overrides.Find(3);
+        Expect(three.replacement == nullptr && calls == 2, "an .ntc the decoder refuses leaves the title's texture");
+        MaterialOverrides plain;
+        plain.Configure(dir, {});
+        Expect(plain.Find(1).replacement == nullptr, "without a decoder .ntc files are not used");
         std::filesystem::remove_all(dir, ec);
     }
 

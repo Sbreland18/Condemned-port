@@ -5,10 +5,13 @@
 
 #include "rhi.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 struct ID3D12Device;
+struct ID3D12CommandQueue;
 struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
 
@@ -112,4 +115,19 @@ namespace Rhi::D3D12
     // nullptr (error set) without the SDK in the build, without its DLLs next to the executable,
     // or where the GPU or driver refuses it.
     std::unique_ptr<RadianceCacheBackend> CreateNrcRadianceCache(ID3D12Device5* device, std::string& error);
+
+    // NVIDIA Neural Texture Compression through libntc.dll next to the executable
+    // (d3d12_ntc.cpp; Rhi::Device::DecodeNeuralTexture): decodes an NTC file's first texture,
+    // top level, to RGBA8 on the GPU (inference on load, the Int8 / DP4a shader) on its own
+    // command list on queue, and waits for it.
+    class NeuralTextureDecoder
+    {
+    public:
+        virtual ~NeuralTextureDecoder() = default;
+        virtual const std::string& Name() const = 0;
+        virtual bool Decode(const void* data, size_t size, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba,
+                            std::string& error) = 0;
+    };
+    // nullptr (error set) without LibNTC in the build or its DLL next to the executable.
+    std::unique_ptr<NeuralTextureDecoder> CreateNtcDecoder(ID3D12Device* device, ID3D12CommandQueue* queue, std::string& error);
 }

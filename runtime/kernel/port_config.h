@@ -113,6 +113,10 @@ namespace Port
         // DirectStorage (runtime/gpu/d3d12/d3d12_direct_storage.h): material overrides' texture
         // files are read asynchronously, without holding up the frame. Applied at the next start.
         bool direct_storage = true;
+        // Neural Texture Compression (docs/phase5-rt.md "Neural Texture Compression"): material
+        // overrides' <identity>.ntc files are decoded on the GPU when first used (NVIDIA LibNTC,
+        // the Int8 / DP4a shader, any D3D12 GPU). Applied at the next start.
+        bool neural_textures = true;
         // Path tracing (docs/phase5-rt.md "Path tracing"): the ray-traced GI (ReSTIR, turned on
         // with it) follows each path for RtBounces diffuse bounces (1-8) and samples each
         // surface's specular lobe as well. Off: the hybrid RT of the other options.

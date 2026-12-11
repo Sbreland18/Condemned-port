@@ -845,6 +845,29 @@ namespace
             return std::make_unique<RadianceCache>(*this, std::move(backend));
         }
 
+        bool DecodeNeuralTexture(const void* data, size_t size, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba,
+                                 std::string& error) override
+        {
+            if (m_ntc == nullptr && !m_ntc_failed)
+            {
+                m_ntc = Rhi::D3D12::CreateNtcDecoder(m_device.Get(), m_queue.Get(), m_ntc_error);
+                m_ntc_failed = m_ntc == nullptr;
+                if (m_ntc != nullptr)
+                    LOG_GPU(INFO, "Neural textures: %s", m_ntc->Name().c_str());
+                else
+                    LOG_GPU(WARN, "Neural textures: no decoder (%s); .ntc files are not used", m_ntc_error.c_str());
+            }
+            if (m_ntc == nullptr)
+            {
+                error = m_ntc_error;
+                return false;
+            }
+            return m_ntc->Decode(data, size, width, height, rgba, error);
+        }
+        std::unique_ptr<Rhi::D3D12::NeuralTextureDecoder> m_ntc;
+        bool m_ntc_failed = false;
+        std::string m_ntc_error;
+
         class RayDenoiser final : public Rhi::RayDenoiser
         {
         public:

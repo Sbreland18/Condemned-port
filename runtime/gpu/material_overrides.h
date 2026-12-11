@@ -10,6 +10,10 @@
 //                                     BC2, BC3, BC5, BC7 or 32-bit RGBA / BGRA texels; the top
 //                                     level is used). It keeps the original's channel layout:
 //                                     start from the dumped file.
+//   <mods>\materials\<identity>.ntc   the same replacement as an NVIDIA Neural Texture
+//                                     Compression file (tools: ntc_pack), decoded on the GPU
+//                                     when the texture is first used (graphics.ini
+//                                     NeuralTextures). A .dds of the same identity wins.
 //   <mods>\materials\<identity>.ini   the surface's material:
 //                                         Roughness = 0.6         0 (mirror) .. 1 (matte); default 1
 //                                         Metallic = 0            0 .. 1; default 0
@@ -29,6 +33,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -73,6 +78,10 @@ public:
     // Reads replacement files through this streamer (DirectStorage; null: read directly, the
     // default). Before the first frame.
     void SetStreamer(std::unique_ptr<Rhi::FileStreamer> streamer);
+    // Decodes an .ntc file into an image (the renderer's DecodeNeuralTexture); unset: .ntc
+    // files are not looked for. Before the first frame.
+    using NeuralDecoder = std::function<bool(const std::vector<uint8_t>& file, Image& out, std::string& error)>;
+    void SetNeuralDecoder(NeuralDecoder decoder) { m_neural = std::move(decoder); }
     const char* StreamerName() const { return m_streamer != nullptr ? m_streamer->Name() : "direct reads"; }
 
     // The texture's override, read on first use and kept (also when there is none). With a
@@ -99,6 +108,7 @@ private:
     std::unordered_map<uint64_t, bool> m_dumped;
     uint32_t m_dumps = 0;
     std::unique_ptr<Rhi::FileStreamer> m_streamer;
+    NeuralDecoder m_neural;
     struct Read
     {
         uint64_t ticket = 0;

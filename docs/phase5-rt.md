@@ -965,6 +965,7 @@ uploads to `DIR\<identity>.dds`, once each, so a modder can find the one to chan
 | File | What it does |
 |---|---|
 | `<identity>.dds` | Replaces the texture. Any size; BC1, BC2, BC3, BC5, BC7 (DX10 header) or 32-bit RGBA / BGRA; the top level is used. The game's channel swizzle still applies, so start from the dumped file. |
+| `<identity>.ntc` | The same replacement as a Neural Texture Compression file, decoded on the GPU (see "Neural Texture Compression"). A `.dds` of the same identity wins. |
 | `<identity>.ini` | The surface's material: `Roughness` (0 mirror .. 1 matte, default 1), `Metallic` (0 .. 1, default 0), `Emissive = r g b` (or one value; default 0) and `EmissiveStrength` (a multiplier, default 1). `#` and `;` start comments. |
 
 A texture with no `.ini` keeps the defaults: fully rough, not metallic, not emissive. There is
@@ -1569,6 +1570,75 @@ the open frame closed. Without that, the game crashed when the camera jumped to 
 * The cache's light is one frame late; it follows the reservoirs' reprojection.
 * `maxExpectedAverageRadianceValue` is the SDK's default 1.0, and the feature size is 2 units.
   Neither has been tuned.
+
+## Neural Texture Compression (`NeuralTextures`)
+
+Material overrides can take a replacement texture as an NVIDIA Neural Texture Compression file,
+`mods\materials\<identity>.ntc`, in place of `<identity>.dds`. Such a file stores the texture
+as a small network and its latent grids instead of texels. The game decodes it on the GPU the
+first time the texture is used ("inference on load"), and the texels then take the path a
+DDS replacement takes.
+
+The feature is `graphics.ini NeuralTextures = on` (the default), with a PC Settings row on the
+Advanced page, "Neural textures (mods)". It applies at the next start. A `.dds` of the same
+identity wins over an `.ntc`.
+
+**Decoding** (`runtime/gpu/d3d12/d3d12_ntc.cpp`, `Rhi::Device::DecodeNeuralTexture`):
+
+* LibNTC 0.10.1 (`libntc.dll`, delay-loaded; see docs/third-party-licenses.md) describes the
+  work. The backend does the rest:
+  * it makes the B4G4R4A4 latent array, the weight buffer and an RGBA8 output;
+  * it records LibNTC's decompression shader on its own command list (PIX marker `NTC: decode
+    texture set (Int8)`);
+  * it runs the list on the device's queue, waits, and reads the texels back.
+* The shader is the **Int8 (DP4a)** one, which runs on any D3D12 GPU. LibNTC's Cooperative
+  Vector (LinAlg) path is off: its README marks it testing only, do not ship.
+* Decoding does not need CUDA or an NVIDIA GPU. With the Vulkan backend there is no decoder:
+  the log says so once and `.ntc` files are skipped.
+
+**Making the files** (`ntc_pack`, built into `build\runtime` when the CUDA zips are present):
+
+```
+ntc_pack [--bpp B] [--steps N] [--verify] IN.dds [OUT.ntc]   (or a folder of .dds files)
+```
+
+* The input is a 32-bit RGBA/BGRA DDS, as material overrides read it. Block-compressed files
+  must be saved uncompressed first.
+* The texels are packed as stored (linear), so the game decodes the same bytes it would have
+  uploaded.
+* Compression trains on CUDA, so it needs an NVIDIA GPU. The CUDA pieces are the
+  redistributable zips: nothing is installed.
+* `--verify` decodes each file back twice, with LibNTC on CUDA and with the game's own D3D12
+  decoder, and reports both against the original.
+
+**Verification** (RTX 3080 Ti):
+
+* `ntc_pack --verify` on a 256x256 test texture (colour gradients, rings, a dark grid) at
+  3.75 bits per texel took 7.9 s:
+  * LibNTC's CUDA decode: 48.8 dB PSNR against the original.
+  * The game's D3D12 decoder: 48.9 dB. The two decodes differ by at most 7 of 255 in any
+    channel.
+  * The file is 51 KB against 256 KB of texels. On a texture this small the network and
+    header weigh more than the 3.75 bits per texel; larger textures come closer to it.
+* Level 1, with the 18 alley textures of the earlier checkerboard test replaced:
+  * 18 `.ntc` files, 944 KB, against the same 18 textures as `.dds` (4.6 MB).
+  * All 18 were "replaced by ... .ntc (neural, 256x256 ...)". The first decode took 181 ms,
+    which includes making the pipeline. The others took about 3 ms each.
+  * The picture matches the `.dds` run (the walls, the board on the left, the taped doorway's
+    inside), apart from the police light's blink phase.
+* `--gpu-validation`: no D3D12 errors. The warnings are only the known ID 820 and ID 989.
+* ctest: material_overrides covers the lookup: an `.ntc` decoded, a `.dds` winning, a refused
+  file, no decoder.
+
+**Limits:**
+
+* **VRAM.** The decoded texture is uploaded as RGBA8, so the saving is on disk and in
+  downloads, not in video memory. A BC7 transcode (LibNTC has the shader) would bring it to
+  BC7 size. Neural textures that stay compressed in memory need inference on sample, inside
+  the game's own pixel shaders. That is not done.
+* One texture per file, top level only, as with `.dds` replacements.
+* Decoding waits for the GPU, a few milliseconds per texture, the first time the texture is
+  used. `.ntc` files are not read through DirectStorage.
 
 ## Ray tracing pipelines in the pipeline cache
 

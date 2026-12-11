@@ -147,6 +147,26 @@ const MaterialOverrides::Entry& MaterialOverrides::Find(uint64_t identity)
             e.replacement = std::move(image);
         }
     }
+    // Neural Texture Compression: decoded once, on the GPU, when no .dds replaces the texture.
+    const std::filesystem::path ntc = m_dir / (name + ".ntc");
+    if (!e.pending && e.replacement == nullptr && m_neural && std::filesystem::is_regular_file(ntc, ec))
+    {
+        std::vector<uint8_t> file;
+        auto image = std::make_shared<Image>();
+        std::string error;
+        const double start = Now();
+        if (!ReadFile(ntc, file))
+            LOG_GPU(WARN, "Material overrides: %s could not be read", ntc.string().c_str());
+        else if (!m_neural(file, *image, error))
+            LOG_GPU(WARN, "Material overrides: %s: %s", ntc.string().c_str(), error.c_str());
+        else
+        {
+            LOG_GPU(INFO, "Material overrides: texture %s replaced by %s (neural, %ux%u, %zu KB file for %zu KB of texels, decoded in %.1f ms)",
+                    name.c_str(), ntc.filename().string().c_str(), image->width, image->height, file.size() / 1024,
+                    image->data.size() / 1024, (Now() - start) * 1000.0);
+            e.replacement = std::move(image);
+        }
+    }
     if (std::filesystem::is_regular_file(ini, ec))
     {
         std::vector<uint8_t> file;

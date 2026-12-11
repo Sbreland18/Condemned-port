@@ -247,6 +247,43 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - **Used by.** `runtime/gpu/d3d12/d3d12_radiance_cache.cpp`, `runtime/rt/rt_nrc.cpp` and
   `runtime/rt/rt_scene.cpp`; see `docs/phase5-rt.md`, "Neural Radiance Cache".
 
+## NVIDIA Neural Texture Compression (LibNTC) and the CUDA redistributable
+
+- **Source.** Everything is pinned in `tools/fetch_sdks.py` and unpacked into git-ignored
+  folders. No sign-in, developer account or click-through is involved. Spencer approved the
+  downloads, including the CUDA zips, which install nothing.
+
+| Piece | Version (pin) | Where | Licence |
+|---|---|---|---|
+| NVIDIA RTXNTC-Library (LibNTC) | 0.10.1 (`a8dca629`, the commit RTXNTC v0.10.1-beta names) | `runtime/thirdparty/ntc/libntc` | NVIDIA RTX SDKs License (`LICENSE.txt`); RapidJSON (MIT) and others in `ThirdPartyLicenses.txt` |
+| NVIDIA libdeflate (LibNTC's submodule) | `e1b0f799` | `.../libntc/external/libdeflate` | MIT (`COPYING`) |
+| Microsoft DirectX-Headers | v1.722.0-preview | `runtime/thirdparty/ntc/directx-headers` | MIT (`LICENSE`) |
+| NVIDIA ShaderMake | `5daebdb` | `runtime/thirdparty/ntc/shadermake` | MIT (`LICENSE.txt`) |
+| CUDA 13.3.1 redistributable: cuda_nvcc 13.3.73, cuda_crt 13.3.73, cuda_cudart 13.3.29, libnvvm 13.3.73 | zips from developer.download.nvidia.com/compute/cuda/redist (SHA-256 from `redistrib_13.3.1.json`) | `runtime/thirdparty/cuda` | NVIDIA CUDA Toolkit EULA (`LICENSE.cuda_*`) |
+| CUDA 13.3.1 redistributable: cccl 13.3.3.4.1 (libcu++, CUB, Thrust headers) | as above | `runtime/thirdparty/cuda` | Apache-2.0 with LLVM exception (`LICENSE.cccl`) |
+
+- **Build.** `runtime/CMakeLists.txt` builds LibNTC as its own CMake project with MSVC, using
+  the `vcvars64.bat` that `vswhere` finds, since nvcc needs MSVC as its host compiler. The
+  result is `libntc.dll`:
+  - The Vulkan and Slang parts are off.
+  - Its shaders are compiled with the pinned DXC 1.10. ShaderMake downloads no compiler.
+  - With the CUDA zips present, LibNTC can also compress. The `ntc_pack` tool is built only
+    then.
+  - Nothing from any of these is committed.
+- **What ships.** `libntc.dll` goes next to the executable and is delay-loaded. It contains
+  the CUDA runtime, statically linked (`cudart_static.lib`). The CUDA EULA's Attachment A
+  lists that library as redistributable.
+  - The compiler pieces (nvcc, NVVM, the headers) are build tools only and do not ship.
+  - LibNTC falls under the same RTX SDKs License clauses as NRC above (my reading, not legal
+    advice): it ships only inside the application, never on its own; no open-source
+    licence; NVIDIA attribution in the credits.
+- **Not used.** LibNTC's D3D12 Cooperative Vector (LinAlg) path is marked "testing only, DO NOT
+  SHIP" in its README. It is turned off (`enableCooperativeVector = false`); the game uses
+  the Int8 (DP4a) shader. The preview driver the README mentions needs an NVIDIA developer
+  account and is not used.
+- **Used by.** `runtime/gpu/d3d12/d3d12_ntc.cpp`, `runtime/gpu/material_overrides.cpp` and
+  `runtime/tools/ntc_pack.cpp`; see `docs/phase5-rt.md`, "Neural Texture Compression".
+
 ## Vulkan: Vulkan-Headers, volk, Vulkan Memory Allocator (Phase 6)
 
 - **Source.** Each comes from its GitHub repository's source archive at a pinned commit, checked

@@ -105,7 +105,7 @@ namespace
 
     // The pages' rows (the Ids tools/xui_mod.py gives them). Only the game thread runs XUI, so
     // this state is only touched there.
-    std::array<Row, 58> g_rows = {{
+    std::array<Row, 59> g_rows = {{
         {kPcPage, "PC_VSync", "VSync", false, {}},
         {kPcPage, "PC_FrameLimit", "FrameRateLimit", true, {}},
         {kPcPage, "PC_Borderless", "Borderless", false, {}},
@@ -160,6 +160,7 @@ namespace
         {kAdvPage, "ADV_Omm", "OpacityMicromaps", false, {}}, // next start
         {kAdvPage, "ADV_Ser", "RtSer", false, {}},            // next start
         {kAdvPage, "ADV_Nrc", "RtNrc", false, {}},            // next start
+        {kAdvPage, "ADV_Ntc", "NeuralTextures", false, {}},   // next start
         {kAdvPage, "ADV_Dlss5", "Dlss5", true, {}}, // applied at the next start (dlss5_slot.h)
         {kHdrPage, "HDR_PaperWhite", "PaperWhite", true, {}}, // applied at once (presenter.cpp)
         {kHdrPage, "HDR_Peak", "PeakBrightness", true, {}},
@@ -424,6 +425,8 @@ namespace
             return c.rt_ser;
         if (strcmp(row.setting, "RtNrc") == 0)
             return c.rt_nrc;
+        if (strcmp(row.setting, "NeuralTextures") == 0)
+            return c.neural_textures;
         if (strcmp(row.setting, "Backend") == 0)
             return c.backend == Port::Config::GraphicsBackend::Vulkan;
         return c.hdr;

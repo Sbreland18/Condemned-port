@@ -657,6 +657,17 @@ namespace Rhi
             error = "this backend has no Neural Radiance Cache";
             return nullptr;
         }
+        // NVIDIA Neural Texture Compression (material overrides' <identity>.ntc): decodes an
+        // NTC texture set's first texture, top level, into RGBA8 texels on the GPU (inference on
+        // load) and waits for them. false (error set) without LibNTC or on a bad file. name: the
+        // decoder, once one is made.
+        virtual bool DecodeNeuralTexture(const void* data, size_t size, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba,
+                                         std::string& error)
+        {
+            (void)data, (void)size, (void)width, (void)height, (void)rgba;
+            error = "this backend has no Neural Texture Compression decoder";
+            return false;
+        }
 
         // Low latency (NVIDIA Reflex through Streamline, or AMD Anti-Lag 2, which has no markers
         // and no Boost). Backends without either ignore these:
