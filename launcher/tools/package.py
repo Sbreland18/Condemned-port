@@ -8,7 +8,8 @@ Writes:
                                  repository and the licence/notice files it ships
   CHANGELOG.txt                  the last 100 commit subjects
   SHA256SUMS                     sha256sum format, for the web page and for checking by hand
-and copies launcher/web/ into dist/web/ with SHA256SUMS beside index.html.
+and copies launcher/web/ into dist/web/, with dist/web/<channel>/SHA256SUMS for every channel
+packaged so far (so packaging nightly, then stable, lists both).
 
 It publishes nothing: uploading a release (and signing, if wanted) is left to the owner.
 Only the Python standard library is used.
@@ -179,8 +180,12 @@ def main():
     if os.path.isdir(web):
         shutil.rmtree(web)
     shutil.copytree(os.path.join(LAUNCHER, 'web'), web)
-    os.makedirs(os.path.join(web, args.channel), exist_ok=True)
-    shutil.copy2(os.path.join(dist, 'SHA256SUMS'), os.path.join(web, args.channel, 'SHA256SUMS'))
+    # Every channel packaged so far keeps its SHA256SUMS on the page, not only this one.
+    for channel in ('stable', 'nightly'):
+        channel_sums = os.path.join(LAUNCHER, 'dist', channel, 'SHA256SUMS')
+        if os.path.isfile(channel_sums):
+            os.makedirs(os.path.join(web, channel), exist_ok=True)
+            shutil.copy2(channel_sums, os.path.join(web, channel, 'SHA256SUMS'))
 
     print(f"{len(packages)} crates in THIRD-PARTY-LICENSES.txt"
           + (f"; {len(missing)} ship no licence file (their declared licence is listed): {', '.join(missing)}" if missing else ''))
