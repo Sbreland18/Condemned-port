@@ -748,8 +748,16 @@ namespace
             uint64_t displayed = 0;
             if (m_framegen != nullptr && m_framegen->TakeDisplayed(displayed))
                 return displayed;
+            if (m_swap_chain == nullptr)
+                return 0;
             DXGI_FRAME_STATISTICS fs{};
-            if (m_swap_chain != nullptr && SUCCEEDED(m_swap_chain->GetFrameStatistics(&fs)))
+            HRESULT hr = m_swap_chain->GetFrameStatistics(&fs);
+            // The first call after a display change (a move to another display, the output format
+            // switched, a resize) reports DISJOINT once; the next call has the statistics again.
+            // Without asking again, that window counted none and the next one both windows' frames.
+            if (hr == DXGI_ERROR_FRAME_STATISTICS_DISJOINT)
+                hr = m_swap_chain->GetFrameStatistics(&fs);
+            if (SUCCEEDED(hr))
             {
                 if (fs.PresentCount >= m_fg_stats.last_present_count)
                     displayed = fs.PresentCount - m_fg_stats.last_present_count;
