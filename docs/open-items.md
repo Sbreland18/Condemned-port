@@ -332,8 +332,46 @@ stays under the refresh rate. "Lows" are the overlay's rendered-frame 1% / 0.1% 
   sharp and the picture as the plain HDR10 frames show it. The presented HDR10 frames (the
   `--capture-output` back buffer, every run) peak at 240-384 nits, at most the 400-nit peak.
 * Calibration values: paper white 250 / peak 800 set in graphics.ini went into the HDR10
-  metadata (MaxMasteringLuminance 800) and stayed through every display switch below. The
-  calibration page itself was not driven from the menus in these runs.
+  metadata (MaxMasteringLuminance 800) and stayed through every display switch below.
+
+**HDR calibration page, through the menus** (scripted pad input: Main menu > Options > PC
+Settings > HDR, on the Odyssey, D3D12). Read from the presented HDR10 back buffer
+(`--capture-output`) across the two test squares:
+
+| Setting | Left square: disc / field | Right square: disc |
+|---|---|---|
+| Paper white 240, peak 300, black 0 | 299.5 / 10000 nits | 0.109 nits |
+| Peak 1000 | 998.9 / 10000 nits | 0.109 nits |
+| Black +4 | | 0.010 nits (crushed) |
+| Black -4 | | 0.314 nits (lifted) |
+| Paper white 100 (set on the SDR screen), black -4 | 998.9 / 10000 nits | 0.129 nits |
+
+* Each change was logged (`HDR levels: ...`) and applied at once, and saved to the scratch
+  graphics.ini (`PaperWhite = 100`, `PeakBrightness = 1000`, `BlackLevel = -4` at the end).
+  The squares were shown while the page had the focus and hidden on Back.
+* With the page open, the window was moved to the SDR screen: SDR output, no squares. Paper
+  white was changed there (80, then 100). On the move back, the HDR10 output started with
+  paper white 100 and the peak and black point set before.
+* Left as is: the page's rows are built when it opens. Moved to an SDR screen while open, they
+  still offer values, which apply on the next HDR display (above). Opened on an SDR screen
+  ("Not in HDR"), they stay so until the page is opened again on an HDR one.
+
+**Memory over 31 minutes** (`Condemned`, level 1 alley, camera turning both ways, DLSS
+upscaling, VSync off, no frame cap, HDR10, 1728x720 window on the Odyssey). Sampled every minute:
+private bytes, and the process's GPU memory from Windows' "GPU Process Memory" counters (local =
+video memory), read from outside the game rather than through DXGI's QueryVideoMemoryInfo.
+
+| Frame generation | Private MB at 5 / 15 / 25 / 31 min | GPU local MB at 5 / 15 / 25 / 31 min | Displayed fps (174 windows) |
+|---|---|---|---|
+| FSR 2x | 4942 / 4984 / 5006 / 5003 | 947 / 963 / 985 / 982 | 144-177, mean 169 |
+| XeSS 2x | 5050 / 5083 / 5100 / 5101 | 965 / 980 / 993 / 997 | 143-159, mean 157 |
+| DLSS 4x (control) | 4992 / 5036 / 5053 / 5047 | 1066 / 1083 / 1096 / 1099 | 310-358, mean 351 |
+
+* No leak from the presentCommon error: the FSR and XeSS pairings grow no faster than the
+  DLSS control. In all three, private memory rises about 60 MB over the first 25 minutes and
+  then stops (the last 5 minutes: -3, +1 and -6 MB). GPU memory rises about 35 MB in 25
+  minutes in all three, slowing at the end (+3 to +4 MB in the last 6 minutes). Shared GPU
+  memory stayed flat (280, 303 MB). The frame rates held through all 31 minutes.
 
 **HDR follows the window's display** (7d23f60). It is now checked between frames: a move to
 another display, or a display mode change (Windows HDR on or off), switches the output
@@ -341,8 +379,27 @@ between SDR and HDR10. It remakes the present pipelines and the swap chain's for
 colour space, or a frame generation SDK's swap chain. `HDR = off` stays SDR. The window was
 moved between the 2560x720 SDR screen and the Odyssey four times a run with frame generation
 off, DLSS 4x, FSR 2x and XeSS 2x. Every switch was logged, and frame generation returned to its
-rate after each one. With `--gpu-validation` there were no errors. The Vulkan backend still
-picks its output once, at start.
+rate after each one. With `--gpu-validation` there were no errors.
+
+The Vulkan backend does the same (5f9d06c): the swap chain is made again with the HDR10
+(A2B10G10R10, HDR10_ST2084) or SDR (R8G8B8A8, SRGB_NONLINEAR) surface format. Moved four
+times a run, with no upscaler and with DLSS Ray Reconstruction, under the Khronos validation
+layer: every switch logged, 0 validation messages, the captured back buffer SDR on the SDR
+screen and HDR10 on the Odyssey. (The layer from `tools/build_vulkan_layers.py` is found
+beside the executable's folders; for `out\rtx50` its `install\bin` was copied to
+`out\rtx50\vulkan-layers\install\bin`.) On Linux there is no display query yet, so nothing
+is re-checked there.
+
+The frame statistics' displayed count was wrong for 20 seconds after each switch or resize:
+the next 10-second window showed few or none (0.0 with frame generation off, 32 with FSR
+2x), the one after it about twice the real number. DXGI's frame statistics report DISJOINT
+once after a display change; they are now read again then (ed02645), and every window
+counts its own frames.
+
+With the window on the 60 Hz SDR screen and the game well above 60 fps, FSR and DLSS frame
+generation showed about as many displayed frames as rendered ones (FSR 2x: 241 rendered,
+248 displayed), which is what the SDKs do there: frame generation pays off when the
+rendered rate is below the refresh rate. On the Odyssey both returned to 2x and 4x.
 
 **Others on the RTX 5090**: NRC (v0.16, CUDA) trains and runs, 63.1 fps. The DLSS 5 slot
 logs that its files are absent. The automatic preset picks Ultra, tier 1. The DLSS Frame
@@ -359,10 +416,11 @@ sees a present, while its DLSS upscaler is still evaluated every frame. Streamli
 "bookkeeping and garbage collection will not run" then.
 
 The shipped headers (`runtime/thirdparty/streamline/include`) offer no call to run
-`presentCommon()` without a proxied Present. So it is left as is and documented. In 3-minute
-runs the frame rates held steady (table above). Memory over a long session with this pairing
-has not been measured. To avoid the error, pair DLSS frame generation with DLSS upscaling, or
-FSR or XeSS frame generation with their own upscalers.
+`presentCommon()` without a proxied Present. So it is left as is and documented. Over 31
+minutes with each pairing the frame rates held and memory grew no faster than with DLSS
+frame generation ("Memory over 31 minutes" above), so the skipped bookkeeping leaks nothing
+measurable. To avoid the error, pair DLSS frame generation with DLSS upscaling, or FSR or
+XeSS frame generation with their own upscalers.
 
 ## What needs hardware or downloads this PC does not have
 
