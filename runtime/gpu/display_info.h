@@ -3,6 +3,7 @@
 // the display that holds the window, and Windows' SDR content brightness. They are OS display
 // queries (DXGI outputs and DisplayConfig), not graphics API calls, so both backends use them.
 
+#include <cstdint>
 #include <string>
 
 namespace Rhi
@@ -18,6 +19,11 @@ namespace Rhi
 
     // The display that holds the window (its largest part; the primary display if none).
     DisplayHdrInfo QueryWindowDisplay(void* hwnd);
+
+    // Cheap, for each frame: a value that changes when the window moves to another display or
+    // any display's mode changes (Windows HDR turned on or off, resolution, refresh), so that a
+    // backend knows when to call QueryWindowDisplay again. 0 where there is no display query.
+    uint64_t WindowDisplayKey(void* hwnd);
 
     // The "SDR content brightness" Windows uses for SDR apps on an HDR display (Settings >
     // Display > HDR), in nits, for the display with this GDI name (DXGI_OUTPUT_DESC1::DeviceName,

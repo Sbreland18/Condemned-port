@@ -17,6 +17,12 @@ Rhi::DisplayHdrInfo Rhi::QueryWindowDisplay(void* window)
     return {};
 }
 
+uint64_t Rhi::WindowDisplayKey(void* window)
+{
+    (void)window;
+    return 0; // VERIFIED_NOOP: no display query here (QueryWindowDisplay above), so nothing to re-check
+}
+
 float Rhi::SdrWhiteLevelNits(const wchar_t* gdi_name)
 {
     (void)gdi_name;

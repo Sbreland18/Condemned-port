@@ -10,7 +10,9 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <cwchar>
+#include <mutex>
 #include <vector>
 
 namespace Rhi
@@ -44,6 +46,26 @@ namespace Rhi
             }
         }
         return info;
+    }
+
+    uint64_t WindowDisplayKey(void* hwnd)
+    {
+        // A DXGI factory stops being current when the system's displays change (IsCurrent); a
+        // new one is made then and the generation counts the changes.
+        using Microsoft::WRL::ComPtr;
+        static std::mutex mutex;
+        static ComPtr<IDXGIFactory1> factory;
+        static uint64_t generation = 0;
+        std::lock_guard lock(mutex);
+        if (factory == nullptr || !factory->IsCurrent())
+        {
+            factory.Reset();
+            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+                factory.Reset();
+            generation++;
+        }
+        const HMONITOR monitor = MonitorFromWindow(static_cast<HWND>(hwnd), MONITOR_DEFAULTTOPRIMARY);
+        return (uint64_t(reinterpret_cast<uintptr_t>(monitor)) * 0x9E3779B97F4A7C15ull) ^ generation;
     }
 
     float SdrWhiteLevelNits(const wchar_t* gdi_name)

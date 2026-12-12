@@ -393,8 +393,8 @@ namespace
             m_hwnd = desc.window.hwnd;
             m_window = desc.window;
             m_hdr_requested = desc.hdr;
-            m_peak = desc.peak_nits;
-            m_paper_white = desc.paper_white_nits; // 0: Windows' SDR content brightness (ChooseOutputFormat)
+            m_peak_requested = m_peak = desc.peak_nits;
+            m_paper_white_requested = m_paper_white = desc.paper_white_nits; // 0: Windows' SDR content brightness (ChooseOutputFormat)
             if (!Check(volkInitialize(), "volkInitialize (vulkan-1.dll)"))
                 return false;
             const uint32_t loader_version = volkGetInstanceVersion();
@@ -417,6 +417,7 @@ namespace
                 return false;
             OpenDiskCache(desc.cache_dir);
             CreateFrameTimer(); // optional (GpuFrameMs then reports 0); before the first frame opens
+            m_display_key = Rhi::WindowDisplayKey(m_hwnd);
             ChooseOutputFormat();
             if (!CreateSwapchain())
                 return false;
@@ -2922,10 +2923,10 @@ namespace
             const float windows = Rhi::SdrWhiteLevelNits(display.gdi_name.c_str());
             m_auto_paper_white = windows >= 80.0f ? windows : 200.0f;
             m_display_peak = display.max_nits > 0.0f ? display.max_nits : 1000.0f;
-            if (m_paper_white <= 0.0f)
+            if (m_paper_white_requested <= 0.0f)
                 LOG_GPU(INFO, "Vulkan: paper white auto: %.0f nits (%s)", double(m_auto_paper_white),
                         windows >= 80.0f ? "Windows SDR content brightness" : "SDR content brightness unknown; default");
-            ResolveHdrLevels(m_paper_white, m_peak);
+            ResolveHdrLevels(m_paper_white_requested, m_peak_requested);
             if (m_peak_requested <= 0.0f)
                 LOG_GPU(INFO, "Vulkan: peak brightness auto: %.0f nits (display %.0f, at most %.0fx paper white)", double(m_peak),
                         double(m_display_peak), double(kAutoPeakRatio));
@@ -2939,6 +2940,7 @@ namespace
         void ResolveHdrLevels(float paper_white, float peak)
         {
             m_peak_requested = peak;
+            m_paper_white_requested = paper_white;
             m_paper_white = paper_white > 0.0f ? paper_white : m_auto_paper_white;
             m_peak = peak > 0.0f ? peak : std::min(m_display_peak, kAutoPeakRatio * m_paper_white);
             m_peak = std::max(m_peak, m_paper_white);
@@ -2954,13 +2956,55 @@ namespace
         {
             m_hdr_black = std::clamp(black, -0.2f, 0.2f);
             if (!m_hdr)
+            {
+                // Kept for when the window reaches an HDR display (CheckOutput).
+                m_paper_white_requested = paper_white_nits;
+                m_peak_requested = peak_nits;
                 return;
+            }
             const float pw = m_paper_white, peak = m_peak;
             ResolveHdrLevels(paper_white_nits, peak_nits);
             if ((pw != m_paper_white || peak != m_peak) && m_hdr_metadata && m_swapchain != VK_NULL_HANDLE)
                 SetHdrMetadata();
             LOG_GPU(INFO, "Vulkan: HDR levels: paper white %.0f nits, peak %.0f nits, black point %+.3f", double(m_paper_white),
                     double(m_peak), double(m_hdr_black));
+        }
+
+        // The window's display, between frames (as the D3D12 backend): when the window has
+        // moved to another display or a display's mode changed (Rhi::WindowDisplayKey), HDR10
+        // or SDR is chosen again (ChooseOutputFormat) and on a change the swap chain is made
+        // again with the matching surface format and colour space (HDR10_ST2084 or
+        // SRGB_NONLINEAR); the present pipelines follow its format (EnsurePresentPipelines).
+        // HDR off in graphics.ini stays SDR.
+        bool CheckOutput() override
+        {
+            if (!m_hdr_requested || m_open)
+                return false;
+            const uint64_t key = Rhi::WindowDisplayKey(m_hwnd);
+            if (key == m_display_key)
+                return false;
+            m_display_key = key;
+            const bool was_hdr = m_hdr;
+            const float paper_white = m_paper_white, peak = m_peak;
+            ChooseOutputFormat();
+            if (m_hdr == was_hdr)
+            {
+                if (!m_hdr || (paper_white == m_paper_white && peak == m_peak))
+                    return false;
+                if (m_hdr_metadata && m_swapchain != VK_NULL_HANDLE)
+                    SetHdrMetadata(); // another HDR display: its levels
+                LOG_GPU(INFO, "Vulkan: HDR levels for this display: paper white %.0f nits, peak %.0f nits", double(m_paper_white),
+                        double(m_peak));
+                return true;
+            }
+            LOG_GPU(INFO, "Vulkan: the window's display is now %s: output switches from %s to %s", m_hdr ? "in HDR mode" : "SDR",
+                    was_hdr ? "HDR10" : "SDR", m_hdr ? "HDR10" : "SDR");
+            WaitIdle();
+            std::unique_lock lock(m_swapchain_use);
+            m_hdr_logged = false; // log the HDR10 output line again
+            if (!CreateSwapchain())
+                LOG_GPU(ERROR, "Vulkan: the swap chain could not be made again for %s", m_hdr ? "HDR10" : "SDR");
+            return true;
         }
 
         void SetHdrTestPattern(bool on) override
@@ -5302,7 +5346,8 @@ namespace
         // Output (ChooseOutputFormat) and the present pass.
         bool m_hdr_requested = false, m_hdr = false, m_hdr_logged = false;
         float m_peak = 0.0f, m_paper_white = 0.0f;
-        float m_peak_requested = 0.0f;                                 // 0 = automatic
+        float m_peak_requested = 0.0f, m_paper_white_requested = 0.0f; // 0 = automatic
+        uint64_t m_display_key = 0;                                    // Rhi::WindowDisplayKey (CheckOutput)
         float m_auto_paper_white = 200.0f, m_display_peak = 1000.0f;  // ChooseOutputFormat
         float m_hdr_black = 0.0f;                                      // SetHdrLevels
         bool m_test_pattern = false;                                   // SetHdrTestPattern
