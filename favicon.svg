@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- Condemned native PC port icon: original SCU evidence badge (tools/icon/make_icon.py) -->
+  <defs><radialGradient id="g"><stop offset="0" stop-color="#1E2225"/><stop offset="1" stop-color="#0D0F10"/></radialGradient></defs>
+  <rect width="100" height="100" rx="17.0" fill="url(#g)"/>
+  <rect x="5.50" y="5.50" width="89.00" height="89.00" rx="11.50" fill="none" stroke="#8C2626" stroke-width="4.0"/>
+  <path d="M74.90 72.42 A33.50 33.50 0 1 1 74.90 27.58 L65.98 35.61 A21.50 21.50 0 1 0 65.98 64.39 Z" fill="#C88A32"/>
+  <circle cx="73.5" cy="50.0" r="7.5" fill="#6FA3B0"/>
+</svg>
