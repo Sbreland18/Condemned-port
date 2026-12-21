@@ -22,6 +22,19 @@
 //
 // The same hook tells patches/xui_pc_settings.cpp about every new scene (its PC Settings page).
 //
+// The HUD crosshair. HUDScene.xur is laid out by the title across the canvas, except one element:
+// XuiScene 'XuiScene1' > XuiGroup 'HUD' > XuiProgressBar 'HUDCrosshair' (64 x 64 at (640, 360),
+// Visual 'HUDCrossHair', class HUDElementControl), placed for a 1280 x 720 canvas. At 1728 wide
+// it stayed at x 640..704, 224 px left of the centre (864), while shots go to the centre. After
+// the HUD scene is created, the element is found with XuiElementGetChildById = sub_82C8E128(
+// r3 parent, r4 Id (UTF-16), r5 HXUIOBJ* out) and moved by ((width - 1280) / 2,
+// (height - 720) / 2) with XuiElementSetPosition. sub_82C8E128 searches direct children only
+// (sub_82C9B420: the list at element+24, next sibling at child+32, Id string at child+4), so the
+// lookup goes through 'HUD', as the title's own HUD code does: sub_8292A830 at 0x8292A87C calls
+// sub_82C8E128(*0x8320923C, L"HUD" at 0x8206F7E4, &out). The title's other crosshair
+// (CHUDCrosshair, vtable 0x8207D180, drawn at ((width - 1) / 2, (height - 1) / 2)) is already
+// centred; its Render (sub_82A3E5A0) did not run in level 1.
+//
 // Larger subtitles (graphics.ini SubtitleSize): when the title creates HUDScene.xur, the file
 // name argument is pointed at HUDScene_SubL.xur or HUDScene_SubXL.xur instead, copies of the
 // HUD with larger subtitle text that tools/xui_mod.py adds to the menu package.
@@ -43,6 +56,7 @@
 extern "C" void __imp__sub_82C92B40(PPCContext& ctx, uint8_t* base);
 extern "C" void __imp__sub_82C8CE08(PPCContext& ctx, uint8_t* base);
 extern "C" void __imp__sub_82C8DDF8(PPCContext& ctx, uint8_t* base);
+extern "C" void __imp__sub_82C8E128(PPCContext& ctx, uint8_t* base);
 
 namespace
 {
@@ -75,6 +89,68 @@ namespace
         uint32_t bits;
         std::memcpy(&bits, &f, 4);
         PPC_STORE_U32(address, bits);
+    }
+
+    // Scratch on the guest stack below the hooked call's frame (`sp` = its r1, free once it
+    // returned): the Id string, out handle and position vector at sp - 0x200 .. sp - 0x100, and
+    // the callees' frames from sp - 0x400 down.
+    constexpr uint32_t kScratch = 0x200, kCalleeStack = 0x400;
+
+    // The element of a handle (sub_82C8CE08 with the XuiElement class key), or 0.
+    uint32_t ElementOf(PPCContext& ctx, uint8_t* base, uint64_t sp, uint32_t handle)
+    {
+        PPCContext c = ctx;
+        c.r1.u64 = sp - kCalleeStack;
+        c.r3.u64 = handle;
+        c.r4.u64 = PPC_LOAD_U32(kElementClassKey);
+        __imp__sub_82C8CE08(c, base);
+        return c.r3.u32;
+    }
+
+    // XuiElementGetChildById(parent, id): the direct child's handle, or 0.
+    uint32_t ChildById(PPCContext& ctx, uint8_t* base, uint64_t sp, uint32_t parent, const char* id)
+    {
+        const uint32_t text = uint32_t(sp - kScratch), out = text + 64;
+        const size_t n = strlen(id);
+        for (size_t i = 0; i <= n; i++)
+            PPC_STORE_U16(text + uint32_t(i) * 2, i < n ? uint16_t(id[i]) : 0);
+        PPC_STORE_U32(out, 0);
+        PPCContext c = ctx;
+        c.r1.u64 = sp - kCalleeStack;
+        c.r3.u64 = parent;
+        c.r4.u64 = text;
+        c.r5.u64 = out;
+        __imp__sub_82C8E128(c, base);
+        return int32_t(c.r3.u32) < 0 ? 0 : PPC_LOAD_U32(out);
+    }
+
+    // Moves HUDScene's 'HUDCrosshair' (under 'HUD') by half the canvas's extra width and height.
+    void CentreHudCrosshair(PPCContext& ctx, uint8_t* base, uint64_t sp, uint32_t scene, const std::string& name,
+                            unsigned width, unsigned height)
+    {
+        const uint32_t hud = ChildById(ctx, base, sp, scene, "HUD");
+        const uint32_t handle = hud != 0 ? ChildById(ctx, base, sp, hud, "HUDCrosshair") : 0;
+        const uint32_t element = handle != 0 ? ElementOf(ctx, base, sp, handle) : 0;
+        if (element == 0)
+        {
+            LOG_PATCH(WARN, "XUI %s: HUDCrosshair not found (scene %08X, HUD %08X, crosshair %08X)", name.c_str(), scene, hud, handle);
+            return;
+        }
+        const float dx = std::max(0.0f, (float(width) - kAuthoredWidth) * 0.5f);
+        const float dy = std::max(0.0f, (float(height) - kAuthoredHeight) * 0.5f);
+        const float x = LoadFloat(element + 44, base), y = LoadFloat(element + 48, base);
+        const uint32_t vec = uint32_t(sp - kScratch) + 128;
+        StoreFloat(vec + 0, x + dx, base);
+        StoreFloat(vec + 4, y + dy, base);
+        StoreFloat(vec + 8, LoadFloat(element + 52, base), base);
+        PPCContext c = ctx;
+        c.r1.u64 = sp - kCalleeStack;
+        c.r3.u64 = handle;
+        c.r4.u64 = vec;
+        __imp__sub_82C8DDF8(c, base);
+        LOG_PATCH(INFO, "XUI %s: HUDCrosshair (handle %08X, element %08X) moved from (%.1f, %.1f) to (%.1f, %.1f), result %08X",
+                  name.c_str(), handle, element, double(x), double(y), double(LoadFloat(element + 44, base)),
+                  double(LoadFloat(element + 48, base)), c.r3.u32);
     }
 }
 
@@ -117,6 +193,12 @@ PPC_FUNC(sub_82C92B40)
     if (scene == 0 || _strnicmp(name.c_str(), "HUDScene", 8) == 0)
     {
         LOG_PATCH(INFO, "XUI scene %s left in place (handle %08X)", name.c_str(), scene);
+        if (scene != 0)
+        {
+            const uint64_t result = ctx.r3.u64;
+            CentreHudCrosshair(ctx, base, sp, scene, name, width, height);
+            ctx.r3.u64 = result;
+        }
         return;
     }
 

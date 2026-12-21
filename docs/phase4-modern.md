@@ -87,6 +87,16 @@ centre) are fixed:
   (width - 1280) / 2 with XuiElementSetPosition (`sub_82C8DDF8`), so its children follow.
   HUDScene.xur, which lays itself out across the canvas, and scenes of any other width are
   left in place and logged.
+- **HUD crosshair** (`patches/xui_center.cpp`). One HUD element does not follow the canvas: the
+  crosshair, XuiProgressBar 'HUDCrosshair' under the group 'HUD', authored 64x64 at (640, 360).
+  At 1728 wide it stayed 224 px left of the centre and looked frozen while the view turned (shots
+  go to the centre). When HUDScene is created it is found with XuiElementGetChildById
+  (`sub_82C8E128`, 'HUD' then 'HUDCrosshair') and moved by ((width - 1280) / 2,
+  (height - 720) / 2). Checked at 3440x1440 (1728x720 logical) from a copy of the level 1
+  checkpoint, pistol drawn: the red plus was centred at (863, 359) in every capture, including
+  while turning; with the move skipped it was at (639, 359). Log: `XUI HUDScene.xur:
+  HUDCrosshair (handle 00010024, element 40E73900) moved from (640.0, 360.0) to (864.0, 360.0)`.
+  The engine's own crosshair (CHUDCrosshair, already drawn at the centre) did not draw in level 1.
 - **Menu text** (`runtime/gpu/command_processor_draw.cpp`). XUI text is the only thing drawn by
   vertex shader `2590AC1DDF317525`, which projects with its own c0 = (1/640, 1/368), a fixed
   1280-wide space (the constant 1/640 is at 0x8206E5D8), while the rest of XUI is drawn in
