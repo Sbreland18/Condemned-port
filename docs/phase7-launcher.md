@@ -235,6 +235,10 @@ The game gained `--prebuild-shaders` for the last step (commit b29ee8e).
 
 * It finds Visual Studio's C++ tools with `vswhere` and takes their environment from
   `vcvars64.bat`. LLVM's clang-cl goes first on PATH, as in the README.
+* With the launcher's own clone as the source (the default of a packaged launcher), it first
+  gets that clone if it is missing (as **Get source** does: on Stable, the newest `v*` tag,
+  with submodules) and runs `tools/fetch_sdks.py`, which fetches the pinned SDKs and XexTool
+  and keeps what is there. A first Reconstruct needs nothing else (launcher 0.1.2).
 * It looks for CMake, Ninja, Python (a warning only: without it the PC Settings page is
   missing), XexTool, the submodules, and `tools\config.toml`.
 * It checks the free space on the build drive and the build folder's path length (under 110
@@ -371,8 +375,9 @@ A fourth page, **04 CASE TOOLS** (`launcher/src/tools_ui.rs`):
   change the port's *source*, which the launcher then builds. No game or port binaries are
   downloaded.
   * The launcher keeps its own clone in `<data>\source`. **Get source** clones launcher.ini
-    `Remote` (default: this repository) with its submodules, runs `tools/fetch_sdks.py`, and
-    points `Source` at the clone.
+    `Remote` (default: this repository) with its submodules, runs `tools/fetch_sdks.py` (the
+    SDKs and XexTool), and points `Source` at the clone. Reconstruct does the same by itself
+    when the clone is missing.
   * **Nightly** is `origin/main`. **Stable** is the highest `v*` tag, in version order, so
     v0.10 comes after v0.2. Until a tag exists, Stable says "no release yet".
   * **Check** fetches, then shows the in-app changelog: the commits between the source and the

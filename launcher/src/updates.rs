@@ -153,7 +153,12 @@ pub fn fetch_sdks(source: &Path) -> Result<String, String> {
         hide(&mut cmd);
         match cmd.output() {
             Ok(out) if out.status.success() => return Ok(String::from_utf8_lossy(&out.stdout).to_string()),
-            Ok(out) => return Err(format!("fetch_sdks.py: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Ok(out) => {
+                // REFUSED lines go to stdout; keep them with any error.
+                let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                let keep: Vec<&str> = said.lines().filter(|l| !l.trim_start().starts_with("ok ") && !l.trim().is_empty()).collect();
+                return Err(format!("fetch_sdks.py failed: {}", keep.join("; ")));
+            }
             Err(e) => last = e.to_string(),
         }
     }

@@ -71,6 +71,10 @@ pub struct Paths {
     /// The profile whose config and save folders the shader prep uses.
     pub profile: PathBuf,
     pub logs: PathBuf,
+    /// The launcher's data folder, when `source` is its own clone (`<data>\source`). Then
+    /// Reconstruct gets the clone itself if it is missing, and fetches the pinned SDKs and
+    /// XexTool. None for a source tree the launcher does not own, which it never changes.
+    pub fetch: Option<PathBuf>,
 }
 
 impl Paths {
@@ -397,6 +401,31 @@ fn newer(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Pre-flight, for the launcher's own clone: clones it if it is missing (on Stable, at the newest
+/// release tag, with its submodules), then runs tools/fetch_sdks.py, which fetches the pinned SDKs
+/// and XexTool and keeps what is already there and good. So a first Reconstruct needs no Get
+/// source.
+fn own_source(r: &mut Runner, root: &Path, source: &Path) -> io::Result<()> {
+    let remote = crate::updates::remote(root);
+    if !source.exists() {
+        r.line(&format!("getting the source: cloning {remote} with its submodules into {} (a few minutes)", source.display()));
+        r.report.progress(0, 0.05);
+        let out = crate::updates::get_source(root, &remote).map_err(io::Error::other)?;
+        for line in out.lines() {
+            r.line(line);
+        }
+    } else if !source.join(".git").exists() {
+        return Err(io::Error::other(format!("{} is not a git clone (an interrupted download?); delete it and press Reconstruct again", source.display())));
+    }
+    r.report.progress(0, 0.5);
+    r.line("fetching the pinned SDKs and XexTool (tools/fetch_sdks.py; what is there is kept)");
+    let out = crate::updates::fetch_sdks(source).map_err(io::Error::other)?;
+    for line in out.lines().filter(|l| !l.trim_start().starts_with("ok ")) {
+        r.line(line);
+    }
+    Ok(())
+}
+
 /// Runs the whole pipeline. Returns the log's path; Err holds the failing step and why.
 pub fn build(paths: &Paths, copy: &Candidate, report: &mut dyn Report, cancel: Arc<AtomicBool>, child: Arc<Mutex<Option<Child>>>) -> Result<PathBuf, (usize, String)> {
     fs::create_dir_all(&paths.work).map_err(|e| (0, e.to_string()))?;
@@ -432,8 +461,12 @@ pub fn build(paths: &Paths, copy: &Candidate, report: &mut dyn Report, cancel: A
         }};
     }
 
-    let mut tools = find_tools(&paths.source);
-    step!(0, {
+    let mut found: Option<Tools> = None;
+    step!(0, (|| -> io::Result<Option<String>> {
+        if let Some(root) = &paths.fetch {
+            own_source(&mut r, root, &paths.source)?;
+        }
+        let tools = found.insert(find_tools(&paths.source));
         for w in &tools.warnings {
             r.line(&format!("warning: {w}"));
         }
@@ -454,7 +487,8 @@ pub fn build(paths: &Paths, copy: &Candidate, report: &mut dyn Report, cancel: A
             tools.problems.push(format!("only {} GB free on the build drive", free >> 30));
         }
         if tools.problems.is_empty() { Ok(None) } else { Err(io::Error::other(tools.problems.join("; "))) }
-    });
+    })());
+    let tools = found.unwrap_or_else(|| find_tools(&paths.source));
     let env = tools.env.clone();
     let cmake = tools.cmake.clone().unwrap_or_default();
     let cmd = |exe: &Path| {
@@ -623,7 +657,7 @@ mod tests {
         let work = std::env::temp_dir().join("condemned_launcher_pipeline_config");
         let _ = fs::remove_dir_all(&work);
         fs::create_dir_all(&work).unwrap();
-        let paths = Paths { source: source.clone(), work: work.clone(), profile: work.join("p"), logs: work.join("logs") };
+        let paths = Paths { source: source.clone(), work: work.clone(), profile: work.join("p"), logs: work.join("logs"), fetch: None };
         let config = write_recomp_config(&paths).unwrap();
         let text = fs::read_to_string(config).unwrap();
         assert!(text.contains("file_path = \"data/default_unpacked.xex\""));
