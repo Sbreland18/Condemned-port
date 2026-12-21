@@ -1,0 +1,75 @@
+# Publishes a launcher release when a v* tag is pushed (Spencer pushes tags; see docs/releases/).
+#
+# 1. Builds and packages the Windows launcher with launcher/tools/package.py (pinned Rust from
+#    launcher/rust-toolchain.toml), the same script used by hand.
+# 2. Creates the GitHub release for the tag, with docs/releases/<tag>.md as its notes and the
+#    four packaged files (CondemnedLauncher.exe, SHA256SUMS, CHANGELOG.txt,
+#    THIRD-PARTY-LICENSES.txt). No game files, recompiled code or SDK binaries are built or
+#    uploaded here: the launcher alone is packaged.
+# 3. Copies the download page (launcher/web) and the new stable/SHA256SUMS to gh-pages.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # CHANGELOG.txt lists the last 100 commits
+          submodules: false       # the launcher builds without them
+
+      - name: Release notes present
+        shell: bash
+        run: test -s "docs/releases/${GITHUB_REF_NAME}.md" || { echo "missing docs/releases/${GITHUB_REF_NAME}.md"; exit 1; }
+
+      - name: Version matches the tag
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' launcher/Cargo.toml | head -1)
+          test "v${version}" = "${GITHUB_REF_NAME}" || { echo "launcher/Cargo.toml is ${version}, tag is ${GITHUB_REF_NAME}"; exit 1; }
+
+      - name: Rust (pinned by launcher/rust-toolchain.toml)
+        shell: bash
+        working-directory: launcher
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Package
+        run: python -I launcher/tools/package.py --channel stable
+
+      - name: Test
+        working-directory: launcher
+        run: cargo test --release --locked
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d=launcher/dist/stable
+          cat "$d/SHA256SUMS"
+          gh release create "${GITHUB_REF_NAME}" --verify-tag --latest \
+            --title "Condemned native PC port ${GITHUB_REF_NAME}" \
+            --notes-file "docs/releases/${GITHUB_REF_NAME}.md" \
+            "$d/CondemnedLauncher.exe" "$d/SHA256SUMS" "$d/CHANGELOG.txt" "$d/THIRD-PARTY-LICENSES.txt"
+
+      - name: Update the download page (gh-pages)
+        shell: bash
+        run: |
+          git fetch origin gh-pages
+          git worktree add pages origin/gh-pages
+          cp launcher/web/index.html launcher/web/favicon.svg pages/
+          mkdir -p pages/stable
+          cp launcher/dist/stable/SHA256SUMS pages/stable/SHA256SUMS
+          cd pages
+          git add -A
+          if git diff --cached --quiet; then echo "gh-pages already up to date"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Download page for ${GITHUB_REF_NAME}"
+          git push origin HEAD:gh-pages
