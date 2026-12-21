@@ -12,11 +12,20 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The source tree: launcher.ini `Source`, else the checkout this launcher was built from.
+/// The source tree: launcher.ini `Source`, else the launcher's own clone (`<data>\source`).
+/// A developer build with no own clone falls back to the checkout it was built from. A
+/// packaged release (built with CONDEMNED_PACKAGED set, by launcher/tools/package.py) never
+/// does: that path is the release machine's, and on that machine it can be an older commit
+/// than the release, so a rebuild there would silently miss the release's fixes.
 pub fn source_tree(root: &Path) -> PathBuf {
-    setup::read_setting(root, "Source")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| plain_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().unwrap_or_default()))
+    if let Some(source) = setup::read_setting(root, "Source") {
+        return PathBuf::from(source);
+    }
+    let own = crate::updates::managed_source(root);
+    if own.exists() || option_env!("CONDEMNED_PACKAGED").is_some() {
+        return own;
+    }
+    plain_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().unwrap_or_default())
 }
 
 /// canonicalize() gives `\\?\C:\...` paths, which compilers' include searches do not take.
