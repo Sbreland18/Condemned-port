@@ -474,6 +474,12 @@ void CommandProcessor::EndFrame(uint64_t swap_index)
         m_jitter[0] = halton(m_jitter_index, 2) - 0.5f;
         m_jitter[1] = halton(m_jitter_index, 3) - 0.5f;
         m_jittered = false;
+        // Drawn at the render size, but no clearing full-size colour resolve covered the width
+        // (NoteSceneColourResolve): the scene was never upscaled into the frame.
+        if (m_scaled_drawn && !m_scene_resolved)
+            LogOnce("Upscaler: a frame was drawn at the render resolution but its scene colour was not resolved across the width "
+                    "(scene resolve 0x%08X, resolved to x = %d)",
+                    m_scene_colour_base, m_scene_colour_right);
         m_scene_colour_base = 0;
         m_scene_colour_right = 0;
         m_scene_resolved = false;
