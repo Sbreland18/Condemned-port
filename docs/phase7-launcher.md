@@ -397,7 +397,7 @@ A fourth page, **04 CASE TOOLS** (`launcher/src/tools_ui.rs`):
     toggle.
   * The "Bring your own copy. No game files included." notice.
   * A Stable / Nightly toggle and OS-aware buttons. Windows gets the `.exe`. The Linux
-    `.AppImage` button is shown disabled until the Vulkan backend exists.
+    `.AppImage` button is shown disabled: v0.1.0 has no Linux build. The site is the `gh-pages` branch.
   * The channel's `SHA256SUMS`, with how to check the file in PowerShell or sha256sum.
   * Guidance on SmartScreen, antivirus and unsigned files, the three intake steps, and a
     "Made with Slint" text badge.
