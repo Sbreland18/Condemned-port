@@ -361,7 +361,7 @@ private:
     float m_jitter[2] = {};
     bool m_jittered = false;           // a draw was jittered this frame
     bool m_logged_jitter = false;
-    uint32_t m_scene_colour_base = 0;  // the frame's first full-size, colour-clearing resolve destination
+    uint32_t m_scene_colour_base = 0;  // the scene colour's resolve destination (NoteSceneColourResolve)
     int32_t m_scene_colour_right = 0;  // resolved from x = 0 up to here
     bool m_scene_resolved = false;     // the scene colour is resolved across the whole width
     mutable int m_scene_camera = -1; // this frame: -1 not known yet, 0 none, 1 has one

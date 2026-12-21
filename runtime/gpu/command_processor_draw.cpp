@@ -1641,23 +1641,30 @@ void CommandProcessor::Resolve(const CompiledShader& vs)
     ClearAfterResolve(copy_control, read_rect);
 }
 
-// The frame's first full-size colour resolve that clears the colour is the scene's (gameplay:
-// three 640-pixel tiles, (0-640), (576-1216), (1152-1728), each resolved to the same texture);
-// the scene is complete once those resolves cover the width from x = 0.
+// The scene's colour is resolved to one texture, a tile at a time (gameplay: three tiles,
+// (0-584), (576-1160), (1152-1728) at 1728x720); the scene is complete once those resolves
+// cover the width from x = 0.
 //
-// A full-size copy that leaves the colour in eDRAM is taken in the middle of a tile, and the
-// tile's scene goes on being drawn after it. In level 1's phone-call corridor each tile copies
-// its picture to 0x00310000 twice before its scene resolve to 0x00CC4000, which clears
-// (--trace-draws of a frame there, DLSS Quality at 1728x720). Taken for the scene, the third
-// tile's 0x00310000 copy ended the scene early: that tile's scene resolve then read the
-// logical rectangle (1152-1728) of a target drawn at the render size (1152x480), i.e. pixels
-// no draw had reached, and the right third of the screen turned white.
+// Its texture is the frame's first full-size colour resolve that clears the colour. The title
+// clears after every tile but the last, e.g. 0x0119E000 copy 00100340, 00100340, 00100040. A
+// full-size copy that leaves the colour in eDRAM before that is taken in the middle of a tile,
+// and the tile's scene goes on being drawn after it: in level 1's phone-call corridor each tile
+// copies its picture to 0x00310000 (copy 00100040) twice before its scene resolve to
+// 0x00CC4000 (--trace-draws there, DLSS Quality at 1728x720). Taken for the scene, the third
+// tile's 0x00310000 copy ended the scene early: that tile's scene resolve then read the logical
+// rectangle (1152-1728) of a target drawn at the render size (1152x480), i.e. pixels no draw
+// had reached, and the right third of the screen turned white. A single resolve of the whole
+// width (no tiling) is the scene's whether or not it clears.
 void CommandProcessor::NoteSceneColourResolve(uint32_t base, int32_t left, int32_t right, bool clears_colour)
 {
-    if (m_scene_resolved || !clears_colour)
+    if (m_scene_resolved)
         return;
     if (m_scene_colour_base == 0)
+    {
+        if (!clears_colour && (left > 0 || right < int32_t(RenderWidth())))
+            return;
         m_scene_colour_base = base;
+    }
     if (base != m_scene_colour_base || left > m_scene_colour_right)
         return;
     m_scene_colour_right = std::max(m_scene_colour_right, right);
