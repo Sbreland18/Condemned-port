@@ -158,7 +158,8 @@ def main():
     args = ap.parse_args()
 
     if not args.no_build:
-        subprocess.run(['cargo', 'build', '--release', '--locked'], cwd=LAUNCHER, check=True)
+        subprocess.run(['cargo', 'build', '--release', '--locked'], cwd=LAUNCHER, check=True,
+                       env={**os.environ, 'CONDEMNED_PACKAGED': '1'})
     exe = os.path.join(LAUNCHER, 'target', 'release', 'CondemnedLauncher.exe')
     dist = os.path.join(LAUNCHER, 'dist', args.channel)
     if os.path.isdir(dist):

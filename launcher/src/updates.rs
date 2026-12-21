@@ -85,7 +85,7 @@ pub fn check(source: &Path, channel: Channel) -> Result<Check, String> {
     let current = git(source, &["log", "-1", "--format=%h %s"])?;
     let target = match channel {
         Channel::Nightly => Some("origin/main".to_string()),
-        Channel::Stable => git(source, &["tag", "--list", "v*", "--sort=-v:refname"])?.lines().next().map(str::to_string),
+        Channel::Stable => newest_release_tag(source)?,
     };
     let Some(target) = target else { return Ok(Check { current, target: None, changelog: Vec::new() }) };
     let hash = git(source, &["rev-parse", "--short", &format!("{target}^{{commit}}")])?;
@@ -109,9 +109,22 @@ pub fn get_source(root: &Path, remote: &str) -> Result<String, String> {
         return Err(format!("{} already exists", dest.display()));
     }
     let dest_text = dest.to_string_lossy().to_string();
-    let out = git(root, &["clone", "--recurse-submodules", "--shallow-submodules", remote, &dest_text])?;
+    let mut out = git(root, &["clone", "--recurse-submodules", "--shallow-submodules", remote, &dest_text])?;
     crate::setup::write_setting(root, "Source", &dest_text).map_err(|e| e.to_string())?;
+    // A clone starts on the default branch (Nightly). On Stable, move to the newest release tag.
+    let channel = Channel::parse(&crate::setup::read_setting(root, "Channel").unwrap_or_default());
+    if channel == Channel::Stable {
+        if let Some(tag) = newest_release_tag(&dest)? {
+            apply(root, &dest, &tag)?;
+            out = format!("{out}\nchecked out {tag} (Stable)");
+        }
+    }
     Ok(out)
+}
+
+/// The highest `v*` tag, in version order.
+fn newest_release_tag(source: &Path) -> Result<Option<String>, String> {
+    Ok(git(source, &["tag", "--list", "v*", "--sort=-v:refname"])?.lines().next().map(str::to_string))
 }
 
 /// Checks out the channel's target in the launcher's own clone, with submodules.
@@ -227,5 +240,17 @@ mod tests {
         assert!(apply(&root, &source, "origin/main").is_err());
         assert!(apply(&root, &upstream, "v0.2.0").is_err());
         assert_eq!(fs::read_to_string(upstream.join("a.txt")).unwrap(), "fourth, nightly only");
+
+        // A fresh clone on Stable starts at the newest release, not at the default branch.
+        let root2 = t.join("data2");
+        fs::create_dir_all(&root2).unwrap();
+        get_source(&root2, &upstream.to_string_lossy()).unwrap();
+        assert_eq!(fs::read_to_string(managed_source(&root2).join("a.txt")).unwrap(), "third");
+        // On Nightly it stays on the default branch.
+        let root3 = t.join("data3");
+        fs::create_dir_all(&root3).unwrap();
+        crate::setup::write_setting(&root3, "Channel", "nightly").unwrap();
+        get_source(&root3, &upstream.to_string_lossy()).unwrap();
+        assert_eq!(fs::read_to_string(managed_source(&root3).join("a.txt")).unwrap(), "fourth, nightly only");
     }
 }
