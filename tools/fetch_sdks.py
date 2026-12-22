@@ -255,6 +255,19 @@ SDKS = [
 
 TREES = [
     {
+        # XexTool (Team-Resurgent/XexTool, GPLv3; a release of xorloser's xextool, docs/phase0.md
+        # step 4): the launcher's Reconstruct unpacks default.xex with it. The project publishes
+        # its builds under one rolling release tag, 'latest' (no v7.0 tag exists on GitHub), so
+        # the SHA-256 is the pin: a re-published zip is refused, not used. This is the zip used
+        # since Phase 0. Windows only.
+        'name': 'XexTool (Team-Resurgent, windows-x64)',
+        'archive': 'https://github.com/Team-Resurgent/XexTool/releases/download/latest/XexTool-windows-x64.zip',
+        'archive_sha256': 'e0c8cb74e98e3b87f147786688d9ab13dd755d1fcf5badc621bc66a4e89501e5',
+        'prefix': 'XexTool-windows-x64/',
+        'dest': 'tools/xextool/XexTool-windows-x64',
+        'platform': 'win32',
+    },
+    {
         # NVIDIA NRD v4.18.0 (Real-time Denoisers): source, built by runtime/CMakeLists.txt.
         # NVIDIA RTX SDKs License (LICENSE.txt), accepted by use.
         'name': 'NVIDIA NRD v4.18.0',
@@ -567,6 +580,8 @@ def main():
         if archive is not None and os.path.exists(archive):
             os.remove(archive)
     for tree in TREES:
+        if tree.get('platform', sys.platform) != sys.platform:
+            continue
         print(tree['name'])
         bad += fetch_tree(tree, args.check, args.cache)
     return 1 if bad else 0

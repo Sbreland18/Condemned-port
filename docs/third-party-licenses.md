@@ -155,6 +155,23 @@ and `tools/` are pinned to a commit; none of them is modified unless stated.
 - License: Microsoft Software License Terms, DirectX Shader Compiler (`LICENSE-MS.txt`) for the
   binaries; MIT and the LLVM licence for the source.
 
+## XexTool: unpacking default.xex (build time)
+
+- **Source.** The GitHub release of Team-Resurgent/XexTool, asset `XexTool-windows-x64.zip`
+  (204,885 bytes). The project publishes under one rolling tag, `latest`, not under version
+  tags, so the pin is the zip's SHA-256,
+  `e0c8cb74e98e3b87f147786688d9ab13dd755d1fcf5badc621bc66a4e89501e5`. It is the same zip used
+  since Phase 0 (docs/phase0.md, step 4). `tools/fetch_sdks.py` fetches it into the
+  git-ignored `tools/xextool/XexTool-windows-x64/` (Windows only) and refuses any other bytes,
+  so a re-published release stops the fetch instead of changing the tool. No sign-in or
+  click-through.
+- **Files.** `XexTool.exe` (SHA-256 `6bee827c...f85753`) and `README.md`.
+- **Use.** The launcher's Reconstruct runs `XexTool -e u -c u` to decrypt and decompress
+  `default.xex`. It is a build tool only: nothing of it ships with the game or the launcher.
+- **License.** GNU GPL v3 (the repository's licence). The zip carries no licence file; the
+  GPLv3 text is in the repository. It runs as a separate program, so the port's code is not
+  combined with it.
+
 ## NVIDIA Streamline SDK: DLSS Super Resolution, Ray Reconstruction, Frame Generation (and Reflex)
 
 - **Source.** <https://github.com/NVIDIA-RTX/Streamline>, release `v2.14.16`, tag commit

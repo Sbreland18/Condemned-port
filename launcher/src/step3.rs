@@ -38,7 +38,9 @@ fn plain_path(p: PathBuf) -> PathBuf {
 
 pub fn paths(root: &Path) -> Paths {
     let profile = setup::active_profile(root);
-    Paths { source: source_tree(root), work: root.join("builds").join("current"), profile: setup::profile_dir(root, &profile), logs: root.join("logs") }
+    let source = source_tree(root);
+    let fetch = (source == crate::updates::managed_source(root)).then(|| root.to_path_buf());
+    Paths { source, work: root.join("builds").join("current"), profile: setup::profile_dir(root, &profile), logs: root.join("logs"), fetch }
 }
 
 /// The verified copy remembered in launcher.ini (step 2 writes it).

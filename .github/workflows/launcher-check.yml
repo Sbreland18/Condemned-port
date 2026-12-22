@@ -1,0 +1,31 @@
+# Packages and tests the launcher on the runner that release.yml uses, for every pull request that
+# touches it, so a problem shows here and not on a pushed release tag. Publishes nothing.
+name: Launcher check
+
+on:
+  pull_request:
+    paths: ['launcher/**', 'tools/icon/**', '.github/workflows/**']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Package
+        run: python -I launcher/tools/package.py --channel stable
+      - name: The four release files are there
+        shell: bash
+        run: cd launcher/dist/stable && ls -l && sha256sum -c SHA256SUMS && test -s CHANGELOG.txt && test -s THIRD-PARTY-LICENSES.txt
+
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        working-directory: launcher
+        run: cargo test --release --locked
