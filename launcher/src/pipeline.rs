@@ -402,7 +402,7 @@ fn newer(a: &Path, b: &Path) -> bool {
 }
 
 /// Pre-flight, for the launcher's own clone: clones it if it is missing (on Stable, at the newest
-/// release tag, with its submodules), then runs tools/fetch_sdks.py, which fetches the pinned SDKs
+/// release tag, with its submodules) or moves an older one up to that tag, then runs tools/fetch_sdks.py, which fetches the pinned SDKs
 /// and XexTool and keeps what is already there and good. So a first Reconstruct needs no Get
 /// source.
 fn own_source(r: &mut Runner, root: &Path, source: &Path) -> io::Result<()> {
@@ -416,6 +416,13 @@ fn own_source(r: &mut Runner, root: &Path, source: &Path) -> io::Result<()> {
         }
     } else if !source.join(".git").exists() {
         return Err(io::Error::other(format!("{} is not a git clone (an interrupted download?); delete it and press Reconstruct again", source.display())));
+    } else {
+        // An older release's clone would build the old game (and lacks this release's fetches).
+        match crate::updates::move_to_release(root, source) {
+            Ok(Some(tag)) => r.line(&format!("source moved to {tag}, the newest release")),
+            Ok(None) => {}
+            Err(e) => r.line(&format!("warning: the source was not updated to the newest release, building it as it is: {e}")),
+        }
     }
     r.report.progress(0, 0.5);
     r.line("fetching the pinned SDKs and XexTool (tools/fetch_sdks.py; what is there is kept)");

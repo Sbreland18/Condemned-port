@@ -140,6 +140,22 @@ pub fn apply(root: &Path, source: &Path, target: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// On Stable, moves the launcher's own clone up to the newest release tag, so a new launcher does
+/// not rebuild an old release. Returns the tag it moved to, or None when there was nothing to do
+/// (Nightly, already there, or ahead of it). Local changes are an error, as in `apply`.
+pub fn move_to_release(root: &Path, source: &Path) -> Result<Option<String>, String> {
+    if Channel::parse(&crate::setup::read_setting(root, "Channel").unwrap_or_default()) != Channel::Stable {
+        return Ok(None);
+    }
+    let found = check(source, Channel::Stable)?;
+    if found.changelog.is_empty() {
+        return Ok(None);
+    }
+    let Some((tag, _)) = found.target else { return Ok(None) };
+    apply(root, source, &tag)?;
+    Ok(Some(tag))
+}
+
 /// Runs tools/fetch_sdks.py in the source (pinned, checksummed SDK downloads).
 pub fn fetch_sdks(source: &Path) -> Result<String, String> {
     let script = source.join("tools").join("fetch_sdks.py");
@@ -251,11 +267,24 @@ mod tests {
         fs::create_dir_all(&root2).unwrap();
         get_source(&root2, &upstream.to_string_lossy()).unwrap();
         assert_eq!(fs::read_to_string(managed_source(&root2).join("a.txt")).unwrap(), "third");
+        // Reconstruct moves an older clone up to a newer release, once, and leaves local changes.
+        let source2 = managed_source(&root2);
+        assert_eq!(move_to_release(&root2, &source2).unwrap(), None);
+        commit(&upstream, "a.txt", "fifth");
+        git(&upstream, &["tag", "v0.11.0"]).unwrap();
+        fs::write(source2.join("a.txt"), "edited").unwrap();
+        assert!(move_to_release(&root2, &source2).is_err());
+        assert_eq!(fs::read_to_string(source2.join("a.txt")).unwrap(), "edited");
+        git(&source2, &["checkout", "--quiet", "--", "a.txt"]).unwrap();
+        assert_eq!(move_to_release(&root2, &source2).unwrap().as_deref(), Some("v0.11.0"));
+        assert_eq!(fs::read_to_string(source2.join("a.txt")).unwrap(), "fifth");
+        assert_eq!(move_to_release(&root2, &source2).unwrap(), None);
         // On Nightly it stays on the default branch.
         let root3 = t.join("data3");
         fs::create_dir_all(&root3).unwrap();
         crate::setup::write_setting(&root3, "Channel", "nightly").unwrap();
         get_source(&root3, &upstream.to_string_lossy()).unwrap();
-        assert_eq!(fs::read_to_string(managed_source(&root3).join("a.txt")).unwrap(), "fourth, nightly only");
+        assert_eq!(fs::read_to_string(managed_source(&root3).join("a.txt")).unwrap(), "fifth");
+        assert_eq!(move_to_release(&root3, &managed_source(&root3)).unwrap(), None);
     }
 }
