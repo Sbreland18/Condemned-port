@@ -17,6 +17,7 @@
 //! skipped, so a cancelled or failed build resumes where it stopped.
 
 use crate::evidence::{Candidate, Kind, Partition};
+use crate::modules::{self, MODULES};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -382,7 +383,7 @@ fn write_recomp_config(paths: &Paths) -> io::Result<PathBuf> {
         let key = line.split('=').next().unwrap_or("").trim();
         let line = match key {
             "file_path" => "file_path = \"data/default_unpacked.xex\"".to_string(),
-            "out_directory_path" => "out_directory_path = \"recomp\"".to_string(),
+            "out_directory_path" => "out_directory_path = \"recomp.new\"".to_string(),
             "switch_table_file_path" => "switch_table_file_path = \"switch_tables.toml\"".to_string(),
             _ => line.to_string(),
         };
@@ -394,11 +395,117 @@ fn write_recomp_config(paths: &Paths) -> io::Result<PathBuf> {
     Ok(config)
 }
 
-fn newer(a: &Path, b: &Path) -> bool {
-    match (a.metadata().and_then(|m| m.modified()), b.metadata().and_then(|m| m.modified())) {
-        (Ok(a), Ok(b)) => a >= b,
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// Whether CMake would refuse to configure `dir` for `source`: its cache was made for another
+/// source folder (an older launcher built from a checkout), or in another place (a portable
+/// launcher's folder was moved).
+fn stale_cmake_dir(dir: &Path, source: &Path) -> bool {
+    let Ok(cache) = fs::read(dir.join("CMakeCache.txt")) else { return false };
+    let cache = String::from_utf8_lossy(&cache);
+    let value = |key: &str| cache.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(":INTERNAL=")).map(|v| PathBuf::from(v.trim()));
+    let is = |key: &str, want: &Path| value(key).is_none_or(|v| same_path(&v, want));
+    !(is("CMAKE_HOME_DIRECTORY", source) && is("CMAKE_CACHEFILE_DIR", dir))
+}
+
+/// Takes a build folder CMake would refuse out of the way, so the step makes a new one. The
+/// rename comes first: it moves everything or nothing, so a file in use (the game is running)
+/// leaves the folder whole.
+fn clear_if_stale(r: &mut Runner, dir: &Path, source: &Path) -> io::Result<()> {
+    if !stale_cmake_dir(dir, source) {
+        return Ok(());
+    }
+    r.line(&format!("{} was made for another source folder; building it again", dir.display()));
+    let old = dir.with_extension("stale");
+    if old.exists() {
+        fs::remove_dir_all(&old)?;
+    }
+    fs::rename(dir, &old).map_err(|e| io::Error::other(format!("the old build folder is in use ({e}); close the game and try again")))?;
+    if let Err(e) = fs::remove_dir_all(&old) {
+        r.line(&format!("warning: {} was not removed: {e}", old.display()));
+    }
+    Ok(())
+}
+
+/// Clears a stale port folder, first keeping what the player chose in it: their DLSS 5 files
+/// and which upscaler modules are off. `restore_choices` puts them back after the build, also
+/// when that build is a later try.
+fn clear_stale_port(r: &mut Runner, paths: &Paths) -> io::Result<()> {
+    if !stale_cmake_dir(&paths.port(), &paths.source) {
+        return Ok(());
+    }
+    let game = paths.port().join("runtime");
+    if paths.game_exe().is_file() {
+        let off: Vec<&str> =
+            MODULES.iter().filter(|m| modules::available(&paths.work, m) && !modules::present(&game, m)).map(|m| m.id).collect();
+        fs::write(paths.work.join("modules.off"), off.join("\n"))?;
+    }
+    if modules::dlss5_count(&game) > 0 {
+        // The whole folder: it may hold more than the .dll files.
+        modules::clear_dlss5(&paths.work)?;
+        fs::rename(modules::dlss5_dir(&game), modules::dlss5_dir(&paths.work))?;
+    }
+    clear_if_stale(r, &paths.port(), &paths.source)
+}
+
+fn restore_choices(paths: &Paths) -> io::Result<()> {
+    let game = paths.port().join("runtime");
+    let list = paths.work.join("modules.off");
+    if let Ok(off) = fs::read_to_string(&list) {
+        for m in MODULES.iter().filter(|m| off.lines().any(|id| id == m.id)) {
+            modules::set(&game, &paths.work, m, false)?;
+        }
+        fs::remove_file(&list)?;
+    }
+    if modules::dlss5_count(&paths.work) > 0 && modules::dlss5_count(&game) == 0 {
+        modules::clear_dlss5(&game)?;
+        fs::rename(modules::dlss5_dir(&paths.work), modules::dlss5_dir(&game))?;
+    }
+    Ok(())
+}
+
+fn ppc_context(paths: &Paths) -> PathBuf {
+    paths.source.join("tools").join("XenonRecomp").join("XenonUtils").join("ppc_context.h")
+}
+
+/// What the recompiled code is made from. File times can't tell: a new clone's files are newer
+/// or older than the output whatever is in them.
+fn recomp_inputs(paths: &Paths) -> io::Result<String> {
+    let tools = paths.source.join("tools");
+    let mut out = String::new();
+    for file in [paths.xenonrecomp_exe(), tools.join("config.toml"), tools.join("switch_tables.toml"), ppc_context(paths), paths.xex()] {
+        out.push_str(&sha256_file(&file)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Makes `to` hold exactly the files of `from` (flat folders), leaving files that are already
+/// the same untouched, so the compile step only redoes what changed. Returns how many changed.
+fn sync_dir(from: &Path, to: &Path) -> io::Result<usize> {
+    fs::create_dir_all(to)?;
+    let mut changed = 0;
+    for entry in fs::read_dir(to)? {
+        let entry = entry?;
+        if entry.path().is_file() && !from.join(entry.file_name()).is_file() {
+            fs::remove_file(entry.path())?;
+            changed += 1;
+        }
+    }
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if !target.is_file() || fs::read(entry.path())? != fs::read(&target)? {
+            fs::copy(entry.path(), &target)?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// Pre-flight, for the launcher's own clone: clones it if it is missing (on Stable, at the newest
@@ -523,46 +630,53 @@ pub fn build(paths: &Paths, copy: &Candidate, report: &mut dyn Report, cancel: A
     });
 
     step!(3, {
-        if paths.xenonrecomp_exe().is_file() {
-            Ok(Some("already built".into()))
-        } else {
-            let dir = paths.work.join("xenonrecomp");
-            r.run(
-                3,
-                cmd(&cmake)
-                    .arg("-S")
-                    .arg(paths.source.join("tools").join("XenonRecomp"))
-                    .arg("-B")
-                    .arg(&dir)
-                    .args(["-G", "Ninja", "-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl", "-DCMAKE_BUILD_TYPE=Release"]),
-                &|_| None,
-            )
+        // Always run: Ninja does nothing when the recompiler is up to date, and an update that
+        // changes the recompiler is not missed.
+        let dir = paths.work.join("xenonrecomp");
+        let source = paths.source.join("tools").join("XenonRecomp");
+        clear_if_stale(&mut r, &dir, &source)
+            .and_then(|_| {
+                r.run(
+                    3,
+                    cmd(&cmake)
+                        .arg("-S")
+                        .arg(&source)
+                        .arg("-B")
+                        .arg(&dir)
+                        .args(["-G", "Ninja", "-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl", "-DCMAKE_BUILD_TYPE=Release"]),
+                    &|_| None,
+                )
+            })
             .and_then(|_| r.run(3, cmd(&cmake).arg("--build").arg(&dir).args(["--target", "XenonRecomp"]), &ninja_progress))
             .map(|_| None)
-        }
     });
 
     step!(4, {
-        let mapping = paths.recomp().join("ppc_func_mapping.cpp");
-        let config_src = paths.source.join("tools").join("config.toml");
-        let tables = paths.source.join("tools").join("switch_tables.toml");
-        if mapping.is_file() && newer(&mapping, &config_src) && newer(&mapping, &tables) && newer(&mapping, &paths.xex()) {
-            Ok(Some("already recompiled".into()))
-        } else {
-            let _ = fs::remove_dir_all(paths.recomp());
-            fs::create_dir_all(paths.recomp())
-                .and_then(|_| write_recomp_config(paths))
-                .and_then(|config| {
-                    let header = paths.source.join("tools").join("XenonRecomp").join("XenonUtils").join("ppc_context.h");
-                    r.run(4, cmd(&paths.xenonrecomp_exe()).arg(&config).arg(header).current_dir(paths.source.join("tools")), &|_| None)
-                })
-                .and_then(|_| if mapping.is_file() { Ok(None) } else { Err(io::Error::other("XenonRecomp wrote no ppc_func_mapping.cpp")) })
-        }
+        let stamp = paths.work.join("recomp.inputs");
+        recomp_inputs(paths).and_then(|inputs| {
+            if paths.recomp().join("ppc_func_mapping.cpp").is_file() && fs::read_to_string(&stamp).ok().as_deref() == Some(inputs.as_str()) {
+                return Ok(Some("already recompiled".into()));
+            }
+            // Written beside the current code and then synced into it.
+            let new = paths.work.join("recomp.new");
+            let _ = fs::remove_dir_all(&new);
+            fs::create_dir_all(&new)?;
+            let config = write_recomp_config(paths)?;
+            r.run(4, cmd(&paths.xenonrecomp_exe()).arg(&config).arg(ppc_context(paths)).current_dir(paths.source.join("tools")), &|_| None)?;
+            if !new.join("ppc_func_mapping.cpp").is_file() {
+                return Err(io::Error::other("XenonRecomp wrote no ppc_func_mapping.cpp"));
+            }
+            let changed = sync_dir(&new, &paths.recomp())?;
+            r.line(&format!("{changed} recompiled files changed"));
+            fs::remove_dir_all(&new)?;
+            fs::write(&stamp, inputs)?;
+            Ok(None)
+        })
     });
 
     step!(5, {
         let slash = |p: &Path| p.display().to_string().replace('\\', "/");
-        r.run(
+        clear_stale_port(&mut r, paths).and_then(|_| r.run(
             5,
             cmd(&cmake).arg("-S").arg(&paths.source).arg("-B").arg(paths.port()).args([
                 "-G",
@@ -574,7 +688,7 @@ pub fn build(paths: &Paths, copy: &Candidate, report: &mut dyn Report, cancel: A
                 &format!("-DCONDEMNED_RECOMP_DIR={}", slash(&paths.recomp())),
             ]),
             &|_| None,
-        )
+        ))
         .map(|_| None)
     });
 
@@ -601,7 +715,7 @@ pub fn build(paths: &Paths, copy: &Candidate, report: &mut dyn Report, cancel: A
     });
 
     // The upscaler modules' files, kept so the Tools page can take them away and put them back.
-    if let Err(e) = crate::modules::capture(&paths.port().join("runtime"), &paths.work) {
+    if let Err(e) = modules::capture(&paths.port().join("runtime"), &paths.work).and_then(|_| restore_choices(paths)) {
         r.line(&format!("warning: modules not kept: {e}"));
     }
     let _ = fs::write(paths.work.join("build.ok"), format!("source = {}\ncopy = {}\nfinished = {stamp}\n", paths.source.display(), copy.path.display()));
@@ -668,7 +782,7 @@ mod tests {
         let config = write_recomp_config(&paths).unwrap();
         let text = fs::read_to_string(config).unwrap();
         assert!(text.contains("file_path = \"data/default_unpacked.xex\""));
-        assert!(text.contains("out_directory_path = \"recomp\""));
+        assert!(text.contains("out_directory_path = \"recomp.new\""));
         assert!(text.contains("switch_table_file_path = \"switch_tables.toml\""));
         assert!(work.join("switch_tables.toml").is_file());
         assert!(paths.xex().starts_with(&work) && paths.recomp().starts_with(&work), "both inside the config's folder");
@@ -676,6 +790,111 @@ mod tests {
         // Everything else is kept.
         let original = fs::read_to_string(source.join("tools").join("config.toml")).unwrap();
         assert_eq!(text.lines().count(), original.lines().count());
+    }
+
+    struct Quiet;
+    impl Report for Quiet {
+        fn step(&mut self, _: usize, _: StepState, _: &str) {}
+        fn progress(&mut self, _: usize, _: f32) {}
+        fn line(&mut self, _: &str) {}
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The v0.1.2 failure: a build made from a checkout, then Reconstruct from another source.
+    #[test]
+    fn a_build_from_another_source_is_made_again() {
+        let root = scratch("condemned_launcher_stale_build");
+        let (old, new, work) = (root.join("checkout"), root.join("source"), root.join("work"));
+        for dir in [&old, &new, &work] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let paths = Paths { source: new.clone(), work: work.clone(), profile: root.join("p"), logs: root.join("logs"), fetch: None };
+        let game = paths.port().join("runtime");
+        let cache = |source: &Path, dir: &Path| {
+            let text = format!("CMAKE_CACHEFILE_DIR:INTERNAL={}\nCMAKE_HOME_DIRECTORY:INTERNAL={}\n", dir.display(), source.display());
+            fs::write(paths.port().join("CMakeCache.txt"), text.replace('\\', "/")).unwrap();
+        };
+        // FSR is on, XeSS was turned off, and the player filled the DLSS 5 slot.
+        fs::create_dir_all(game.join("dlss5")).unwrap();
+        fs::write(paths.game_exe(), b"old").unwrap();
+        fs::write(game.join("amd_fidelityfx_dx12.dll"), b"x").unwrap();
+        fs::write(game.join("libxess.dll"), b"x").unwrap();
+        fs::write(game.join("dlss5").join("weights.bin"), b"mine").unwrap();
+        modules::capture(&game, &work).unwrap();
+        modules::set(&game, &work, &MODULES[2], false).unwrap();
+        fs::create_dir_all(paths.data()).unwrap();
+        fs::write(paths.xex(), b"xex").unwrap();
+
+        let mut quiet = Quiet;
+        let mut r = Runner { report: &mut quiet, log: File::create(root.join("log")).unwrap(), cancel: Default::default(), child: Default::default() };
+        cache(&new, &paths.port());
+        clear_stale_port(&mut r, &paths).unwrap();
+        assert!(paths.game_exe().is_file(), "a build from this source is kept");
+
+        cache(&new, &root.join("moved"));
+        assert!(stale_cmake_dir(&paths.port(), &new), "a moved build folder is stale");
+
+        cache(&old, &paths.port());
+        clear_stale_port(&mut r, &paths).unwrap();
+        assert!(!paths.port().exists() && !work.join("port.stale").exists());
+        assert!(paths.xex().is_file(), "the game files stay");
+
+        // The new build has every module; the player's choices come back.
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("amd_fidelityfx_dx12.dll"), b"y").unwrap();
+        fs::write(game.join("libxess.dll"), b"y").unwrap();
+        modules::capture(&game, &work).unwrap();
+        restore_choices(&paths).unwrap();
+        assert!(modules::present(&game, &MODULES[1]) && !modules::present(&game, &MODULES[2]));
+        assert!(modules::available(&work, &MODULES[2]));
+        assert_eq!(fs::read(game.join("dlss5").join("weights.bin")).unwrap(), b"mine");
+        assert!(!work.join("modules.off").exists() && !work.join("dlss5").exists());
+    }
+
+    /// The same with CMake itself, which decides what it refuses.
+    #[test]
+    fn cmake_takes_the_cleared_folder() {
+        let cmake = |source: &Path, dir: &Path| Command::new("cmake").arg("-S").arg(source).arg("-B").arg(dir).output();
+        let root = scratch("condemned_launcher_stale_cmake");
+        let (old, new, dir) = (root.join("checkout"), root.join("source"), root.join("port"));
+        for source in [&old, &new] {
+            fs::create_dir_all(source).unwrap();
+            fs::write(source.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)\nproject(t NONE)\n").unwrap();
+        }
+        match cmake(&old, &dir) {
+            Ok(out) => assert!(out.status.success(), "{out:?}"),
+            Err(e) => return eprintln!("skipped, no cmake: {e}"),
+        }
+        assert!(!cmake(&new, &dir).unwrap().status.success(), "CMake refuses another source");
+        let mut quiet = Quiet;
+        let mut r = Runner { report: &mut quiet, log: File::create(root.join("log")).unwrap(), cancel: Default::default(), child: Default::default() };
+        clear_if_stale(&mut r, &dir, &new).unwrap();
+        assert!(cmake(&new, &dir).unwrap().status.success());
+        assert!(!stale_cmake_dir(&dir, &new), "a second Reconstruct keeps the folder");
+    }
+
+    #[test]
+    fn sync_touches_only_what_changed() {
+        let root = scratch("condemned_launcher_sync");
+        let (from, to) = (root.join("new"), root.join("recomp"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        for (name, new, old) in [("same", Some("1"), Some("1")), ("changed", Some("2"), Some("1")), ("added", Some("3"), None), ("gone", None, Some("4"))] {
+            new.map(|t| fs::write(from.join(name), t).unwrap());
+            old.map(|t| fs::write(to.join(name), t).unwrap());
+        }
+        let before = to.join("same").metadata().unwrap().modified().unwrap();
+        assert_eq!(sync_dir(&from, &to).unwrap(), 3);
+        assert_eq!(to.join("same").metadata().unwrap().modified().unwrap(), before);
+        assert_eq!(fs::read_to_string(to.join("changed")).unwrap(), "2");
+        assert!(to.join("added").is_file() && !to.join("gone").exists());
+        assert_eq!(sync_dir(&from, &to).unwrap(), 0);
     }
 
     #[test]
